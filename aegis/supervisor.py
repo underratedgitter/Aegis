@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from aegis.breaker import CircuitBreaker
+    from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.storage import Store
     from aegis.telemetry import Telemetry
@@ -82,8 +83,9 @@ class SupervisedEngine(IncidentEngine):
         store: Store,
         telemetry: Telemetry,
         breakers: Mapping[str, CircuitBreaker] | None = None,
+        notifier: WebhookNotifier | None = None,
     ):
-        super().__init__(settings, store, telemetry)
+        super().__init__(settings, store, telemetry, notifier=notifier)
         self.breakers = dict(breakers or {})
         self._health_lock = threading.Lock()
         self._started_at: float | None = None

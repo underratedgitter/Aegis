@@ -162,6 +162,35 @@ class TestTelemetry:
             assert slo.actual is not None
             assert 0.99 <= slo.actual <= 1.0
             assert slo.error_budget_remaining is not None
+            assert slo.burn_rate == 1.0
+
+    def test_slo_snapshot_uses_the_configured_target_and_window(self):
+        telemetry = Telemetry(Settings(slo_target=0.99, slo_window="1h"))
+
+        def mock_query(query):
+            if "status=~" in query:
+                return {"value": 5.0}
+            return {"value": 1000.0}
+
+        with patch.object(telemetry, "prometheus_query", side_effect=mock_query):
+            slo = telemetry.slo_snapshot()
+
+        assert slo.target == 0.99
+        assert slo.window == "1h"
+        assert slo.burn_rate == 0.5
+
+    def test_metric_snapshot_uses_the_configured_slo_query(self):
+        telemetry = Telemetry(Settings(slo_target=0.99, slo_burn_window="5m"))
+        queries = []
+
+        def mock_query(query):
+            queries.append(query)
+            return {"query": query, "value": None}
+
+        with patch.object(telemetry, "prometheus_query", side_effect=mock_query):
+            telemetry.metric_snapshot()
+
+        assert any("[5m]" in query and "/ 0.01" in query for query in queries)
 
 
 class TestTailReader:

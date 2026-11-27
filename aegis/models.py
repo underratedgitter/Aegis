@@ -149,6 +149,23 @@ class ResolveRequest(ApprovalRequest):
     note: str = Field(min_length=3, max_length=500)
 
 
+class NotificationTestRequest(BaseModel):
+    """Queue a synthetic delivery without opening an incident."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    destination: Literal["webhook", "slack", "pagerduty", "all"] = "all"
+
+
+class NotificationWindowsRequest(BaseModel):
+    """Save one destination's daily quiet windows, or reset them to the configured value."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    windows: str = Field(default="", max_length=200)
+    reset: bool = False
+
+
 class FaultClearRequest(BaseModel):
     fault: str | None = Field(default=None, pattern="^(latency|errors|dependency|cpu)$")
 
@@ -247,6 +264,7 @@ class SLOSnapshot(BaseModel):
     target: float
     actual: float | None
     error_budget_remaining: float | None
+    burn_rate: float | None = None
     window: str
 
 

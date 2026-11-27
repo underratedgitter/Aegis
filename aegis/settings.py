@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, tzinfo
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aegis.models import RemediationAction
 
@@ -15,6 +17,9 @@ MAX_PORT = 65535
 # The engine's stop() waits grace + 5 s; with uvicorn's 10 s drain that must fit Compose's 30 s.
 MAX_SHUTDOWN_GRACE_SECONDS = 15
 MAX_REMEDIATION_ATTEMPTS = 10
+MAX_WEBHOOK_ATTEMPTS = 5
+MAX_PAGERDUTY_ROUTING_KEY_CHARS = 255
+MIN_WEBHOOK_SECRET_CHARS = 16
 REMEDIATION_TARGETS = frozenset({"checkout", "inventory"})
 DEFAULT_REMEDIATION_ALLOWED = ",".join(
     f"{target}:{action.value}" for target in sorted(REMEDIATION_TARGETS) for action in RemediationAction
@@ -23,8 +28,68 @@ DEFAULT_REMEDIATION_ALLOWED = ",".join(
 # the health checks and the services themselves use to reach each other.
 DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "control", "checkout", "inventory")
 _HOST_PATTERN = re.compile(r"(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
+_DURATION_PATTERN = re.compile(r"^[1-9]\d*[smhd]$")
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _duration_seconds(value: str) -> int:
+    """Seconds in a validated Prometheus duration such as 30m or 2h."""
+    return int(value[:-1]) * _DURATION_UNITS[value[-1]]
+
+
+def _time_minutes(value: str) -> int:
+    """Minutes after midnight for a validated HH:MM time."""
+    hours, minutes = value.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def parse_pause_windows(value: str) -> tuple[tuple[int, int], ...]:
+    """Minutes after midnight for each validated ``HH:MM-HH:MM`` window in ``value``."""
+    windows = []
+    for entry in value.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        start, _, end = entry.partition("-")
+        windows.append((_time_minutes(start), _time_minutes(end)))
+    return tuple(windows)
+
+
+def resolve_timezone(name: str) -> tzinfo:
+    """The timezone quiet windows are evaluated in; UTC never needs a tz database."""
+    cleaned = name.strip()
+    if cleaned.upper() in {"", "UTC", "ETC/UTC", "Z"}:
+        return UTC
+    return ZoneInfo(cleaned)
+
+
+def pause_window_problems(value: str, env_name: str) -> list[str]:
+    """Describe malformed daily HH:MM-HH:MM windows for one destination."""
+    if not isinstance(value, str):
+        return [f"{env_name} must be text, got {value!r}"]
+    if not value.strip():
+        return []
+    problems = []
+    for entry in value.split(","):
+        entry = entry.strip()
+        start, separator, end = entry.partition("-")
+        if (
+            not entry
+            or not separator
+            or not _TIME_PATTERN.fullmatch(start)
+            or not _TIME_PATTERN.fullmatch(end)
+        ):
+            problems.append(
+                f"{env_name} entries must look like HH:MM-HH:MM, got {entry!r}"
+            )
+        elif start == end:
+            problems.append(
+                f"{env_name} entry {entry!r} must have different start and end times"
+            )
+    return problems
 
 
 class SettingsError(ValueError):
@@ -51,6 +116,21 @@ def _env_int(name: str, default: int) -> Any:
             return default
         try:
             return int(raw)
+        except ValueError:
+            return raw
+
+    return field(default_factory=parse, metadata={"env": name})
+
+
+def _env_float(name: str, default: float) -> Any:
+    """Read a float environment variable; an unrecognised value is kept so validation names it."""
+
+    def parse() -> float | str:
+        raw = os.getenv(name)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            return float(raw)
         except ValueError:
             return raw
 
@@ -151,6 +231,11 @@ class Settings:
     detection_cycles: int = _env_int("AEGIS_DETECTION_CYCLES", 2)
     blind_seconds: int = _env_int("AEGIS_BLIND_SECONDS", 300)
     reopen_cooldown_seconds: int = _env_int("AEGIS_REOPEN_COOLDOWN_SECONDS", 300)
+    # Checkout availability SLO and its fast-burn alert.
+    slo_target: float = _env_float("AEGIS_SLO_TARGET", 0.995)
+    slo_window: str = _env("AEGIS_SLO_WINDOW", "30m")
+    slo_burn_threshold: float = _env_float("AEGIS_SLO_BURN_THRESHOLD", 6.0)
+    slo_burn_window: str = _env("AEGIS_SLO_BURN_WINDOW", "2m")
     # Remediation safety
     remediation_dry_run: bool = _env_bool("AEGIS_REMEDIATION_DRY_RUN", False)
     remediation_max_attempts: int = _env_int("AEGIS_REMEDIATION_MAX_ATTEMPTS", 3)
@@ -164,12 +249,87 @@ class Settings:
         "AEGIS_REMEDIATION_ALLOWED_ACTIONS", DEFAULT_REMEDIATION_ALLOWED
     )
 
+    # Outbound notifications
+    webhook_url: str = _env("AEGIS_WEBHOOK_URL", "")
+    webhook_secret: str = _env("AEGIS_WEBHOOK_SECRET", "")
+    webhook_timeout_seconds: int = _env_int("AEGIS_WEBHOOK_TIMEOUT_SECONDS", 3)
+    webhook_max_attempts: int = _env_int("AEGIS_WEBHOOK_MAX_ATTEMPTS", 3)
+    webhook_backoff_ms: int = _env_int("AEGIS_WEBHOOK_BACKOFF_MS", 250)
+    # Chat adapters use the same incident events but their own endpoint credentials.
+    slack_webhook_url: str = _env("AEGIS_SLACK_WEBHOOK_URL", "")
+    pagerduty_routing_key: str = _env("AEGIS_PAGERDUTY_ROUTING_KEY", "")
+    pagerduty_events_url: str = _env(
+        "AEGIS_PAGERDUTY_EVENTS_URL", "https://events.pagerduty.com/v2/enqueue"
+    )
+    # Per-destination daily windows during which new notifications are suppressed.
+    webhook_pause_windows: str = _env("AEGIS_WEBHOOK_PAUSE_WINDOWS", "")
+    slack_pause_windows: str = _env("AEGIS_SLACK_PAUSE_WINDOWS", "")
+    pagerduty_pause_windows: str = _env("AEGIS_PAGERDUTY_PAUSE_WINDOWS", "")
+    # Windows are wall-clock times in this zone; the process itself still runs in UTC.
+    notification_timezone: str = _env("AEGIS_NOTIFICATION_TIMEZONE", "UTC")
+
     def __post_init__(self) -> None:
         problems: list[str] = []
         for name in ("prometheus_url", "loki_url", "checkout_url", "inventory_url"):
             problem = self._url_problem(getattr(self, name))
             if problem:
                 problems.append(f"{name.upper()} {problem}")
+        if self.webhook_url:
+            problem = self._url_problem(self.webhook_url, show_value=False)
+            if problem:
+                problems.append(f"AEGIS_WEBHOOK_URL {problem}")
+            if len(self.webhook_secret) < MIN_WEBHOOK_SECRET_CHARS:
+                problems.append(
+                    f"AEGIS_WEBHOOK_SECRET must be at least {MIN_WEBHOOK_SECRET_CHARS} "
+                    "characters when AEGIS_WEBHOOK_URL is set"
+                )
+        if self.slack_webhook_url:
+            problem = self._url_problem(self.slack_webhook_url, show_value=False)
+            if problem:
+                problems.append(f"AEGIS_SLACK_WEBHOOK_URL {problem}")
+        if self.pagerduty_routing_key:
+            problem = self._url_problem(self.pagerduty_events_url, show_value=False)
+            if problem:
+                problems.append(f"AEGIS_PAGERDUTY_EVENTS_URL {problem}")
+            if len(self.pagerduty_routing_key) > MAX_PAGERDUTY_ROUTING_KEY_CHARS:
+                problems.append(
+                    f"AEGIS_PAGERDUTY_ROUTING_KEY must be at most "
+                    f"{MAX_PAGERDUTY_ROUTING_KEY_CHARS} characters"
+                )
+        problems.extend(self._pause_window_problems())
+        problems.extend(self._notification_timezone_problems())
+        if not isinstance(self.slo_target, (int, float)) or isinstance(self.slo_target, bool):
+            problems.append(
+                f"AEGIS_SLO_TARGET must be a number between 0 and 1, got {self.slo_target!r}"
+            )
+        elif not 0 < self.slo_target < 1:
+            problems.append(
+                f"AEGIS_SLO_TARGET must be between 0 and 1 (exclusive), got {self.slo_target}"
+            )
+        if not isinstance(self.slo_burn_threshold, (int, float)) or isinstance(
+            self.slo_burn_threshold, bool
+        ):
+            problems.append(
+                f"AEGIS_SLO_BURN_THRESHOLD must be a positive number, got {self.slo_burn_threshold!r}"
+            )
+        elif self.slo_burn_threshold <= 0:
+            problems.append(
+                f"AEGIS_SLO_BURN_THRESHOLD must be greater than 0, got {self.slo_burn_threshold}"
+            )
+        windows_valid = True
+        for env_name, value in (
+            ("AEGIS_SLO_WINDOW", self.slo_window),
+            ("AEGIS_SLO_BURN_WINDOW", self.slo_burn_window),
+        ):
+            if not isinstance(value, str) or not _DURATION_PATTERN.fullmatch(value):
+                problems.append(
+                    f"{env_name} must be a Prometheus duration such as 30m or 1h, got {value!r}"
+                )
+                windows_valid = False
+        if windows_valid and _duration_seconds(self.slo_burn_window) > _duration_seconds(
+            self.slo_window
+        ):
+            problems.append("AEGIS_SLO_BURN_WINDOW must not be longer than AEGIS_SLO_WINDOW")
         minimums = {
             "PORT": ("port", 1),
             "AEGIS_POLL_SECONDS": ("poll_seconds", 1),
@@ -197,6 +357,9 @@ class Settings:
             "AEGIS_REMEDIATION_WINDOW_SECONDS": ("remediation_window_seconds", 1),
             "AEGIS_REMEDIATION_VERIFY_SECONDS": ("remediation_verify_seconds", 0),
             "AEGIS_REMEDIATION_VERIFY_INTERVAL": ("remediation_verify_interval", 1),
+            "AEGIS_WEBHOOK_TIMEOUT_SECONDS": ("webhook_timeout_seconds", 1),
+            "AEGIS_WEBHOOK_MAX_ATTEMPTS": ("webhook_max_attempts", 1),
+            "AEGIS_WEBHOOK_BACKOFF_MS": ("webhook_backoff_ms", 0),
         }
         for env_name, (attr, minimum) in minimums.items():
             value = getattr(self, attr)
@@ -213,6 +376,10 @@ class Settings:
             elif attr == "remediation_max_attempts" and value > MAX_REMEDIATION_ATTEMPTS:
                 problems.append(
                     f"{env_name} must be at most {MAX_REMEDIATION_ATTEMPTS}, got {value}"
+                )
+            elif attr == "webhook_max_attempts" and value > MAX_WEBHOOK_ATTEMPTS:
+                problems.append(
+                    f"{env_name} must be at most {MAX_WEBHOOK_ATTEMPTS}, got {value}"
                 )
         if not isinstance(self.remediation_dry_run, bool):
             problems.append(
@@ -234,6 +401,32 @@ class Settings:
                 "Invalid configuration:\n" + "\n".join(f"  - {item}" for item in problems)
             )
 
+    def _pause_window_problems(self) -> list[str]:
+        problems = []
+        for env_name, raw in (
+            ("AEGIS_WEBHOOK_PAUSE_WINDOWS", self.webhook_pause_windows),
+            ("AEGIS_SLACK_PAUSE_WINDOWS", self.slack_pause_windows),
+            ("AEGIS_PAGERDUTY_PAUSE_WINDOWS", self.pagerduty_pause_windows),
+        ):
+            problems.extend(pause_window_problems(raw, env_name))
+        return problems
+
+    def _notification_timezone_problems(self) -> list[str]:
+        name = self.notification_timezone
+        if not isinstance(name, str) or not name.strip():
+            return [
+                "AEGIS_NOTIFICATION_TIMEZONE must name an IANA timezone such as UTC or "
+                "Europe/Berlin"
+            ]
+        try:
+            resolve_timezone(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return [
+                "AEGIS_NOTIFICATION_TIMEZONE must name a known IANA timezone such as UTC "
+                f"or Europe/Berlin, got {name!r}"
+            ]
+        return []
+
     def _allowed_actions_problems(self) -> list[str]:
         entries = [item.strip() for item in self.remediation_allowed_actions_raw.split(",") if item.strip()]
         if not entries:
@@ -251,15 +444,30 @@ class Settings:
         return problems
 
     @staticmethod
-    def _url_problem(value: str) -> str | None:
+    def _url_problem(value: str, *, show_value: bool = True) -> str | None:
+        suffix = f", got {value!r}" if show_value else ""
         try:
             parts = urlsplit(value)
             parts.port  # noqa: B018 - raises ValueError on a malformed port
         except ValueError:
-            return f"must be a valid http(s) URL, got {value!r}"
+            return f"must be a valid http(s) URL{suffix}"
         if parts.scheme not in {"http", "https"} or not parts.hostname:
-            return f"must be an http(s) URL such as http://host:9090, got {value!r}"
+            return f"must be an http(s) URL such as http://host:9090{suffix}"
         return None
+
+    def pause_windows_for(self, destination: str) -> tuple[tuple[int, int], ...]:
+        """Validated daily pause windows for one destination, in notification_timezone."""
+        raw = {
+            "webhook": self.webhook_pause_windows,
+            "slack": self.slack_pause_windows,
+            "pagerduty": self.pagerduty_pause_windows,
+        }.get(destination, "")
+        return parse_pause_windows(raw)
+
+    @property
+    def notification_tz(self) -> tzinfo:
+        """The zone daily quiet windows are evaluated in."""
+        return resolve_timezone(self.notification_timezone)
 
     @property
     def cors_origins(self) -> tuple[str, ...]:

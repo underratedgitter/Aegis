@@ -30,6 +30,8 @@ It is deliberately runnable without an API key. Local fallback mode performs the
 - [Local development](#local-development)
 - [Safety and design decisions](#safety-model-and-design-decisions)
 - [Remediation safety](#remediation-safety)
+- [Webhook notifications](#webhook-notifications)
+- [Webhook receiver demo](#webhook-receiver-demo)
 - [Troubleshooting](#troubleshooting)
 
 ## What Aegis demonstrates
@@ -38,8 +40,12 @@ It is deliberately runnable without an API key. Local fallback mode performs the
 - Bounded chaos for latency, 5xx errors, dependency failure, and CPU stress.
 - Prometheus, Grafana, Loki, and Promtail in Docker Compose.
 - Threshold alerts plus a rolling z-score detector.
+- A configurable checkout availability SLO (default 99.5% over 30 minutes) with a fast burn-rate alert (default 6x over 2 minutes, with a 0.5 req/s floor), so a fast error-budget burn opens an incident before the 15% error-rate threshold.
+- Optional HMAC-signed webhook notifications plus Slack and PagerDuty adapters for incident opened, resolved, and escalated events.
 - Root-cause correlation: checkout error/latency signals merge into an inventory incident when the inventory dependency is the common signal.
-- An evidence-citing investigator with four read-only tools: current metrics, recent logs, runbooks, and incident timeline.
+- An evidence-citing investigator with five read-only tools: current metrics, recent logs, runbooks, incident timeline, and past-incident memory.
+- Incident memory: an investigation reads finished incidents with the same root cause and cites what fixed them.
+- A Markdown postmortem for every resolved incident, with its timeline, evidence, remediation, verification, and next checks.
 - A safe remediation allowlist: clear an injected fault or change a demo replica-count gauge from 1–3. No shell, Docker socket, arbitrary URL, or arbitrary command execution.
 - A small web control room showing incident state, evidence, timeline, metrics, and the approval gate.
 - SQLite incident history and MTTR calculation.
@@ -182,6 +188,8 @@ curl -X POST http://localhost:8000/api/engine/run-once \
 # history is only in the single-incident response.
 curl http://localhost:8000/api/incidents
 curl http://localhost:8000/api/incidents/<incident-id>   # latest 100 events; ?events_limit=&events_before= to page
+# A resolved or closed incident can be downloaded as a Markdown postmortem (409 while active)
+curl -o postmortem.md http://localhost:8000/api/incidents/<incident-id>/postmortem
 # The export streams every incident (full records for json, summary columns for csv), oldest first
 curl 'http://localhost:8000/api/incidents/export?format=csv'
 
@@ -208,7 +216,15 @@ Other control-plane routes:
 - `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
 - `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
 - `GET /api/engine/status`: Engine heartbeat (last success, last error, consecutive failures, cycle counts) and the state of the Prometheus, Loki and LLM circuit breakers.
-- `GET /metrics`: The control plane's own Prometheus metrics (not part of the OpenAPI schema; Compose Prometheus scrapes it as job `control`): `aegis_engine_cycle_seconds` (histogram), `aegis_engine_cycle_failures_total{reason}`, `aegis_engine_up`, `aegis_engine_consecutive_failures`, `aegis_engine_last_success_age_seconds`, `aegis_incidents_open`, `aegis_remediation_executions_total{result}`, `aegis_backend_errors_total{backend}` and `aegis_breaker_open{backend}`.
+- `GET /api/notifications/status`: Per-destination delivery counts, paused/active state, last success/failure times, the next scheduled quiet-window change (`pause_next_change`, with the earliest in `next_pause_change`), queue depth and worker state. It never returns endpoint URLs or credentials.
+- `GET /api/notifications/history`: The newest delivery outcomes (`?limit=20`, max 100; optional `destination=webhook|slack|pagerduty`, `result=delivered|failed|dropped`, and `since`/`until` dates in `YYYY-MM-DD` form) for the Settings log. Payloads and endpoint details are not stored.
+- `GET /api/notifications/history/export`: Download the filtered delivery log as CSV using the same `limit`, `destination`, `result`, `since`, and `until` parameters.
+- `POST /api/notifications/history/clear` (requires key): Clear the Settings delivery log. The audit trail is not affected.
+- `POST /api/notifications/resume-all` (requires key): Resume every configured destination and persist the change.
+- `POST /api/notifications/test` (requires key): Queue a synthetic test delivery to configured, unpaused destinations (`{"destination": "all"|"webhook"|"slack"|"pagerduty"}`). The generic webhook receives `notification.test`; PagerDuty receives a resolve for an unused test dedup key, never a trigger.
+- `POST /api/notifications/{destination}/pause` and `/resume` (require key): Stop or restart new deliveries to one destination at runtime. Already-queued events still drain, and the pause is persisted in SQLite so it survives a restart.
+- `POST /api/notifications/{destination}/windows` (requires key): Save `{"windows": "22:00-07:00,12:00-12:30"}` or reset with `{"reset": true}` the daily quiet windows for one destination. An empty list means no scheduled pause; saved hours apply immediately, persist in SQLite, and override `AEGIS_*_PAUSE_WINDOWS` until reset.
+- `GET /metrics`: The control plane's own Prometheus metrics (not part of the OpenAPI schema; Compose Prometheus scrapes it as job `control`): `aegis_engine_cycle_seconds` (histogram), `aegis_engine_cycle_failures_total{reason}`, `aegis_engine_up`, `aegis_engine_consecutive_failures`, `aegis_engine_last_success_age_seconds`, `aegis_incidents_open`, `aegis_remediation_executions_total{result}`, `aegis_notification_deliveries_total{destination,result}`, `aegis_backend_errors_total{backend}` and `aegis_breaker_open{backend}`.
 - `GET /api/metrics`: Current Prometheus metric snapshot for checkout/inventory.
 - `GET /api/logs`: Recent structured JSON logs (`?service=checkout|inventory&limit=40`).
 - `GET /api/runbooks`: Available incident runbooks from `runbooks/`.
@@ -249,7 +265,7 @@ ruff check aegis tests scripts
 mypy aegis --ignore-missing-imports
 ```
 
-`make test`, `make test-cov`, `make lint`, `make format`, and `make typecheck` wrap the same tools; CI (`.github/workflows/tests.yml`) runs lint, type-check, and the test suite across Python 3.11–3.13.
+`make test`, `make test-cov`, `make lint`, `make format`, and `make typecheck` wrap the same tools; CI (`.github/workflows/tests.yml`) runs lint, type-check, and the test suite across Python 3.11–3.13. `tests/test_browser_smoke.py` drives the Settings notification controls in headless Chrome through Playwright; it skips when Playwright or Chrome/Chromium is unavailable.
 
 To run the services locally without Docker:
 
@@ -264,7 +280,7 @@ PORT=8080 DEPENDENCY_URL=http://localhost:8081 python3 -m aegis.service_main
 python3 -m aegis.control_main
 ```
 
-Each service and control-plane process listens on `PORT` (default 8000) on `AEGIS_HOST` (default `0.0.0.0`; use `127.0.0.1` when running locally outside a container). The control plane reads `PROMETHEUS_URL` (default `http://localhost:9090`), `LOKI_URL` (default `http://localhost:3100`), `CHECKOUT_URL` (default `http://localhost:8080`), `INVENTORY_URL` (default `http://localhost:8081`), `AEGIS_DB_PATH` (default `./data/aegis.db`), `AEGIS_LOG_DIR` (default `./logs`), `AEGIS_RUNBOOK_DIR` (default `./runbooks`), `AEGIS_POLL_SECONDS` (default `5`), `AEGIS_RESOLUTION_CYCLES` (default `2`), `AEGIS_DETECTION_CYCLES` (default `2`), `AEGIS_BLIND_SECONDS` (default `300`, seconds; `0` disables the telemetry-blind incident), `AEGIS_REOPEN_COOLDOWN_SECONDS` (default `300`, seconds; `0` always opens a new incident), `AEGIS_MAX_EVIDENCE` (default `100`), `AEGIS_SIGNAL_EVENT_INTERVAL` (default `60`, seconds; `0` records every poll), `AEGIS_RETENTION_DAYS` (default `30`, days; `0` keeps everything; see [Database and backups](#database-and-backups)), `AEGIS_CYCLE_TIMEOUT_SECONDS` (default `60`), `AEGIS_ENGINE_STALE_INTERVALS` (default `3`), `AEGIS_ENGINE_MAX_BACKOFF_SECONDS` (default `60`), `AEGIS_SHUTDOWN_GRACE_SECONDS` (default `10`, at most `15`; see [Engine supervision](#engine-supervision)), `OPENAI_MODEL` (default `gpt-4.1-mini`), `AEGIS_API_KEY`, `AEGIS_RATE_LIMIT_MAX` (default `100`), `AEGIS_RATE_LIMIT_MUTATION_MAX` (default `30`), `AEGIS_RATE_LIMIT_WINDOW` (default `60`), `AEGIS_AUTH_FAIL_MAX` (default `10`), `AEGIS_AUTH_FAIL_WINDOW` (default `60`), `AEGIS_MAX_BODY_BYTES` (default `65536`), `AEGIS_CORS_ORIGINS` (default empty, same-origin only), `AEGIS_ALLOWED_HOSTS` (default empty; extra Host header names), and the `AEGIS_REMEDIATION_*` settings (dry run, attempts, backoff, timeout, rate limit, verification window and allowlist) described under [Remediation safety](#remediation-safety); see `aegis/settings.py` and [HTTP hardening](#http-hardening). Malformed values abort startup with an error naming the variable. If you reuse the Compose Prometheus, it is published on host port 9091, so set `PROMETHEUS_URL=http://localhost:9091`.
+Each service and control-plane process listens on `PORT` (default 8000) on `AEGIS_HOST` (default `0.0.0.0`; use `127.0.0.1` when running locally outside a container). The control plane reads `PROMETHEUS_URL` (default `http://localhost:9090`), `LOKI_URL` (default `http://localhost:3100`), `CHECKOUT_URL` (default `http://localhost:8080`), `INVENTORY_URL` (default `http://localhost:8081`), `AEGIS_DB_PATH` (default `./data/aegis.db`), `AEGIS_LOG_DIR` (default `./logs`), `AEGIS_RUNBOOK_DIR` (default `./runbooks`), `AEGIS_POLL_SECONDS` (default `5`), `AEGIS_RESOLUTION_CYCLES` (default `2`), `AEGIS_DETECTION_CYCLES` (default `2`), `AEGIS_BLIND_SECONDS` (default `300`, seconds; `0` disables the telemetry-blind incident), `AEGIS_REOPEN_COOLDOWN_SECONDS` (default `300`, seconds; `0` always opens a new incident), `AEGIS_SLO_TARGET` (default `0.995`), `AEGIS_SLO_WINDOW` (default `30m`), `AEGIS_SLO_BURN_THRESHOLD` (default `6.0`), `AEGIS_SLO_BURN_WINDOW` (default `2m`), `AEGIS_MAX_EVIDENCE` (default `100`), `AEGIS_SIGNAL_EVENT_INTERVAL` (default `60`, seconds; `0` records every poll), `AEGIS_RETENTION_DAYS` (default `30`, days; `0` keeps everything; see [Database and backups](#database-and-backups)), `AEGIS_CYCLE_TIMEOUT_SECONDS` (default `60`), `AEGIS_ENGINE_STALE_INTERVALS` (default `3`), `AEGIS_ENGINE_MAX_BACKOFF_SECONDS` (default `60`), `AEGIS_SHUTDOWN_GRACE_SECONDS` (default `10`, at most `15`; see [Engine supervision](#engine-supervision)), `OPENAI_MODEL` (default `gpt-4.1-mini`), `AEGIS_API_KEY`, `AEGIS_RATE_LIMIT_MAX` (default `100`), `AEGIS_RATE_LIMIT_MUTATION_MAX` (default `30`), `AEGIS_RATE_LIMIT_WINDOW` (default `60`), `AEGIS_AUTH_FAIL_MAX` (default `10`), `AEGIS_AUTH_FAIL_WINDOW` (default `60`), `AEGIS_MAX_BODY_BYTES` (default `65536`), `AEGIS_CORS_ORIGINS` (default empty, same-origin only), `AEGIS_ALLOWED_HOSTS` (default empty; extra Host header names), `AEGIS_WEBHOOK_URL` / `AEGIS_WEBHOOK_SECRET` (default empty; signed notifications), `AEGIS_WEBHOOK_TIMEOUT_SECONDS` (default `3`), `AEGIS_WEBHOOK_MAX_ATTEMPTS` (default `3`, at most `5`), `AEGIS_WEBHOOK_BACKOFF_MS` (default `250`), `AEGIS_SLACK_WEBHOOK_URL`, `AEGIS_PAGERDUTY_ROUTING_KEY`, `AEGIS_PAGERDUTY_EVENTS_URL` (default `https://events.pagerduty.com/v2/enqueue`), `AEGIS_WEBHOOK_PAUSE_WINDOWS` / `AEGIS_SLACK_PAUSE_WINDOWS` / `AEGIS_PAGERDUTY_PAUSE_WINDOWS` (default empty; per-destination daily `HH:MM-HH:MM` windows), `AEGIS_NOTIFICATION_TIMEZONE` (default `UTC`; an IANA zone such as `Europe/Berlin` that those windows are read in), and the `AEGIS_REMEDIATION_*` settings (dry run, attempts, backoff, timeout, rate limit, verification window and allowlist) described under [Remediation safety](#remediation-safety); see `aegis/settings.py` and [HTTP hardening](#http-hardening). Malformed values abort startup with an error naming the variable. If you reuse the Compose Prometheus, it is published on host port 9091, so set `PROMETHEUS_URL=http://localhost:9091`.
 
 ## Reliability
 
@@ -281,13 +297,14 @@ The engine is built to keep running when its dependencies do not.
 - **Verification reads like detection.** After a remediation, an empty result counts as cleared only while checkout answers scrapes; an unreadable or empty-without-liveness signal is never "cleared", so with Prometheus down (breaker open) the verification ends `unverified` and the incident is escalated instead of being reported fixed. `aegis_remediation_executions_total` counts `executed`, `failed`, `dry_run`, `verified` and `escalated`.
 - **Blind engine is degraded.** While any signal is unreadable the engine reports `degraded` (reason lists the signals) even though its loop is healthy, and `/api/engine/status` exposes every signal's state under `signals`.
 - **One failure does not stop the loop.** Each rule is evaluated independently; engine errors are logged (with traceback) and the next cycle runs after `AEGIS_POLL_SECONDS` (minimum 1 s). A crashed investigation records an `agent_error` event and returns the incident to `open`. Incidents left in `investigating` by a restart are investigated again at startup.
-- **Bounded LLM investigator.** With `OPENAI_API_KEY` set, each request times out after 20 s (one SDK retry), the whole investigation has a 60 s budget, at most 6 tool rounds with 8 tool calls each, tool results are cut to 8,000 characters and the whole prompt to 60,000. Any breach, malformed answer, or recommendation outside the remediation allowlist falls back to the local investigator, and the reason is stored as `fallback_reason`. Tool errors are returned to the model rather than aborting. Logs, metrics and runbooks are treated as untrusted input: the system prompt says so, the metrics tool takes only the names of Aegis's own queries (no PromQL), the logs tool returns just `ts`, `level`, `service`, `message`, `status`, `duration_ms`, `fault` and `dependency` (values cut to 200 characters; request ids and routes are left out), and `read_runbook` accepts only the runbooks that exist. Client-supplied `X-Request-Id` values are kept only if they are 1-64 characters of letters, digits, `.`, `_` or `-`. `fallback_reason` holds the error class (and HTTP status), not library error text.
+- **Bounded LLM investigator.** With `OPENAI_API_KEY` set, each request times out after 20 s (one SDK retry), the whole investigation has a 60 s budget, at most 6 tool rounds with 8 tool calls each, tool results are cut to 8,000 characters and the whole prompt to 60,000. Any breach, malformed answer, or recommendation outside the remediation allowlist falls back to the local investigator, and the reason is stored as `fallback_reason`. Tool errors are returned to the model rather than aborting. Logs, metrics and runbooks are treated as untrusted input: the system prompt says so, the metrics tool takes only the names of Aegis's own queries (no PromQL), the logs tool returns just `ts`, `level`, `service`, `message`, `status`, `duration_ms`, `fault` and `dependency` (values cut to 200 characters; request ids and routes are left out), `read_runbook` accepts only the runbooks that exist, and `find_similar_incidents` takes only a limit and returns finished incidents with the same root cause. Client-supplied `X-Request-Id` values are kept only if they are 1-64 characters of letters, digits, `.`, `_` or `-`. `fallback_reason` holds the error class (and HTTP status), not library error text.
 - **No stuck incidents.** An `open` incident resolves after `AEGIS_RESOLUTION_CYCLES` quiet cycles. A `recommendation_pending` incident whose signal has also been quiet that long resolves too, with a `recommendation_expired` event, because nobody needs to approve a fix for a problem that is gone; an approval that lands first wins. `investigating`, `approved` and `executing` incidents never auto-resolve: an approved action is an operator's committed decision and an executing one is mid-flight, so they stay until executed or closed with `POST /api/incidents/{id}/resolve`. An unreadable signal never expires or resolves anything.
 - **Quiet timelines.** The engine appends evidence on every poll, but an open incident's timeline gets a "Signal still active" event only when a rule starts firing for that incident or at most once per `AEGIS_SIGNAL_EVENT_INTERVAL` seconds (default 60) per rule, so a long incident does not add two events every 5 s poll. The evidence history (bounded by `AEGIS_MAX_EVIDENCE`) is unaffected.
 - **No lost updates.** Investigation results, approvals and remediation results are merged into the incident under the store lock, so evidence appended while they run is kept, and two concurrent approvals cannot both succeed (the second gets HTTP 409).
 - **Remediation failures are explicit.** A failed Execute records a `remediation_failed` event that says whether the target may have applied the request (for example after a read timeout), then returns the incident to `approved` so an operator can check and retry.
+- **Notifications never block.** Webhook delivery runs on one bounded background queue (100 events), retries transport errors, HTTP 5xx and 429 with exponential backoff, and drops events with a warning if a receiver stops reading. The engine and request path only enqueue.
 
-These limits are constants in `aegis/telemetry.py`, `aegis/agent.py` and `aegis/remediation.py`.
+These limits are constants in `aegis/telemetry.py`, `aegis/agent.py`, `aegis/remediation.py` and `aegis/notifications.py`.
 
 ## Remediation safety
 
@@ -301,6 +318,60 @@ Executing a fix is the one place Aegis changes state, so it is guarded in layers
 - **Guardrails.** `AEGIS_REMEDIATION_ALLOWED_ACTIONS` (default all four of `checkout:clear_fault,checkout:scale_simulation,inventory:clear_fault,inventory:scale_simulation`) is a per-target action allowlist, enforced at approval and again at execution; faults are additionally limited per target and scale is an integer from 1 to 3 (booleans and fractions are rejected). At most one execution may be in flight per target, and at most `AEGIS_REMEDIATION_MAX_PER_WINDOW` (default 5) executions per target per `AEGIS_REMEDIATION_WINDOW_SECONDS` (default 300) are allowed; beyond that Execute returns HTTP 429 with `Retry-After`. Attempts known not to have been applied do not count towards the limit.
 - **Dry run.** With `AEGIS_REMEDIATION_DRY_RUN=true` Execute runs every check, records a `remediation_dry_run` event and returns `status: dry_run` with the endpoint and payload it would have called; nothing is sent and the incident stays `approved`.
 - **Audit trail.** Every Execute outcome is an entry in `GET /api/audit` with the incident, approver, action, target, idempotency key and attempts: `execute`, `execute_replayed`, `execute_failed`, `execute_refused` (with a `reason`), `execute_dry_run`, plus `remediation_verified` and `remediation_escalated`. Manual `investigate`, `engine_run_once`, `approve`, `batch_approve` and `chaos_inject` calls are audited too. The audit log is the `audit_log` table in the database: entries survive restarts, are never pruned by retention and are never capped, and each one carries the caller's `client_ip` and `request_id` (the `X-Request-Id` header, or the one Aegis generated) when the entry was written while handling a request; entries written by background verification have neither. If the database refuses an audit write the error is logged and the request still completes, because the action has already happened.
+
+## Webhook notifications
+
+Set `AEGIS_WEBHOOK_URL` and a secret of at least 16 characters to send signed notifications for `incident.opened`, `incident.resolved` and `incident.escalated`. Delivery runs on a bounded background queue: the engine and request path never wait for the receiver, at most 100 events are queued, and a failed delivery is retried up to `AEGIS_WEBHOOK_MAX_ATTEMPTS` times with exponential backoff for transport errors, HTTP 5xx and 429. A 4xx response is not retried.
+
+Every request has:
+
+| Header | Value |
+|---|---|
+| `X-Aegis-Event` | `incident.opened`, `incident.resolved` or `incident.escalated` |
+| `X-Aegis-Delivery` | A unique delivery id |
+| `X-Aegis-Timestamp` | Unix seconds |
+| `X-Aegis-Signature` | `sha256=<HMAC-SHA256(secret, timestamp + "." + raw body)>` |
+
+The body is JSON with `event`, `delivery_id`, `occurred_at`, and a summary `incident` (`id`, `title`, `severity`, `status`, `root_cause_key`, `first_seen`, `resolved_at`). Escalations add `verification` and `rules`; resolutions add `resolution` (`automatic` or `manual`) and, for manual resolutions, `approver` and `note`.
+
+Verify the signature against the raw body before trusting it, and reject timestamps older than a few minutes to limit replay:
+
+```python
+import hashlib, hmac
+expected = "sha256=" + hmac.new(
+    secret.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256
+).hexdigest()
+hmac.compare_digest(expected, signature)
+```
+
+The URL is operator-configured, not user-supplied. The notifier sends only the incident summary above, never logs, evidence, or the API key. The Settings view shows each destination's delivered/failed/dropped counts, last success and failure times, queue depth and worker state, plus a **Test** button and **Pause**/**Resume** control for each destination, a **Resume all** action when anything is paused, and inline test status (queued, delivered, failed, or dropped). A bounded **Recent deliveries** log shows the newest 20 outcomes (the database keeps 200), can be filtered by destination, result, and date, and can be exported as CSV. The top bar summarizes whether notifications are online, partially paused, fully paused, stopped, or off. The same data is at `GET /api/notifications/status`, `GET /api/notifications/history`, and `aegis_notification_deliveries_total{destination,result}` is exported at `/metrics`.
+
+Pausing affects new deliveries only; events already on the bounded queue still drain. Pause state is stored in SQLite and restored before the notification worker starts. Test sends and pause/resume changes require `AEGIS_API_KEY` when one is configured, are rate-limited like other mutations, and are recorded in the audit log. A PagerDuty test sends a resolve with a throwaway dedup key rather than opening a real incident.
+
+`AEGIS_WEBHOOK_PAUSE_WINDOWS`, `AEGIS_SLACK_PAUSE_WINDOWS` and `AEGIS_PAGERDUTY_PAUSE_WINDOWS` add per-destination daily quiet windows, such as `22:00-07:00` or `22:00-07:00,12:00-12:30`. Windows may cross midnight and are wall-clock times in `AEGIS_NOTIFICATION_TIMEZONE` (default `UTC`, any IANA zone such as `Europe/Berlin`), so the windows stay right across DST changes. New notifications and test sends for that destination are suppressed during its window, while already-queued events drain. The Settings view can save different hours per destination; saved hours are stored in SQLite, apply immediately, survive restarts, and override the configured value until **Use configured** resets them. The Settings view and top bar show which destinations are scheduled, their windows, and the timezone they are read in.
+
+### Slack and PagerDuty adapters
+
+Set `AEGIS_SLACK_WEBHOOK_URL` to a Slack incoming-webhook URL to post a short message for each event. Set `AEGIS_PAGERDUTY_ROUTING_KEY` to an Events API v2 integration key to send `trigger` events for opens/escalations and a matching `resolve` for resolutions; `AEGIS_PAGERDUTY_EVENTS_URL` defaults to `https://events.pagerduty.com/v2/enqueue`. Both adapters share the bounded queue, retry policy, and incident summary fields with the generic webhook, and both are disabled by default.
+
+PagerDuty deduplicates on `aegis-<incident id>`, so a resolution closes the alert opened for that incident. Escalations use the same deduplication key and are marked critical when the incident is critical. Slack text is escaped so incident titles or resolution notes cannot inject a channel mention. These endpoints authenticate themselves through their URL or routing key; unlike the generic webhook, their requests are not HMAC-signed. The generic webhook remains available alongside them.
+
+### Webhook receiver demo
+
+`scripts/webhook_receiver.py` verifies the same signature locally and prints each event:
+
+```bash
+# Terminal 1: receive on the host
+AEGIS_WEBHOOK_SECRET=0123456789abcdef python3 scripts/webhook_receiver.py
+
+# Terminal 2: point Aegis at it, then start the stack
+# Add to .env:
+# AEGIS_WEBHOOK_URL=http://host.docker.internal:9099/aegis
+# AEGIS_WEBHOOK_SECRET=0123456789abcdef
+make start
+```
+
+Inject a fault (for example `python3 scripts/chaos.py --service inventory --fault dependency --duration 60`) and the receiver prints the opened and resolved events. The control container reaches the host as `host.docker.internal`; Compose includes the `host-gateway` mapping. The receiver binds `127.0.0.1` by default, so for the Compose demo pass `--host 0.0.0.0` (only on a trusted network), or run the control plane locally and keep the default loopback bind. A missing, stale, or invalid signature is rejected with HTTP 401 before the body is trusted.
 
 ## Operations
 
@@ -396,4 +467,4 @@ make down
 
 ## Current scope
 
-This repository provides dashboard and API-based incident visibility. Email, Slack, PagerDuty, and mobile notifications are not included yet. The demo uses simulated faults and simulated scaling instead of changing real infrastructure.
+This repository provides dashboard and API-based incident visibility. Email and mobile notifications are not included; signed webhooks and Slack/PagerDuty adapters are. The demo uses simulated faults and simulated scaling instead of changing real infrastructure.

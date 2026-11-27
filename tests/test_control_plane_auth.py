@@ -17,6 +17,12 @@ PROTECTED_ROUTES = [
     ("post", "/api/incidents/batch/approve"),
     ("post", "/api/chaos"),
     ("post", "/api/engine/run-once"),
+    ("post", "/api/notifications/test"),
+    ("post", "/api/notifications/resume-all"),
+    ("post", "/api/notifications/history/clear"),
+    ("post", "/api/notifications/webhook/pause"),
+    ("post", "/api/notifications/webhook/resume"),
+    ("post", "/api/notifications/webhook/windows"),
     ("get", "/api/audit"),
 ]
 
@@ -24,6 +30,9 @@ PROTECTED_ROUTES = [
 PUBLIC_ROUTES = [
     ("get", "/healthz"),
     ("get", "/api/incidents"),
+    ("get", "/api/notifications/status"),
+    ("get", "/api/notifications/history"),
+    ("get", "/api/notifications/history/export"),
 ]
 
 

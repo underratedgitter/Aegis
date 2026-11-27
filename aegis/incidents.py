@@ -14,19 +14,24 @@ from typing import TYPE_CHECKING, Any
 from aegis.agent import AgentInvestigator
 from aegis.anomaly import RollingZScoreDetector
 from aegis.models import BLIND_ROOT, LIVENESS_RULE, AlertRule, Severity
+from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
 from aegis.queries import (
     CHECKOUT_CPU_BURN,
     CHECKOUT_DOWN,
     CHECKOUT_ERROR_RATE,
     CHECKOUT_P95_LATENCY,
+    CHECKOUT_SLO_BURN_RATE,
     DEPENDENCY_ERROR_THRESHOLD,
     INVENTORY_DEPENDENCY_ERRORS,
+    SLO_BURN_THRESHOLD,
+    build_slo_burn_rate,
 )
 from aegis.storage import Store, utc_now
 
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+    from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.telemetry import Telemetry
 
@@ -77,6 +82,14 @@ RULES = (
         root_cause_key="service:checkout",
     ),
     AlertRule(
+        name="checkout_slo_burn",
+        title="Checkout is burning its availability error budget too fast",
+        severity=Severity.HIGH,
+        query=CHECKOUT_SLO_BURN_RATE,
+        threshold=SLO_BURN_THRESHOLD,
+        root_cause_key="service:checkout",
+    ),
+    AlertRule(
         name="checkout_p95_latency",
         title="Checkout p95 latency is elevated",
         severity=Severity.MEDIUM,
@@ -110,22 +123,46 @@ RULES = (
     ),
 )
 
-RULES_BY_NAME = {rule.name: rule for rule in RULES}
+def rules_for(settings: Settings) -> tuple[AlertRule, ...]:
+    """The default rules with the SLO query and threshold taken from settings."""
+    return tuple(
+        rule.model_copy(
+            update={
+                "query": build_slo_burn_rate(settings.slo_target, settings.slo_burn_window),
+                "threshold": settings.slo_burn_threshold,
+            }
+        )
+        if rule.name == "checkout_slo_burn"
+        else rule
+        for rule in RULES
+    )
+
 
 # LIVENESS_RULE (models.py) reads whether the checkout target is alive, which decides
 # whether an empty result from the others means "quiet" or "unknown".
 INVENTORY_DEPENDENCY_RULE = "inventory_dependency_errors"
 DEPENDENCY_ROOT = "dependency:inventory"
-DEPENDENCY_SYMPTOMS = frozenset({"checkout_error_rate", "checkout_p95_latency"})
+DEPENDENCY_SYMPTOMS = frozenset(
+    {"checkout_error_rate", "checkout_slo_burn", "checkout_p95_latency"}
+)
 
 
 class IncidentEngine:
     """Main engine for detecting, correlating, and resolving incidents."""
 
-    def __init__(self, settings: Settings, store: Store, telemetry: Telemetry):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        telemetry: Telemetry,
+        notifier: WebhookNotifier | None = None,
+    ):
         self.settings = settings
         self.store = store
         self.telemetry = telemetry
+        self.notifier = notifier
+        self.rules = rules_for(settings)
+        self.rules_by_name = {rule.name: rule for rule in self.rules}
         self.detector = RollingZScoreDetector()
         self.agent = AgentInvestigator(settings, store, telemetry)
         self._stop = threading.Event()
@@ -220,7 +257,7 @@ class IncidentEngine:
         unverified: set[str] = set()
         readings = self._read_all()
 
-        for rule in RULES:
+        for rule in self.rules:
             try:
                 incident = self._evaluate_rule(rule, readings, unverified)
             except Exception:
@@ -284,9 +321,11 @@ class IncidentEngine:
         is a quiet service (no traffic, no error series yet), which is healthy. When
         that cannot be confirmed it is missing data, which says nothing about health.
         """
-        readings = {rule.name: self._read(rule) for rule in RULES}
+        readings = {rule.name: self._read(rule) for rule in self.rules}
         liveness = readings[LIVENESS_RULE]
-        live = liveness.value is not None and not RULES_BY_NAME[LIVENESS_RULE].fires(liveness.value)
+        live = liveness.value is not None and not self.rules_by_name[LIVENESS_RULE].fires(
+            liveness.value
+        )
         # Prometheus answered and says checkout is down: its other series are gone because
         # the service is, which is the checkout_down incident's story and not a blind spot.
         down = liveness.value is not None and not live
@@ -388,6 +427,8 @@ class IncidentEngine:
         incident, created = self.store.upsert_incident(
             "inc-" + uuid.uuid4().hex[:10], title, severity.value, root, evidence
         )
+        if created or reopened:
+            self._notify(EVENT_OPENED, incident, reopened=reopened)
         if (
             investigate
             and (created or reopened)
@@ -532,9 +573,10 @@ class IncidentEngine:
 
             status = incident["status"]
             # Atomic: an approval that landed since the read above keeps the incident alive.
-            if self.store.merge_incident(
+            resolved = self.store.merge_incident(
                 incident_id, status="resolved", resolved_at=utc_now(), only_if_status={status}
-            ):
+            )
+            if resolved:
                 if status == "open":
                     self.store.add_event(
                         incident_id, "resolved", "Signals returned below the alert threshold"
@@ -546,6 +588,12 @@ class IncidentEngine:
                         "Signals returned below the alert threshold before the recommendation "
                         "was approved; the recommendation expired",
                     )
+                self._notify(
+                    EVENT_RESOLVED,
+                    resolved,
+                    resolution="automatic",
+                    reason="signals_cleared" if status == "open" else "recommendation_expired",
+                )
             self._misses.pop(incident_id, None)
 
     def _prune_history(self) -> None:
@@ -575,3 +623,12 @@ class IncidentEngine:
                 "Aegis cannot read this incident's signal; it will not auto-resolve until it can",
             )
         self._degraded = degraded
+
+    def _notify(self, event: str, incident: dict[str, Any], **extra: Any) -> None:
+        """Queue a notification; a notifier failure must never fail detection."""
+        if self.notifier is None:
+            return
+        try:
+            self.notifier.notify(event, incident, **extra)
+        except Exception:
+            logger.exception("Queueing %s notification for %s failed", event, incident.get("id"))

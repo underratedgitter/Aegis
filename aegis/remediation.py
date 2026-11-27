@@ -22,11 +22,13 @@ from aegis.models import (
     RemediationAction,
     VerificationState,
 )
+from aegis.notifications import EVENT_ESCALATED
 from aegis.storage import Store, utc_now
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.telemetry import Telemetry
 
@@ -115,11 +117,13 @@ class RemediationExecutor:
         *,
         telemetry: Telemetry | None = None,
         audit: Callable[[str, dict[str, Any]], None] | None = None,
+        notifier: WebhookNotifier | None = None,
     ):
         self.settings = settings
         self.store = store
         self.telemetry = telemetry
         self._audit = audit
+        self.notifier = notifier
         self.targets = {
             "checkout": settings.checkout_url,
             "inventory": settings.inventory_url,
@@ -610,7 +614,22 @@ class RemediationExecutor:
         self._record(
             "remediation_escalated", **detail, state=state.value, previous_severity=previous_severity
         )
+        self._notify(
+            EVENT_ESCALATED,
+            self.store.get_incident(incident_id) or incident,
+            verification=state.value,
+            rules=rules,
+        )
         return state.value
+
+    def _notify(self, event: str, incident: dict[str, Any], **extra: Any) -> None:
+        """Queue a notification; a notifier failure must never break verification."""
+        if self.notifier is None:
+            return
+        try:
+            self.notifier.notify(event, incident, **extra)
+        except Exception:
+            logger.exception("Queueing %s notification for %s failed", event, incident.get("id"))
 
     def _previous_attempt_applied(self, incident: dict[str, Any]) -> bool | None:
         """Whether an attempt of unknown outcome took effect: True, False, or None if unknowable."""
@@ -621,10 +640,10 @@ class RemediationExecutor:
     def _signal_readings(self, incident: dict[str, Any]) -> list[dict[str, Any]]:
         """Re-read every alert rule that fired for the incident."""
         # Deferred: aegis.incidents imports aegis.agent, which imports this module.
-        from aegis.incidents import RULES
+        from aegis.incidents import rules_for
 
         assert self.telemetry is not None
-        rules = {rule.name: rule for rule in RULES}
+        rules = {rule.name: rule for rule in rules_for(self.settings)}
         data = incident["data"]
         entries = [*data.get("evidence", []), data.get("latest_evidence")]
         names = dict.fromkeys(

@@ -14,7 +14,12 @@ import httpx
 from aegis.breaker import CircuitBreaker
 from aegis.errors import error_summary
 from aegis.models import MetricSnapshot, SLOSnapshot, TelemetryStatus
-from aegis.queries import CHECKOUT_ERRORS_30M, CHECKOUT_REQUESTS_30M, SNAPSHOT_QUERIES
+from aegis.queries import (
+    CHECKOUT_ERRORS_30M,
+    CHECKOUT_REQUESTS_30M,
+    SNAPSHOT_QUERIES,
+    build_slo_burn_rate,
+)
 from aegis.selfmetrics import BACKEND_ERRORS
 
 if TYPE_CHECKING:
@@ -132,23 +137,30 @@ class Telemetry:
 
     def metric_snapshot(self) -> list[MetricSnapshot]:
         """Get a snapshot of all key metrics."""
+        queries = dict(SNAPSHOT_QUERIES)
+        # The SLO query depends on the configured target and burn window; the other
+        # snapshot queries are fixed.
+        queries["checkout_slo_burn_rate"] = build_slo_burn_rate(
+            self.settings.slo_target, self.settings.slo_burn_window
+        )
         return [
             MetricSnapshot(name=name, **self.prometheus_query(query))
-            for name, query in SNAPSHOT_QUERIES.items()
+            for name, query in queries.items()
         ]
 
     def slo_snapshot(self) -> SLOSnapshot:
         """Calculate the current SLO status for checkout service."""
         total = self.prometheus_query(CHECKOUT_REQUESTS_30M).get("value")
         errors = self.prometheus_query(CHECKOUT_ERRORS_30M).get("value")
-        target = 0.995
+        target = self.settings.slo_target
+        window = self.settings.slo_window
         if not total:
             return SLOSnapshot(
                 name="checkout availability",
                 target=target,
                 actual=None,
                 error_budget_remaining=None,
-                window="30m",
+                window=window,
             )
         error_rate = (errors or 0.0) / total
         actual = max(0.0, 1.0 - error_rate)
@@ -158,7 +170,8 @@ class Telemetry:
             target=target,
             actual=actual,
             error_budget_remaining=max(0.0, 1.0 - budget_consumed),
-            window="30m",
+            burn_rate=round(budget_consumed, 2),
+            window=window,
         )
 
     @staticmethod

@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from aegis.settings import Settings, SettingsError
+from aegis.settings import Settings, SettingsError, parse_pause_windows
 
 
 class TestEnvironmentResolution:
@@ -164,6 +164,164 @@ class TestFailFastValidation:
     def test_missing_api_key_is_allowed_for_demo_mode(self, monkeypatch):
         monkeypatch.delenv("AEGIS_API_KEY", raising=False)
         assert Settings().api_key == ""
+
+
+class TestWebhookSettings:
+    def test_a_url_requires_a_long_enough_secret(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_WEBHOOK_URL", "https://hooks.example.test/aegis")
+        monkeypatch.setenv("AEGIS_WEBHOOK_SECRET", "short")
+        with pytest.raises(SettingsError, match="AEGIS_WEBHOOK_SECRET"):
+            Settings()
+
+    def test_a_malformed_url_is_rejected(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_WEBHOOK_URL", "ftp://hooks.example.test/aegis")
+        monkeypatch.setenv("AEGIS_WEBHOOK_SECRET", "0123456789abcdef")
+        with pytest.raises(SettingsError, match="AEGIS_WEBHOOK_URL"):
+            Settings()
+
+    def test_valid_webhook_settings_are_accepted(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_WEBHOOK_URL", "https://hooks.example.test/aegis")
+        monkeypatch.setenv("AEGIS_WEBHOOK_SECRET", "0123456789abcdef")
+        settings = Settings()
+        assert settings.webhook_url.endswith("/aegis")
+        assert settings.webhook_max_attempts == 3
+
+    def test_too_many_attempts_are_rejected(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_WEBHOOK_MAX_ATTEMPTS", "6")
+        with pytest.raises(SettingsError, match="AEGIS_WEBHOOK_MAX_ATTEMPTS must be at most 5"):
+            Settings()
+
+
+class TestSloSettings:
+    def test_defaults(self, monkeypatch):
+        for name in (
+            "AEGIS_SLO_TARGET",
+            "AEGIS_SLO_WINDOW",
+            "AEGIS_SLO_BURN_THRESHOLD",
+            "AEGIS_SLO_BURN_WINDOW",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+        settings = Settings()
+
+        assert settings.slo_target == 0.995
+        assert settings.slo_window == "30m"
+        assert settings.slo_burn_threshold == 6.0
+        assert settings.slo_burn_window == "2m"
+
+    def test_float_env_is_parsed(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_SLO_TARGET", "0.99")
+        monkeypatch.setenv("AEGIS_SLO_BURN_THRESHOLD", "4.5")
+
+        settings = Settings()
+
+        assert settings.slo_target == 0.99
+        assert settings.slo_burn_threshold == 4.5
+
+    @pytest.mark.parametrize("value", ["0", "1", "-0.1", "1.1", "soon"])
+    def test_invalid_target_is_rejected(self, monkeypatch, value):
+        monkeypatch.setenv("AEGIS_SLO_TARGET", value)
+        with pytest.raises(SettingsError, match="AEGIS_SLO_TARGET"):
+            Settings()
+
+    @pytest.mark.parametrize("value", ["0", "-1", "soon"])
+    def test_invalid_threshold_is_rejected(self, monkeypatch, value):
+        monkeypatch.setenv("AEGIS_SLO_BURN_THRESHOLD", value)
+        with pytest.raises(SettingsError, match="AEGIS_SLO_BURN_THRESHOLD"):
+            Settings()
+
+    @pytest.mark.parametrize("name", ["AEGIS_SLO_WINDOW", "AEGIS_SLO_BURN_WINDOW"])
+    @pytest.mark.parametrize("value", ["", "30", "2x", "0m", "1.5h"])
+    def test_invalid_windows_are_rejected(self, monkeypatch, name, value):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(SettingsError, match=name):
+            Settings()
+
+    def test_burn_window_cannot_exceed_the_slo_window(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_SLO_WINDOW", "5m")
+        monkeypatch.setenv("AEGIS_SLO_BURN_WINDOW", "10m")
+        with pytest.raises(SettingsError, match="AEGIS_SLO_BURN_WINDOW"):
+            Settings()
+
+    def test_equal_windows_are_allowed(self):
+        settings = Settings(slo_window="5m", slo_burn_window="5m")
+        assert settings.slo_burn_window == "5m"
+
+
+class TestChatAdapterSettings:
+    def test_adapters_are_optional(self):
+        settings = Settings()
+        assert settings.slack_webhook_url == ""
+        assert settings.pagerduty_routing_key == ""
+        assert settings.pagerduty_events_url == "https://events.pagerduty.com/v2/enqueue"
+
+    def test_slack_url_is_validated_without_echoing_it(self):
+        with pytest.raises(SettingsError, match="AEGIS_SLACK_WEBHOOK_URL") as exc:
+            Settings(slack_webhook_url="ftp://hooks.slack.test/secret-path")
+        assert "secret-path" not in str(exc.value)
+
+    def test_valid_slack_url_is_accepted_without_the_generic_webhook_secret(self):
+        settings = Settings(slack_webhook_url="https://hooks.slack.test/services/example")
+        assert settings.slack_webhook_url.endswith("/example")
+
+    def test_pagerduty_key_requires_a_valid_events_url(self):
+        with pytest.raises(SettingsError, match="AEGIS_PAGERDUTY_EVENTS_URL"):
+            Settings(
+                pagerduty_routing_key="x" * 32,
+                pagerduty_events_url="not-a-url",
+            )
+
+    def test_pagerduty_key_has_a_bounded_length(self):
+        with pytest.raises(SettingsError, match="AEGIS_PAGERDUTY_ROUTING_KEY"):
+            Settings(pagerduty_routing_key="x" * 256)
+
+
+class TestNotificationPauseWindows:
+    def test_empty_by_default(self):
+        settings = Settings()
+        assert settings.pause_windows_for("webhook") == ()
+        assert settings.pause_windows_for("slack") == ()
+        assert settings.pause_windows_for("pagerduty") == ()
+
+    def test_daily_windows_are_parsed_per_destination_and_can_cross_midnight(self):
+        settings = Settings(
+            webhook_pause_windows="22:00-07:00",
+            slack_pause_windows="12:00-12:30",
+        )
+        assert settings.pause_windows_for("webhook") == ((22 * 60, 7 * 60),)
+        assert settings.pause_windows_for("slack") == ((12 * 60, 12 * 60 + 30),)
+        assert settings.pause_windows_for("pagerduty") == ()
+
+    def test_a_saved_window_list_parses_like_the_configured_one(self):
+        assert parse_pause_windows("22:00-07:00, 12:00-12:30") == ((22 * 60, 7 * 60), (12 * 60, 12 * 60 + 30))
+        assert parse_pause_windows("") == ()
+
+    def test_windows_are_read_in_the_configured_timezone(self):
+        assert Settings().notification_timezone == "UTC"
+        assert str(Settings(notification_timezone="Europe/Berlin").notification_tz) == "Europe/Berlin"
+
+    @pytest.mark.parametrize("value", ["", "Mars/Olympus", "Europe/Berl in", "../etc/passwd"])
+    def test_unknown_timezones_name_the_variable(self, monkeypatch, value):
+        monkeypatch.setenv("AEGIS_NOTIFICATION_TIMEZONE", value)
+        with pytest.raises(SettingsError, match="AEGIS_NOTIFICATION_TIMEZONE"):
+            Settings()
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "AEGIS_WEBHOOK_PAUSE_WINDOWS",
+            "AEGIS_SLACK_PAUSE_WINDOWS",
+            "AEGIS_PAGERDUTY_PAUSE_WINDOWS",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "value",
+        ["24:00-07:00", "7:00-08:00", "22:00-22:00", "22:00", "22:00-07:00,"],
+    )
+    def test_malformed_windows_name_the_variable(self, monkeypatch, name, value):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(SettingsError, match=name):
+            Settings()
 
 
 class TestCorsOrigins:

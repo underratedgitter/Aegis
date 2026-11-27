@@ -71,6 +71,21 @@ input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding
 .field-row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 .form-stack { display:grid; gap:16px; align-content:start; }
 .form-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.notification-actions { margin-top:12px; }
+.notification-windows:empty { display:none; }
+.notification-windows { margin-top:14px; }
+.window-forms { display:grid; gap:10px; }
+.window-form { display:grid; gap:8px; padding:12px; border:1px solid var(--line); border-radius:10px; background:var(--bg-soft); }
+.window-form .form-actions { align-items:center; gap:8px; }
+.notification-history { margin-top:18px; }
+.history-head { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.history-title { margin-bottom:4px; font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
+.history-filters { display:flex; align-items:flex-end; gap:10px; flex-wrap:wrap; }
+.history-filters label { display:grid; gap:4px; color:var(--muted); font-size:11px; }
+.history-filters select { padding:5px 8px; font-size:12px; }
+.test-result { font-size:11px; color:var(--muted); }
+.test-result.is-ok { color:var(--accent); }
+.test-result.is-warn { color:var(--amber); }
 .check { display:flex; align-items:center; gap:10px; }
 .links { display:flex; gap:8px; flex-wrap:wrap; }
 .search-field { position:relative; flex:1; min-width:0; }
@@ -193,6 +208,13 @@ input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding
 .signal-box dd { font-size:13px; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .signal-box .wide { grid-column:1 / -1; }
 .evidence { display:grid; gap:6px; }
+.similar-list { list-style:none; margin:0; padding:0; display:grid; gap:8px; }
+.similar-list li { border-left:2px solid var(--line-2); background:var(--panel-2); border-radius:0 8px 8px 0; padding:9px 12px; }
+.similar-list a { display:block; color:var(--text); text-decoration:none; }
+.similar-list a:hover strong { text-decoration:underline; }
+.similar-list strong { font-size:13px; }
+.similar-list small { display:block; color:var(--muted); font-size:11px; margin-top:3px; }
+.similar-list p { margin:6px 0 0; color:var(--muted); font-size:12px; }
 .evidence details { border-left:2px solid var(--blue); background:#142031; border-radius:0 8px 8px 0; font-size:12px; }
 .evidence summary { display:grid; gap:1px; padding:7px 10px; cursor:pointer; list-style:none; }
 .evidence summary::-webkit-details-marker { display:none; }

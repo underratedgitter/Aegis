@@ -1,4 +1,4 @@
-.PHONY: start up down logs backup test test-cov lint format typecheck chaos e2e-reliability clean help
+.PHONY: start up down logs backup test test-cov lint format typecheck chaos e2e-reliability webhook-receiver clean help
 
 # Default target
 help:
@@ -16,6 +16,7 @@ help:
 	@echo "  make typecheck - Run type checker"
 	@echo "  make chaos     - Inject chaos into inventory service"
 	@echo "  make e2e-reliability - Fault-injection proof on a separate Compose project (E2E_PROJECT, E2E_PORT_BASE)"
+	@echo "  make webhook-receiver - Receive signed webhook events locally (AEGIS_WEBHOOK_SECRET required)"
 	@echo "  make clean     - Remove temporary files"
 	@echo ""
 
@@ -59,6 +60,10 @@ chaos:
 
 e2e-reliability:
 	./scripts/e2e_reliability.sh
+
+webhook-receiver:
+	@test -n "$$AEGIS_WEBHOOK_SECRET" || (echo "Set AEGIS_WEBHOOK_SECRET to the same value as Aegis" >&2; exit 1)
+	python3 scripts/webhook_receiver.py
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true

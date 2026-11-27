@@ -1,0 +1,238 @@
+"""Headless-browser smoke test for the Settings notification controls.
+
+This is intentionally a real browser test: it starts the control plane and a
+signed local receiver, then drives the shipped UI. It skips when Playwright or a
+Chrome/Chromium executable is unavailable, so the normal unit suite still runs
+on machines without a browser.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+import pytest
+
+pytest.importorskip("playwright.sync_api")
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+SECRET = "0123456789abcdef"
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def chrome_executable() -> str | None:
+    candidates = [
+        os.getenv("CHROME_PATH"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+    ]
+    return next((path for path in candidates if path and Path(path).is_file()), None)
+
+
+def wait_for_health(url: str, process: subprocess.Popen[bytes]) -> None:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(f"control plane exited with {process.returncode}")
+        try:
+            if httpx.get(f"{url}/healthz", timeout=0.5).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError("control plane did not become healthy")
+
+
+def test_settings_notification_controls_in_a_browser(tmp_path):
+    chrome = chrome_executable()
+    if chrome is None:
+        pytest.skip("Chrome or Chromium is not installed")
+
+    receiver_path = ROOT / "scripts" / "webhook_receiver.py"
+    spec = importlib.util.spec_from_file_location("webhook_receiver", receiver_path)
+    assert spec is not None and spec.loader is not None
+    receiver_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(receiver_module)
+    make_handler = receiver_module.make_handler
+
+    received: list[dict] = []
+    receiver = ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_handler(SECRET, 300, on_event=received.append)
+    )
+    receiver_thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    receiver_thread.start()
+    receiver_url = f"http://127.0.0.1:{receiver.server_address[1]}/hook"
+
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env.update(
+        {
+            "PORT": str(port),
+            "AEGIS_HOST": "127.0.0.1",
+            "AEGIS_DB_PATH": str(tmp_path / "aegis.db"),
+            "AEGIS_LOG_DIR": str(tmp_path / "logs"),
+            "AEGIS_RUNBOOK_DIR": str(ROOT / "runbooks"),
+            "AEGIS_API_KEY": "",
+            "AEGIS_WEBHOOK_URL": receiver_url,
+            "AEGIS_WEBHOOK_SECRET": SECRET,
+            "AEGIS_WEBHOOK_TIMEOUT_SECONDS": "1",
+            "AEGIS_WEBHOOK_BACKOFF_MS": "0",
+            "AEGIS_SLACK_WEBHOOK_URL": "",
+            "AEGIS_PAGERDUTY_ROUTING_KEY": "",
+            "AEGIS_WEBHOOK_PAUSE_WINDOWS": "",
+            "AEGIS_SLACK_PAUSE_WINDOWS": "",
+            "AEGIS_PAGERDUTY_PAUSE_WINDOWS": "",
+            "AEGIS_POLL_SECONDS": "1",
+            "AEGIS_BLIND_SECONDS": "0",
+            "AEGIS_DETECTION_CYCLES": "1",
+            "AEGIS_RESOLUTION_CYCLES": "1",
+            "PROMETHEUS_URL": "http://127.0.0.1:1",
+            "LOKI_URL": "http://127.0.0.1:1",
+            "CHECKOUT_URL": "http://127.0.0.1:1",
+            "INVENTORY_URL": "http://127.0.0.1:1",
+        }
+    )
+    env.pop("OPENAI_API_KEY", None)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "aegis.control_main"],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_for_health(base_url, process)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=True, args=["--no-sandbox"]
+            )
+            try:
+                page = browser.new_page()
+                page.goto(f"{base_url}/#/settings", wait_until="domcontentloaded")
+                expect(page.locator("#set-notifications")).to_contain_text(
+                    "Signed webhook", timeout=10_000
+                )
+                expect(page.locator("#set-notification-controls")).to_contain_text(
+                    "Test Signed webhook"
+                )
+
+                page.get_by_role("button", name="Test Signed webhook").click()
+                expect(page.locator("#set-notification-controls")).to_contain_text(
+                    "Test delivered", timeout=10_000
+                )
+                assert received and received[0]["event"] == "notification.test"
+                expect(page.locator("#set-notification-history")).to_contain_text(
+                    "Recent deliveries"
+                )
+                expect(page.get_by_role("link", name="Export CSV")).to_have_attribute(
+                    "href", re.compile(r"/api/notifications/history/export\?limit=100")
+                )
+
+                page.get_by_role("button", name="Pause Signed webhook").click()
+                expect(page.locator("#set-notification-controls")).to_contain_text(
+                    "Resume Signed webhook"
+                )
+                expect(page.locator("#notification-status")).to_contain_text(
+                    "notifications paused"
+                )
+
+                page.get_by_role("button", name="Resume all").click()
+                expect(page.locator("#set-notification-controls")).to_contain_text(
+                    "Pause Signed webhook"
+                )
+                expect(page.locator("#notification-status")).to_contain_text(
+                    "notifications online"
+                )
+
+                # Quiet hours saved from Settings replace the configured value until reset.
+                windows = page.locator('[data-windows-form="webhook"] input[name="windows"]')
+                windows.fill("22:00-07:00")
+                page.get_by_role("button", name="Save hours").click()
+                expect(page.locator("#set-notification-windows")).to_contain_text(
+                    "Saved in Aegis", timeout=10_000
+                )
+                expect(windows).to_have_value("22:00-07:00")
+
+                # A window covering now makes the next change visible in the UI.
+                now = datetime.now(UTC)
+                start = (now - timedelta(minutes=1)).strftime("%H:%M")
+                end = (now + timedelta(hours=1)).strftime("%H:%M")
+                windows.fill(f"{start}-{end}")
+                page.get_by_role("button", name="Save hours").click()
+                expect(page.locator("#set-notification-controls")).to_contain_text(
+                    "until", timeout=10_000
+                )
+                expect(page.locator("#notification-status")).to_contain_text(
+                    "notifications quiet"
+                )
+
+                page.get_by_role("button", name="Use configured").click()
+                expect(page.locator("#set-notification-windows")).to_contain_text(
+                    "From configuration", timeout=10_000
+                )
+                expect(windows).to_have_value("")
+
+                # Visual layout guard (no pixel baseline): the notification panels must
+                # fit the viewport and keep their controls rendered at a usable size,
+                # so a CSS regression cannot silently clip the Settings editor.
+                page.screenshot(path=str(tmp_path / "settings.png"), full_page=True)
+                assert (tmp_path / "settings.png").stat().st_size > 10_000
+                layout = page.evaluate(
+                    """() => {
+                      const viewport = document.documentElement.clientWidth;
+                      const problems = [];
+                      for (const selector of [
+                        '#set-notification-controls',
+                        '#set-notification-windows',
+                        '#set-notification-history',
+                      ]) {
+                        const panel = document.querySelector(selector);
+                        if (!panel) { problems.push(`${selector}:missing`); continue; }
+                        const box = panel.getBoundingClientRect();
+                        if (box.width < 200 || box.height < 20) problems.push(`${selector}:collapsed`);
+                        if (box.right > viewport + 1) problems.push(`${selector}:overflow`);
+                        if (panel.scrollWidth > panel.clientWidth + 1) problems.push(`${selector}:h-scroll`);
+                        for (const control of panel.querySelectorAll('button, input')) {
+                          const controlBox = control.getBoundingClientRect();
+                          if (controlBox.width < 8 || controlBox.height < 8) {
+                            problems.push(`${selector}:hidden-control`);
+                            break;
+                          }
+                        }
+                      }
+                      return problems;
+                    }"""
+                )
+                assert layout == []
+            finally:
+                browser.close()
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        receiver.shutdown()
+        receiver.server_close()
+        receiver_thread.join(timeout=5)

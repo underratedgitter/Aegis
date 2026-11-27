@@ -73,6 +73,22 @@ class TestMetricsTool:
         assert telemetry.queries == [SNAPSHOT_QUERIES["checkout_error_rate"]]
         assert result["value"] == 1.0
 
+    def test_the_slo_metric_uses_the_configured_target_and_window(self, tmp_path):
+        settings = Settings(
+            db_path=str(tmp_path / "db.sqlite"),
+            log_dir=str(tmp_path / "logs"),
+            runbook_dir=str(RUNBOOKS),
+            slo_target=0.99,
+            slo_burn_window="5m",
+        )
+        telemetry = FakeTelemetry()
+        agent = AgentInvestigator(settings, Store(settings.db_path), telemetry)
+
+        agent._call_tool("get_current_metrics", {"metric": "checkout_slo_burn_rate"}, "inc")
+
+        assert "[5m]" in telemetry.queries[0]
+        assert "/ 0.01" in telemetry.queries[0]
+
     @pytest.mark.parametrize("arguments", [{"query": "up"}, {"metric": "up"}, {"metric": "sum(up)"}])
     def test_arbitrary_promql_is_refused(self, tmp_path, arguments):
         agent, _, telemetry = _agent(tmp_path)

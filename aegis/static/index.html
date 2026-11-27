@@ -62,6 +62,7 @@
           </div>
           <div class="topbar-actions">
             <span id="engine-status" class="pill pill-muted" role="status">connecting</span>
+            <span id="notification-status" class="pill pill-muted" role="status">notifications</span>
             <span id="last-updated" class="updated">Loading…</span>
             <button type="button" class="btn btn-ghost btn-icon" data-action="refresh" aria-label="Refresh data" title="Refresh data"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"/></svg></button>
             <a id="key-chip" class="btn btn-ghost" href="#/settings" title="API key settings"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-key"/></svg><span id="key-chip-text">No key</span></a>
@@ -246,6 +247,15 @@
                 <div id="set-engine-status"></div>
                 <div class="form-actions"><button type="button" id="run-once" class="btn" data-action="run-once"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-play"/></svg>Run detection cycle</button></div>
                 <div id="run-once-result" class="result-box"></div>
+              </div>
+            </section>
+            <section class="panel" aria-labelledby="set-notifications-h">
+              <div class="panel-head"><div><p class="eyebrow">Outbound</p><h2 id="set-notifications-h">Notifications</h2></div></div>
+              <div class="panel-body">
+                <div id="set-notifications"></div>
+                <div id="set-notification-controls" class="form-actions notification-actions"></div>
+                <div id="set-notification-windows" class="notification-windows"></div>
+                <div id="set-notification-history" class="notification-history"></div>
               </div>
             </section>
             <section class="panel" aria-labelledby="set-health-h">

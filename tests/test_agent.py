@@ -1,7 +1,7 @@
 from aegis.agent import AgentInvestigator
 from aegis.models import MetricSnapshot
 from aegis.settings import Settings
-from aegis.storage import Store
+from aegis.storage import Store, utc_now
 
 
 class FakeTelemetry:
@@ -90,6 +90,50 @@ class TestToolResultsAreSerialisable:
         assert action == "clear_fault"
         assert target == "inventory"
         executor.close()
+
+
+def test_local_investigator_cites_past_incidents_with_the_same_root(tmp_path):
+    settings = Settings(
+        db_path=str(tmp_path / "db.sqlite"), log_dir=str(tmp_path / "logs"), runbook_dir="runbooks"
+    )
+    store = Store(settings.db_path)
+    store.upsert_incident("inc-memory-old", "old", "high", "dependency:inventory", {"value": 1})
+    store.merge_incident(
+        "inc-memory-old",
+        {
+            "investigation": {"hypothesis": "Inventory failed before.", "confidence": "high"},
+            "recommendation": {
+                "action": "clear_fault",
+                "target": "inventory",
+                "parameters": {"fault": "dependency"},
+                "reason": "safe",
+            },
+            "remediation": {"verification": {"state": "verified"}},
+        },
+    )
+    store.update_incident("inc-memory-old", status="resolved", resolved_at=utc_now())
+    current, _ = store.upsert_incident(
+        "inc-memory-new", "new", "high", "dependency:inventory", {"value": 1}
+    )
+
+    result = AgentInvestigator(settings, store, FakeTelemetry()).investigate(current["id"])
+
+    memory = [item for item in result["evidence"] if item["source"] == "incident_memory"]
+    assert len(memory) == 1
+    assert "clear_fault on inventory" in memory[0]["detail"]
+    assert "verification=verified" in memory[0]["detail"]
+    assert "find_similar_incidents" in result["tools_used"]
+
+
+def test_the_llm_can_ask_for_past_incidents(tmp_path):
+    settings = Settings(
+        db_path=str(tmp_path / "db.sqlite"), log_dir=str(tmp_path / "logs"), runbook_dir="runbooks"
+    )
+    agent = AgentInvestigator(settings, Store(settings.db_path), FakeTelemetry())
+
+    names = {tool["function"]["name"] for tool in agent._tool_schemas()}
+
+    assert "find_similar_incidents" in names
 
 
 class TestMalformedLlmOutput:

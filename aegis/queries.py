@@ -43,6 +43,30 @@ CHECKOUT_ERRORS_30M: Final = (
     f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES},status=~"5.."}}[30m]))'
 )
 
+# Checkout availability SLO defaults; Settings can override the target and windows.
+SLO_TARGET: Final = 0.995
+SLO_WINDOW: Final = "30m"
+# Fast burn: 6x the sustainable error rate over a short window, with a traffic floor
+# so one error on a nearly idle service cannot look like a budget emergency.
+SLO_BURN_WINDOW: Final = "2m"
+SLO_BURN_THRESHOLD: Final = 6.0
+SLO_MIN_REQUEST_RATE: Final = 0.5
+
+
+def build_slo_burn_rate(target: float = SLO_TARGET, window: str = SLO_BURN_WINDOW) -> str:
+    """PromQL for the error-budget burn rate at `target` availability over `window`."""
+    error_budget = f"{1.0 - target:.10g}"
+    return (
+        f'sum(rate(aegis_http_requests_total{{service="checkout",{API_ROUTES},status=~"5.."}}'
+        f'[{window}])) '
+        f'/ clamp_min(sum(rate(aegis_http_requests_total{{service="checkout",{API_ROUTES}}}'
+        f'[{window}])), {SLO_MIN_REQUEST_RATE}) '
+        f'/ {error_budget}'
+    )
+
+
+CHECKOUT_SLO_BURN_RATE: Final = build_slo_burn_rate()
+
 # Above this rate, checkout symptoms are attributed to the inventory dependency
 # rather than to checkout itself.
 DEPENDENCY_ERROR_THRESHOLD: Final = 0.05
@@ -52,4 +76,5 @@ SNAPSHOT_QUERIES: Final[dict[str, str]] = {
     "checkout_p95_latency": CHECKOUT_P95_LATENCY,
     "inventory_dependency_errors": INVENTORY_DEPENDENCY_ERRORS,
     "checkout_cpu_burn": CHECKOUT_CPU_BURN,
+    "checkout_slo_burn_rate": CHECKOUT_SLO_BURN_RATE,
 }

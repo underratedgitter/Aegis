@@ -312,6 +312,7 @@ def test_the_executor_refuses_a_down_checkout_directly(tmp_path):
     [
         (["checkout_p95_latency"], "latency"),
         (["checkout_error_rate"], "errors"),
+        (["checkout_slo_burn"], "errors"),
         (["checkout_p95_latency", "checkout_error_rate"], "errors"),
     ],
 )

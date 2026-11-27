@@ -37,6 +37,7 @@ const METRICS = {
   checkout_p95_latency: {label: "Checkout p95 latency", hint: "95th percentile response time · alert above 750 ms", format: (v) => (v < 1 ? `${Math.round(v * 1000)} ms` : `${v.toFixed(2)} s`), alert: 0.75},
   inventory_dependency_errors: {label: "Inventory dependency errors", hint: "Failed calls to inventory per second · alert above 0.05/s", format: (v) => `${v.toFixed(2)}/s`, alert: 0.05},
   checkout_cpu_burn: {label: "Checkout CPU burn", hint: "CPU stress gauge · alert above 0.5", format: (v) => v.toFixed(2), alert: 0.5},
+  checkout_slo_burn_rate: {label: "Checkout SLO burn", hint: "Error-budget burn rate · alert above 6x", format: (v) => `${v.toFixed(1)}x`, alert: 6},
 };
 
 // ── State ──────────────────────────────────────────────────────────────────────
@@ -49,6 +50,11 @@ const state = {
   logs: null,
   ready: null,
   engine: null,
+  notifications: null,
+  notificationHistory: null,
+  notificationTestHistory: null,
+  notificationHistoryFilters: {destination: "", result: "", since: "", until: ""},
+  notificationTestQueued: {},
   live: false,
   audit: null,
   runbooks: null,
@@ -149,6 +155,16 @@ function toDate(iso) {
 function fmtClock(iso) {
   const date = toDate(iso);
   return date ? date.toLocaleTimeString([], {hour12: false}) : "—";
+}
+
+function fmtClockIn(iso, timeZone) {
+  const date = toDate(iso);
+  if (!date) return "—";
+  try {
+    return date.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false, timeZone});
+  } catch {
+    return date.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false});
+  }
 }
 
 function fmtStamp(iso) {
@@ -425,8 +441,9 @@ function sloHtml(slo) {
   const budget = slo.error_budget_remaining;
   const tone = budget == null ? "" : budget < 0.25 ? " is-bad" : budget < 0.6 ? " is-warn" : "";
   const actual = slo.actual == null ? "no traffic in window" : `${(slo.actual * 100).toFixed(2)}% available`;
+  const burn = slo.burn_rate == null ? "" : ` · ${slo.burn_rate.toFixed(1)}x burn`;
   return `<div class="slo"><div class="slo-head"><strong>${esc(slo.name)}</strong><span>target ${(slo.target * 100).toFixed(1)}% · ${esc(slo.window)}</span></div>
-    <div class="slo-head"><span>${esc(actual)}</span><span>${budget == null ? "—" : `${(budget * 100).toFixed(0)}% budget left`}</span></div>
+    <div class="slo-head"><span>${esc(actual)}</span><span>${budget == null ? "—" : `${(budget * 100).toFixed(0)}% budget left${burn}`}</span></div>
     <div class="bar" role="img" aria-label="Error budget remaining"><i class="bar-fill${tone}" data-pct="${budget == null ? 0 : (budget * 100).toFixed(1)}"></i></div></div>`;
 }
 
@@ -449,7 +466,7 @@ function setKpi(id, text, tone = "") {
 function renderOverview() {
   const o = state.overview;
   if (!o) {
-    setHtml("ov-metrics", pendingHtml("overview", 4));
+    setHtml("ov-metrics", pendingHtml("overview", 5));
     setHtml("ov-health", pendingHtml("overview", 4));
     setHtml("ov-incidents", pendingHtml("overview", 3));
     return;
@@ -465,7 +482,7 @@ function renderOverview() {
   setKpi("kpi-budget", budget == null ? "—" : `${(budget * 100).toFixed(0)}%`, budget == null ? "" : budget < 0.25 ? "tone-bad" : budget < 0.6 ? "tone-warn" : "tone-good");
   setNavBadge(o.open_incidents);
 
-  setHtml("ov-metrics", state.metrics ? metricsListHtml(state.metrics) : pendingHtml("overview", 4));
+  setHtml("ov-metrics", state.metrics ? metricsListHtml(state.metrics) : pendingHtml("overview", 5));
 
   const services = o.services.map((s) => healthRow(s.name, s.available, s.error ?? `HTTP ${s.status_code ?? "—"}`, s.available ? "healthy" : "down"));
   const sources = Object.entries(o.telemetry).map(([name, t]) => healthRow(name, t.available, t.error ?? "reachable", t.available ? "healthy" : "down"));
@@ -622,6 +639,18 @@ function timelineHtml(events, total = events.length) {
     <ol class="timeline">${shown.map((e) => `<li class="timeline-item kind-${esc(e.kind)}"><small>${esc(fmtStamp(e.at))} · ${esc(e.kind)}</small><p>${esc(e.message)}</p></li>`).join("")}</ol>`;
 }
 
+function similarIncidentsHtml(incidents) {
+  const rows = (incidents ?? []).map((past) => {
+    const fix = past.action
+      ? `${past.action} on ${past.target ?? "unknown"}${past.fault ? ` (${past.fault})` : ""}`
+      : "no automated fix";
+    const outcome = [fix, past.verification].filter(Boolean).join(" · ");
+    const when = past.resolved_at ? fmtStamp(past.resolved_at) : "closed";
+    return `<li><a href="${incidentHref(past.id)}"><strong>${esc(past.title)}</strong><small>${esc(when)} · ${esc(outcome)}</small></a>${past.hypothesis ? `<p>${esc(past.hypothesis)}</p>` : ""}</li>`;
+  }).join("");
+  return `<h3 class="section-title">Similar past incidents</h3>${rows ? `<ul class="similar-list">${rows}</ul>` : `<p class="muted">No finished incident with this root cause yet.</p>`}`;
+}
+
 function detailHtml(incident) {
   const pending = incident.status === "recommendation_pending";
   const approved = incident.status === "approved";
@@ -633,6 +662,9 @@ function detailHtml(incident) {
     approved ? actionButton("execute", incident.id, "Execute fix", "btn-warn") : "",
     canInvestigate ? actionButton("investigate", incident.id, "Re-investigate", "btn-ghost") : "",
     canResolve ? actionButton("resolve", incident.id, "Resolve", "btn-ghost") : "",
+    FINAL_STATUSES.has(incident.status)
+      ? `<a class="btn btn-ghost" href="/api/incidents/${encodeURIComponent(incident.id)}/postmortem" download>${iconSvg("download")}Postmortem</a>`
+      : "",
   ].join("");
   return `<div class="detail">
     <a class="back-link" href="#/incidents">${iconSvg("back")}All incidents</a>
@@ -649,6 +681,7 @@ function detailHtml(incident) {
     ${buttons ? `<div class="actions">${buttons}</div>` : ""}
     ${recommendationHtml(incident)}
     <div class="columns"><section aria-label="Investigation">${investigationHtml(incident)}</section><section aria-label="Timeline">${timelineHtml(incident.events ?? [], incident.events_total)}</section></div>
+    ${similarIncidentsHtml(incident.similar_incidents)}
   </div>`;
 }
 
@@ -892,6 +925,148 @@ function readyRows(ready) {
 }
 
 const ENGINE_TONES = {ok: true, degraded: "warn"};
+const NOTIFICATION_LABELS = {webhook: "Signed webhook", slack: "Slack", pagerduty: "PagerDuty"};
+
+function notificationRows(status) {
+  const rows = [];
+  for (const [name, destination] of Object.entries(status.destinations ?? {})) {
+    const configured = destination.configured;
+    const failures = destination.failed ?? 0;
+    const failure = destination.last_failure_at ? ` · last failure ${fmtClock(destination.last_failure_at)}` : "";
+    const windows = destination.scheduled_pause ? (destination.pause_windows ?? []).join(", ") : "";
+    const change = windows && destination.pause_next_change ? `, until ${fmtClockIn(destination.pause_next_change, status.timezone)} ${status.timezone ?? "UTC"}` : "";
+    const scheduled = windows ? ` · scheduled ${windows}${change}` : "";
+    const detail = configured
+      ? `${destination.delivered ?? 0} delivered · ${failures} failed · ${destination.dropped ?? 0} dropped${failure}${scheduled}`
+      : "not configured";
+    const tone = configured ? (destination.paused || failures ? "warn" : true) : "warn";
+    const stateLabel = configured ? (destination.paused ? "paused" : destination.scheduled_pause ? "scheduled" : "configured") : "off";
+    rows.push(healthRow(NOTIFICATION_LABELS[name] ?? name, tone, detail, stateLabel));
+  }
+  rows.push(healthRow(
+    "Notification queue",
+    status.queue_depth === 0 ? true : "warn",
+    `${status.queue_depth ?? 0} queued · worker ${status.worker_running ? "running" : "stopped"}${status.scheduled_pause ? " · scheduled pause" : ""}`,
+    status.enabled ? "enabled" : "disabled",
+  ));
+  return rows;
+}
+
+function latestNotificationTest(destination) {
+  return (state.notificationTestHistory ?? state.notificationHistory)?.deliveries?.find(
+    (item) => item.destination === destination && item.event === "notification.test",
+  );
+}
+
+function notificationControls(status) {
+  const destinations = Object.entries(status.destinations ?? {}).filter(([, item]) => item.configured);
+  if (!destinations.length) {
+    return `<span class="muted">Configure AEGIS_WEBHOOK_URL, AEGIS_SLACK_WEBHOOK_URL or AEGIS_PAGERDUTY_ROUTING_KEY to enable notifications.</span>`;
+  }
+  const disabled = state.busy !== null ? " disabled" : "";
+  const buttons = [];
+  const scheduled = destinations
+    .filter(([, item]) => item.scheduled_pause)
+    .map(([name, item]) => {
+      const detail = (item.pause_windows ?? []).join(", ");
+      const change = item.pause_next_change ? `, until ${fmtClockIn(item.pause_next_change, status.timezone)} ${status.timezone ?? "UTC"}` : "";
+      return `${NOTIFICATION_LABELS[name] ?? name} (${detail}${change})`;
+    });
+  if (scheduled.length) {
+    buttons.push(`<span class="muted">Scheduled pause: ${esc(scheduled.join("; "))}.</span>`);
+  }
+  if (destinations.some(([, item]) => item.paused)) {
+    buttons.push(`<button type="button" class="btn btn-sm" data-action="resume-all-notifications"${disabled}>Resume all</button>`);
+  }
+  for (const [name, destination] of destinations) {
+    const label = NOTIFICATION_LABELS[name] ?? name;
+    if (destination.active) {
+      buttons.push(`<button type="button" class="btn btn-sm" data-action="test-notification" data-destination="${esc(name)}"${disabled}>${iconSvg("play")}Test ${esc(label)}</button>`);
+    }
+    const latest = latestNotificationTest(name);
+    const queuedAt = state.notificationTestQueued[name];
+    const fresh = latest && (!queuedAt || Date.parse(latest.at) >= Date.parse(queuedAt));
+    if (fresh) {
+      const tone = latest.result === "delivered" ? "is-ok" : "is-warn";
+      buttons.push(`<span class="test-result ${tone}">Test ${esc(latest.result)} · ${fmtClock(latest.at)}</span>`);
+    } else if (queuedAt) {
+      buttons.push(`<span class="test-result">Test queued</span>`);
+    }
+    const action = destination.paused ? "resume-notification" : "pause-notification";
+    buttons.push(`<button type="button" class="btn btn-ghost btn-sm" data-action="${action}" data-destination="${esc(name)}"${disabled}>${destination.paused ? "Resume" : "Pause"} ${esc(label)}</button>`);
+  }
+  return buttons.join("");
+}
+
+function notificationWindowForms(status) {
+  const timezone = status.timezone ?? "UTC";
+  const destinations = Object.entries(status.destinations ?? {}).filter(([, item]) => item.configured);
+  if (!destinations.length) return "";
+  const disabled = state.busy !== null ? " disabled" : "";
+  const forms = destinations.map(([name, destination]) => {
+    const label = NOTIFICATION_LABELS[name] ?? name;
+    const saved = destination.pause_windows_source === "saved";
+    const windows = (destination.pause_windows ?? []).join(", ");
+    return `<form class="window-form" data-windows-form="${esc(name)}" data-windows-value="${esc(windows)}">
+      <label class="field"><span>${esc(label)} quiet hours (${esc(timezone)})</span>
+        <input type="text" name="windows" value="${esc(windows)}" placeholder="22:00-07:00, 12:00-12:30" autocomplete="off" spellcheck="false"${disabled}>
+        <small class="hint">Daily HH:MM-HH:MM windows; leave empty for no scheduled pause.</small></label>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-sm"${disabled}>Save hours</button>
+        ${saved ? `<button type="button" class="btn btn-ghost btn-sm" data-action="reset-notification-windows" data-destination="${esc(name)}"${disabled}>Use configured</button>` : ""}
+        <span class="muted">${saved ? "Saved in Aegis" : "From configuration"}</span>
+      </div>
+    </form>`;
+  });
+  return `<div class="window-forms">${forms.join("")}</div>`;
+}
+
+function historyOptions(values, selected) {
+  return values
+    .map(([value, label]) => `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(label)}</option>`)
+    .join("");
+}
+
+function historyQuery(limit = "20") {
+  const query = new URLSearchParams({limit});
+  if (state.notificationHistoryFilters.destination) query.set("destination", state.notificationHistoryFilters.destination);
+  if (state.notificationHistoryFilters.result) query.set("result", state.notificationHistoryFilters.result);
+  if (state.notificationHistoryFilters.since) query.set("since", state.notificationHistoryFilters.since);
+  if (state.notificationHistoryFilters.until) query.set("until", state.notificationHistoryFilters.until);
+  return query.toString();
+}
+
+function notificationHistoryHtml(history) {
+  const filters = state.notificationHistoryFilters;
+  const destinationOptions = historyOptions(
+    [["", "All destinations"], ...Object.entries(NOTIFICATION_LABELS)],
+    filters.destination,
+  );
+  const resultOptions = historyOptions(
+    [["", "All results"], ["delivered", "Delivered"], ["failed", "Failed"], ["dropped", "Dropped"]],
+    filters.result,
+  );
+  const controls = `<div class="history-filters">
+    <label>Destination<select data-history-filter="destination">${destinationOptions}</select></label>
+    <label>Result<select data-history-filter="result">${resultOptions}</select></label>
+    <label>From<input type="date" data-history-filter="since" value="${esc(filters.since)}"></label>
+    <label>To<input type="date" data-history-filter="until" value="${esc(filters.until)}"></label>
+    <button type="button" class="btn btn-ghost btn-sm" data-action="clear-notification-history"${state.busy !== null ? " disabled" : ""}>Clear history</button>
+    <a class="btn btn-ghost btn-sm" href="/api/notifications/history/export?${esc(historyQuery("100"))}" download>Export CSV</a>
+  </div>`;
+  const deliveries = history?.deliveries ?? [];
+  const rows = deliveries.map((item) => {
+    const detail = `${fmtStamp(item.at)}${item.incident_id ? ` · ${item.incident_id}` : ""}`;
+    return healthRow(
+      `${NOTIFICATION_LABELS[item.destination] ?? item.destination} · ${item.event || "notification.test"}`,
+      item.result === "delivered" ? true : "warn",
+      detail,
+      item.result,
+    );
+  });
+  const empty = filters.destination || filters.result ? "No deliveries match these filters." : "No deliveries yet.";
+  return `<div class="history-head"><h3 class="history-title">Recent deliveries</h3>${controls}</div>${rows.length ? `<ul class="health-list">${rows.join("")}</ul>` : `<p class="muted">${empty}</p>`}`;
+}
 
 function engineRows(engine) {
   const tone = ENGINE_TONES[engine.state] ?? false;
@@ -983,7 +1158,8 @@ async function loadRunbooks({poll}) {
 const KNOWN_AUDIT_ACTIONS = [
   "approve", "batch_approve", "execute", "execute_replayed", "execute_dry_run", "execute_failed",
   "execute_refused", "remediation_verified", "remediation_escalated", "chaos_inject", "investigate",
-  "engine_run_once", "incident_resolve",
+  "engine_run_once", "incident_resolve", "notification_test", "notification_pause", "notification_resume",
+  "notification_resume_all", "notification_history_clear",
 ];
 
 function syncAuditActions(entries) {
@@ -1052,6 +1228,20 @@ function renderSettings() {
   setDisabled("run-once", state.busy !== null);
   renderRunOnce();
   setHtml("set-engine-status", state.engine ? `<ul class="health-list">${engineRows(state.engine).join("")}</ul>` : "");
+  setHtml("set-notifications", state.notifications ? `<ul class="health-list">${notificationRows(state.notifications).join("")}</ul>` : pendingHtml("settings", 3));
+  setHtml("set-notification-controls", state.notifications ? notificationControls(state.notifications) : "");
+  // Polling re-renders this view, so never replace the editor while its text is being typed.
+  const typing = document.activeElement?.matches("input") && $("set-notification-windows").contains(document.activeElement);
+  if (state.notifications && !typing) {
+    const host = $("set-notification-windows");
+    setHtml("set-notification-windows", notificationWindowForms(state.notifications));
+    // The DOM is patched, not replaced, so a reused input keeps its old text: resync it.
+    for (const form of host.querySelectorAll("[data-windows-form]")) {
+      const input = form.elements.windows;
+      if (input && input.value !== form.dataset.windowsValue) input.value = form.dataset.windowsValue ?? "";
+    }
+  }
+  setHtml("set-notification-history", state.notificationHistory ? notificationHistoryHtml(state.notificationHistory) : "");
   if (!state.ready) {
     setHtml("set-health", pendingHtml("settings", 4));
     return;
@@ -1061,10 +1251,82 @@ function renderSettings() {
 }
 
 async function loadSettings() {
-  const [ready, live] = await Promise.all([fetchReady(), fetchLive()]);
+  const pendingTests = Object.keys(state.notificationTestQueued).length > 0;
+  const [ready, live, history, testHistory] = await Promise.all([
+    fetchReady(),
+    fetchLive(),
+    getJson(`/api/notifications/history?${historyQuery()}`),
+    ...(pendingTests ? [getJson("/api/notifications/history?limit=100")] : []),
+  ]);
   state.ready = ready;
   state.live = live;
+  state.notificationHistory = history;
+  if (testHistory) state.notificationTestHistory = testHistory;
+  for (const [destination, queuedAt] of Object.entries(state.notificationTestQueued)) {
+    const latest = latestNotificationTest(destination);
+    if (latest && Date.parse(latest.at) >= Date.parse(queuedAt)) delete state.notificationTestQueued[destination];
+  }
   delete state.errors.settings;
+}
+
+async function testNotification(destination) {
+  await perform(`test-notification:${destination}`, async () => {
+    state.notificationTestQueued[destination] = new Date().toISOString();
+    try {
+      const result = await post("/api/notifications/test", {destination});
+      toast(`Test notification queued for ${result.queued.map((name) => NOTIFICATION_LABELS[name] ?? name).join(", ")}.`);
+    } catch (error) {
+      delete state.notificationTestQueued[destination];
+      throw error;
+    }
+  });
+}
+
+async function resumeAllNotifications() {
+  await perform("resume-all-notifications", async () => {
+    await post("/api/notifications/resume-all");
+    toast("All configured notifications resumed.");
+  });
+}
+
+async function clearNotificationHistory() {
+  const confirmed = await confirmDialog({
+    title: "Clear delivery history?",
+    message: "This removes the Settings delivery log. The append-only audit trail is not affected.",
+    confirmLabel: "Clear history",
+    danger: true,
+  });
+  if (!confirmed) return;
+  await perform("clear-notification-history", async () => {
+    const result = await post("/api/notifications/history/clear");
+    state.notificationTestHistory = null;
+    state.notificationTestQueued = {};
+    toast(`Cleared ${result.cleared} delivery record${result.cleared === 1 ? "" : "s"}.`);
+  });
+}
+
+async function setNotificationPaused(destination, paused) {
+  await perform(`${paused ? "pause" : "resume"}-notification:${destination}`, async () => {
+    const path = paused
+      ? `/api/notifications/${encodeURIComponent(destination)}/pause`
+      : `/api/notifications/${encodeURIComponent(destination)}/resume`;
+    await post(path);
+    toast(`${NOTIFICATION_LABELS[destination] ?? destination} notifications ${paused ? "paused" : "resumed"}.`);
+  });
+}
+
+async function saveNotificationWindows(destination, windows) {
+  await perform(`notification-windows:${destination}`, async () => {
+    state.notifications = await post(`/api/notifications/${encodeURIComponent(destination)}/windows`, {windows});
+    toast(`${NOTIFICATION_LABELS[destination] ?? destination} quiet hours saved.`);
+  });
+}
+
+async function resetNotificationWindows(destination) {
+  await perform(`notification-windows:${destination}`, async () => {
+    state.notifications = await post(`/api/notifications/${encodeURIComponent(destination)}/windows`, {reset: true});
+    toast(`${NOTIFICATION_LABELS[destination] ?? destination} quiet hours reset to configuration.`);
+  });
 }
 
 function saveSettings(event) {
@@ -1168,6 +1430,49 @@ function renderEnginePill() {
   if ($("engine-status").title !== title) $("engine-status").title = title;
 }
 
+function renderNotificationPill() {
+  const status = state.notifications;
+  let label = "notifications";
+  let className = "pill pill-muted";
+  let title = "";
+  if (status) {
+    const destinations = Object.values(status.destinations ?? {});
+    const configured = destinations.filter((item) => item.configured).length;
+    const active = destinations.filter((item) => item.active).length;
+    const paused = destinations.filter((item) => item.paused).length;
+    const scheduled = destinations.filter((item) => item.scheduled_pause).length;
+    const scheduledLabel = Object.entries(status.destinations ?? {})
+      .filter(([, item]) => item.scheduled_pause)
+      .map(([name, item]) => `${NOTIFICATION_LABELS[name] ?? name} ${(item.pause_windows ?? []).join(", ")}`.trim())
+      .join("; ");
+    const failed = destinations.reduce((sum, item) => sum + (item.failed ?? 0), 0);
+    if (!status.enabled || configured === 0) {
+      label = "notifications off";
+      title = "No notification destinations are configured.";
+    } else if (!status.worker_running) {
+      label = "notifications stopped";
+      className = "pill pill-bad";
+      title = "The notification worker is not running.";
+    } else if (status.scheduled_pause && active === 0) {
+      label = "notifications quiet";
+      className = "pill pill-warn";
+      const resumes = status.next_pause_change ? ` Resumes at ${fmtClockIn(status.next_pause_change, status.timezone)} ${status.timezone ?? "UTC"}.` : "";
+      title = `Scheduled pause: ${scheduledLabel}.${resumes}`;
+    } else if (active === 0) {
+      label = "notifications paused";
+      className = "pill pill-warn";
+      title = `${configured} configured, all paused.`;
+    } else {
+      label = active < configured ? `notifications ${active}/${configured}` : "notifications online";
+      className = failed ? "pill pill-warn" : "pill";
+      title = `${active} active · ${paused} paused · ${scheduled} scheduled · ${status.queue_depth ?? 0} queued${failed ? ` · ${failed} failed` : ""}`;
+    }
+  }
+  setText("notification-status", label);
+  setClass("notification-status", className);
+  if ($("notification-status").title !== title) $("notification-status").title = title;
+}
+
 // The page's own load decides connectivity; a failed engine read keeps the last known state.
 async function loadEngineStatus() {
   try {
@@ -1176,6 +1481,15 @@ async function loadEngineStatus() {
     return;
   }
   renderEnginePill();
+}
+
+async function loadNotificationStatus() {
+  try {
+    state.notifications = await getJson("/api/notifications/status");
+  } catch {
+    return;
+  }
+  renderNotificationPill();
 }
 
 function setConnection(ok) {
@@ -1199,7 +1513,7 @@ function refresh({poll = false} = {}) {
   const name = state.route.name;
   inFlight = (async () => {
     try {
-      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus()]);
+      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus()]);
       setConnection(true);
     } catch (error) {
       state.errors[name] = error;
@@ -1227,6 +1541,12 @@ const ACTIONS = {
   "batch-approve": () => batchApprove(),
   export: ({format}) => exportIncidents(format),
   "run-once": () => runEngineOnce(),
+  "test-notification": ({destination}) => testNotification(destination),
+  "pause-notification": ({destination}) => setNotificationPaused(destination, true),
+  "resume-notification": ({destination}) => setNotificationPaused(destination, false),
+  "resume-all-notifications": () => resumeAllNotifications(),
+  "clear-notification-history": () => clearNotificationHistory(),
+  "reset-notification-windows": ({destination}) => resetNotificationWindows(destination),
   "clear-key": () => clearKey(),
   "prompt-key": async () => {
     if (await askForKey("The control plane requires an API key for this view.")) refresh();
@@ -1240,6 +1560,20 @@ document.addEventListener("click", (event) => {
   if (!action) return;
   event.preventDefault();
   action(target.dataset);
+});
+
+document.addEventListener("change", (event) => {
+  const filter = event.target.closest("[data-history-filter]");
+  if (!filter) return;
+  state.notificationHistoryFilters[filter.dataset.historyFilter] = filter.value;
+  refresh();
+});
+
+document.addEventListener("submit", (event) => {
+  const form = event.target.closest("[data-windows-form]");
+  if (!form) return;
+  event.preventDefault();
+  saveNotificationWindows(form.dataset.windowsForm, form.elements.windows.value.trim());
 });
 
 $("chaos-form").addEventListener("submit", injectFault);

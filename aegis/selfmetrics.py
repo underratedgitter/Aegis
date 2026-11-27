@@ -27,6 +27,11 @@ ENGINE_CYCLE_FAILURES = Counter(
 BACKEND_ERRORS = Counter(
     "aegis_backend_errors", "Failed calls to a telemetry or LLM backend", ["backend"]
 )
+NOTIFICATION_DELIVERIES = Counter(
+    "aegis_notification_deliveries",
+    "Notification delivery outcomes",
+    ["destination", "result"],
+)
 
 # Remediation outcomes are recorded as incident events; they survive restarts.
 EXECUTION_EVENTS = {

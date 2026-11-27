@@ -46,6 +46,8 @@ from aegis.models import (
     InvestigateResponse,
     Investigation,
     MetricSnapshot,
+    NotificationTestRequest,
+    NotificationWindowsRequest,
     OverviewResponse,
     ReadyResponse,
     ResolveRequest,
@@ -53,9 +55,11 @@ from aegis.models import (
     ServiceStatus,
     TelemetryStatus,
 )
+from aegis.notifications import DESTINATIONS, EVENT_RESOLVED, WebhookNotifier
+from aegis.postmortem import render_postmortem
 from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import ControlPlaneCollector
-from aegis.settings import Settings
+from aegis.settings import Settings, pause_window_problems
 from aegis.storage import CLOSED_STATUSES, DEFAULT_EVENT_LIMIT, Store, utc_now
 from aegis.supervisor import EngineStatus, SupervisedEngine
 from aegis.telemetry import Telemetry
@@ -70,6 +74,16 @@ store = Store(
     settings.db_path, settings.max_evidence_history, settings.signal_event_interval
 )
 telemetry = Telemetry(settings)
+notifier = WebhookNotifier(settings, history=store.record_notification_delivery)
+
+
+def _restore_notification_state() -> None:
+    """Apply persisted pause flags and saved quiet hours before the worker starts."""
+    for destination, paused in store.notification_pauses().items():
+        notifier.set_paused(destination, paused)
+    for destination, windows in store.notification_windows().items():
+        if destination in DESTINATIONS:
+            notifier.set_pause_windows(destination, windows)
 llm_breaker = CircuitBreaker("llm", LLM_BREAKER_FAILURES, LLM_BREAKER_COOLDOWN_SECONDS)
 agent = AgentInvestigator(settings, store, telemetry, llm_breaker=llm_breaker)
 engine = SupervisedEngine(
@@ -81,6 +95,7 @@ engine = SupervisedEngine(
         "loki": telemetry.loki_breaker,
         "llm": llm_breaker,
     },
+    notifier=notifier,
 )
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
 engine.agent = agent
@@ -117,7 +132,9 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
         logger.exception("audit entry %s could not be written: %s", action, detail)
 
 
-remediation = RemediationExecutor(settings, store, telemetry=telemetry, audit=_audit)
+remediation = RemediationExecutor(
+    settings, store, telemetry=telemetry, audit=_audit, notifier=notifier
+)
 
 
 # ─── Rate Limiting ────────────────────────────────────────────────────────────
@@ -214,6 +231,8 @@ PROTECTED = [Depends(_bind_audit_origin), Depends(verify_api_key)]
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     _warn_if_unauthenticated()
+    _restore_notification_state()
+    notifier.start()
     store.recover_interrupted_executions()
     remediation.resume_verifications()
     engine.start()
@@ -226,6 +245,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         finally:
             # Verification threads read telemetry and write the store, so they stop first.
             remediation.close()
+            # Flush queued notifications before the process exits; never let them block shutdown.
+            notifier.stop()
             telemetry.close()
             store.close()
 
@@ -343,6 +364,150 @@ def engine_status() -> EngineStatus:
     return engine.status()
 
 
+@app.get("/api/notifications/status")
+def notifications_status() -> dict[str, Any]:
+    """Per-destination delivery health without exposing endpoint URLs or credentials."""
+    return notifier.status()
+
+
+@app.get("/api/notifications/history")
+def notifications_history(
+    limit: int = Query(20, ge=1, le=100),
+    destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
+    result: str | None = Query(None, pattern="^(delivered|failed|dropped)$"),
+    since: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    until: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+) -> dict[str, Any]:
+    """Recent delivery outcomes for the Settings log; no payloads or endpoints."""
+    return {
+        "deliveries": store.notification_deliveries(
+            limit,
+            destination=destination,
+            result=result,
+            since=since,
+            until=until,
+        )
+    }
+
+
+@app.get("/api/notifications/history/export")
+def export_notifications_history(
+    limit: int = Query(100, ge=1, le=100),
+    destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
+    result: str | None = Query(None, pattern="^(delivered|failed|dropped)$"),
+    since: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    until: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+) -> Response:
+    """Download the filtered delivery log as CSV; no payloads or endpoint details."""
+    rows = store.notification_deliveries(
+        limit,
+        destination=destination,
+        result=result,
+        since=since,
+        until=until,
+    )
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=("id", "at", "destination", "event", "result", "incident_id"),
+        extrasaction="ignore",
+    )
+    writer.writeheader()
+    writer.writerows(rows)
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="aegis-notification-history.csv"'
+        },
+    )
+
+
+@app.post("/api/notifications/history/clear", dependencies=PROTECTED)
+def clear_notifications_history() -> dict[str, int]:
+    """Clear the delivery log; this is separate from the append-only audit trail."""
+    cleared = store.clear_notification_deliveries()
+    _audit("notification_history_clear", {"cleared": cleared})
+    return {"cleared": cleared}
+
+
+@app.post("/api/notifications/test", dependencies=PROTECTED)
+def test_notification(request: NotificationTestRequest) -> dict[str, Any]:
+    """Queue a synthetic test delivery; PagerDuty receives a resolve, not a trigger."""
+    queued = notifier.test(request.destination)
+    if not queued:
+        raise HTTPException(
+            status_code=409, detail="No configured, unpaused notification destination"
+        )
+    _audit("notification_test", {"destination": request.destination, "queued": queued})
+    return {"queued": queued}
+
+
+@app.post("/api/notifications/resume-all", dependencies=PROTECTED)
+def resume_all_notifications() -> dict[str, Any]:
+    """Resume every configured destination and persist the change."""
+    resumed = notifier.resume_all()
+    if not resumed:
+        raise HTTPException(
+            status_code=409, detail="No configured notification destinations"
+        )
+    for destination in resumed:
+        store.set_notification_paused(destination, False)
+    _audit("notification_resume_all", {"destinations": resumed})
+    return notifier.status()
+
+
+@app.post("/api/notifications/{destination}/windows", dependencies=PROTECTED)
+def set_notification_windows(
+    destination: str, request: NotificationWindowsRequest
+) -> dict[str, Any]:
+    """Save or reset one destination's daily quiet windows; they apply immediately."""
+    if destination not in DESTINATIONS:
+        raise HTTPException(status_code=404, detail="Unknown notification destination")
+    if request.reset:
+        store.set_notification_windows(destination, None)
+        notifier.reset_pause_windows(destination)
+        _audit("notification_windows_reset", {"destination": destination})
+        return notifier.status()
+    problems = pause_window_problems(request.windows, "windows")
+    if problems:
+        raise HTTPException(status_code=422, detail=problems[0])
+    store.set_notification_windows(destination, request.windows.strip())
+    notifier.set_pause_windows(destination, request.windows)
+    _audit(
+        "notification_windows_update",
+        {
+            "destination": destination,
+            "windows": notifier.pause_window_labels(destination),
+        },
+    )
+    return notifier.status()
+
+
+def _set_notification_paused(destination: str, paused: bool) -> dict[str, Any]:
+    if destination not in DESTINATIONS:
+        raise HTTPException(status_code=404, detail="Unknown notification destination")
+    if not notifier.is_configured(destination):
+        raise HTTPException(status_code=409, detail="Notification destination is not configured")
+    store.set_notification_paused(destination, paused)
+    notifier.set_paused(destination, paused)
+    _audit(
+        "notification_pause" if paused else "notification_resume",
+        {"destination": destination},
+    )
+    return notifier.status()
+
+
+@app.post("/api/notifications/{destination}/pause", dependencies=PROTECTED)
+def pause_notification(destination: str) -> dict[str, Any]:
+    return _set_notification_paused(destination, True)
+
+
+@app.post("/api/notifications/{destination}/resume", dependencies=PROTECTED)
+def resume_notification(destination: str) -> dict[str, Any]:
+    return _set_notification_paused(destination, False)
+
+
 @app.get("/metrics", include_in_schema=False)
 def prometheus_metrics() -> Response:
     """Prometheus exposition of the control plane's own health."""
@@ -420,6 +585,33 @@ def get_incident(
 ) -> dict[str, Any]:
     """The incident with its latest events (`events_limit`); `events_before` pages further back."""
     return _incident_with_events(incident_id, events_limit, events_before)
+
+
+@app.get("/api/incidents/{incident_id}/postmortem")
+def postmortem(incident_id: str) -> Response:
+    """Download a Markdown postmortem for a resolved or closed incident."""
+    incident = store.get_incident(incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    if incident["status"] not in CLOSED_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail="Postmortem is available once the incident is resolved or closed",
+        )
+    markdown = render_postmortem(
+        incident,
+        store.events(incident_id, limit=1000),
+        store.executions(incident_id),
+    )
+    safe_id = "".join(
+        character if character.isalnum() or character in "._-" else "_"
+        for character in incident_id
+    )[:80] or "incident"
+    return Response(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="postmortem-{safe_id}.md"'},
+    )
 
 
 @app.post("/api/incidents/{incident_id}/investigate", response_model=InvestigateResponse, dependencies=PROTECTED)
@@ -513,7 +705,15 @@ def resolve_incident(incident_id: str, request: ResolveRequest) -> dict[str, Any
             "previous_status": previous,
         },
     )
-    return _incident_with_events(incident_id)
+    result = _incident_with_events(incident_id)
+    notifier.notify(
+        EVENT_RESOLVED,
+        result,
+        resolution="manual",
+        approver=request.approver,
+        note=request.note,
+    )
+    return result
 
 
 @app.post("/api/incidents/{incident_id}/execute", response_model=ExecuteResponse, dependencies=PROTECTED)
@@ -628,6 +828,9 @@ def _incident_with_events(
         **incident,
         "events": store.events(incident_id, events_limit, events_before),
         "events_total": store.count_events(incident_id),
+        "similar_incidents": store.similar_incidents(
+            incident["root_cause_key"], incident_id, 5
+        ),
     }
 
 

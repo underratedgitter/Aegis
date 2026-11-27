@@ -345,6 +345,36 @@ def test_concurrent_cycles_open_one_incident_and_start_one_investigation(tmp_pat
     assert len(started) == 1
 
 
+def test_slo_burn_opens_an_incident_before_the_error_rate_threshold(replay):
+    replay.play([{"checkout_slo_burn": 7.0}] * 2)
+
+    assert replay.statuses("service:checkout") == ["open"]
+
+
+def test_slo_burn_joins_the_dependency_incident_when_it_is_the_cause(replay):
+    replay.play([{"checkout_slo_burn": 7.0, DEPENDENCY: 1.0}] * 2)
+
+    assert [i["root_cause_key"] for i in replay.incidents()] == ["dependency:inventory"]
+
+
+def test_slo_burn_threshold_is_configurable(tmp_path):
+    replay = Replay(tmp_path, slo_burn_threshold=10.0)
+
+    replay.play([{"checkout_slo_burn": 7.0}] * 4)
+
+    assert replay.incidents() == []
+
+
+def test_slo_rule_uses_the_configured_target_and_window(tmp_path):
+    replay = Replay(tmp_path, slo_target=0.99, slo_window="1h", slo_burn_window="5m")
+
+    rule = next(rule for rule in replay.engine.rules if rule.name == "checkout_slo_burn")
+
+    assert "[5m]" in rule.query
+    assert "/ 0.01" in rule.query
+    assert rule.threshold == 6.0
+
+
 def test_checkout_symptoms_join_the_dependency_incident_when_it_is_the_cause(replay):
     replay.play([{ERRORS: 0.6, DEPENDENCY: 1.0}] * 2)
 

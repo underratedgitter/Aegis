@@ -81,6 +81,18 @@ class TestEveryEndpointIsReachable:
         assert not missing
 
 
+class TestSloAndIncidentMemory:
+    def test_the_slo_card_and_metric_show_the_burn_rate(self):
+        assert "checkout_slo_burn_rate" in APP_JS
+        assert "Checkout SLO burn" in APP_JS
+        assert "burn_rate" in APP_JS
+
+    def test_incident_detail_has_a_similar_incidents_section(self):
+        assert "function similarIncidentsHtml" in APP_JS
+        assert "incident.similar_incidents" in APP_JS
+        assert ".similar-list" in CSS
+
+
 class TestEngineHealthDisplay:
     def test_pill_shows_every_engine_state_and_the_reason(self):
         for state in ("degraded", "stalled", "stopped"):
@@ -102,6 +114,75 @@ class TestEngineHealthDisplay:
     def test_a_failed_engine_read_never_marks_the_control_plane_disconnected(self):
         body = APP_JS.split("async function loadEngineStatus()")[1].split("\n}\n")[0]
         assert "setConnection" not in body
+
+
+class TestNotificationHealthDisplay:
+    def test_settings_view_has_a_notifications_panel(self):
+        assert 'id="set-notifications"' in INDEX
+        assert 'id="set-notifications-h"' in INDEX
+        assert "function notificationRows" in APP_JS
+        assert "/api/notifications/status" in APP_JS
+        assert "queue_depth" in APP_JS
+        assert "worker_running" in APP_JS
+
+    def test_each_destination_and_the_queue_are_rendered(self):
+        assert "Signed webhook" in APP_JS
+        assert "PagerDuty" in APP_JS
+        assert "Notification queue" in APP_JS
+        assert "last_failure_at" in APP_JS
+
+    def test_controls_offer_a_test_and_runtime_pause_resume_per_destination(self):
+        assert 'id="set-notification-controls"' in INDEX
+        assert "function notificationControls" in APP_JS
+        assert "/api/notifications/test" in APP_JS
+        assert "testNotification(destination)" in APP_JS
+        assert "data-action=\"test-notification\" data-destination" in APP_JS
+        assert "pause-notification" in APP_JS
+        assert "resume-notification" in APP_JS
+        assert "/pause" in APP_JS and "/resume" in APP_JS
+        assert "resume-all-notifications" in APP_JS
+        assert "/api/notifications/resume-all" in APP_JS
+        assert "Scheduled pause:" in APP_JS
+
+    def test_recent_delivery_history_is_rendered_and_filterable(self):
+        assert 'id="set-notification-history"' in INDEX
+        assert "function notificationHistoryHtml" in APP_JS
+        assert "/api/notifications/history" in APP_JS
+        assert "Recent deliveries" in APP_JS
+        assert "data-history-filter" in APP_JS
+        assert "notificationHistoryFilters" in APP_JS
+        assert 'data-history-filter="since"' in APP_JS
+        assert 'data-history-filter="until"' in APP_JS
+        assert "clear-notification-history" in APP_JS
+        assert "/api/notifications/history/clear" in APP_JS
+        assert "/api/notifications/history/export" in APP_JS
+        assert "Export CSV" in APP_JS
+        assert "Test queued" in APP_JS
+        assert "Test ${esc(latest.result)}" in APP_JS
+
+    def test_quiet_hours_can_be_edited_per_destination(self):
+        assert 'id="set-notification-windows"' in INDEX
+        assert "function notificationWindowForms" in APP_JS
+        assert "data-windows-form" in APP_JS
+        assert "/windows" in APP_JS
+        assert "Save hours" in APP_JS
+        assert "Use configured" in APP_JS
+        assert "reset-notification-windows" in APP_JS
+        assert "pause_windows_source" in APP_JS
+        assert "status.timezone" in APP_JS
+        assert "pause_next_change" in APP_JS
+        assert "function fmtClockIn" in APP_JS
+        assert "Resumes at" in APP_JS
+
+    def test_top_bar_shows_notification_health(self):
+        assert 'id="notification-status"' in INDEX
+        assert "function renderNotificationPill" in APP_JS
+        assert "notifications online" in APP_JS
+        assert "notifications paused" in APP_JS
+        assert "notifications stopped" in APP_JS
+        assert "notifications quiet" in APP_JS
+        assert "scheduled_pause" in APP_JS
+        assert "notification-status" in APP_JS
 class TestRemediationOutcomes:
     """The control room must show whether a fix was verified, not just that it ran."""
 

@@ -19,6 +19,8 @@ BUSY_TIMEOUT_MS = 10_000
 DEFAULT_EVENT_LIMIT = 100
 # Recent detected/signal events inspected when deciding whether another one is due.
 SIGNAL_LOOKBACK = 200
+# Delivery history is for the Settings view, not an audit trail; keep it small.
+NOTIFICATION_HISTORY_LIMIT = 200
 
 # Ordered schema migrations. Entry N takes the database from user_version N-1 to N and holds
 # single SQL statements; each entry is applied in one transaction. Never edit a released
@@ -84,6 +86,24 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     ("CREATE INDEX incidents_status_last_seen_idx ON incidents(status, last_seen)",),
     # 4: /metrics counts events by kind on every scrape.
     ("CREATE INDEX events_kind_idx ON events(kind)",),
+    # 5: notification pause state survives restarts, and Settings has a delivery log.
+    (
+        """CREATE TABLE notification_state (
+          destination TEXT PRIMARY KEY,
+          paused INTEGER NOT NULL,
+          updated_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE notification_deliveries (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          at TEXT NOT NULL,
+          destination TEXT NOT NULL,
+          event TEXT NOT NULL,
+          result TEXT NOT NULL,
+          incident_id TEXT
+        )""",
+    ),
+    # 6: Settings can save quiet hours per destination; NULL means "use the configured value".
+    ("ALTER TABLE notification_state ADD COLUMN windows TEXT",),
 )
 
 
@@ -321,6 +341,34 @@ class Store:
                 (root_cause_key,),
             ).fetchone()
             return self._row(row)
+
+    def similar_incidents(
+        self, root_cause_key: str, exclude_id: str, limit: int = 3
+    ) -> list[dict[str, Any]]:
+        """Finished incidents with the same root cause, newest first.
+
+        Only the fields that make a usable memory are returned: what the agent
+        concluded, what was proposed, and whether that fix verified. The evidence
+        history stays in the row, so an investigation can cite a past incident
+        without loading its whole record.
+        """
+        limit = max(1, min(int(limit), 20))
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, title, severity, root_cause_key, first_seen, resolved_at, "
+                "json_extract(data_json, '$.investigation.hypothesis') AS hypothesis, "
+                "json_extract(data_json, '$.investigation.confidence') AS confidence, "
+                "json_extract(data_json, '$.recommendation.action') AS action, "
+                "json_extract(data_json, '$.recommendation.target') AS target, "
+                "json_extract(data_json, '$.recommendation.parameters.fault') AS fault, "
+                "json_extract(data_json, '$.remediation.verification.state') AS verification, "
+                "json_extract(data_json, '$.resolution.note') AS resolution_note "
+                "FROM incidents WHERE root_cause_key = ? AND id != ? "
+                "AND status IN ('resolved', 'closed') "
+                "ORDER BY COALESCE(resolved_at, last_seen) DESC LIMIT ?",
+                (root_cause_key, exclude_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def upsert_incident(
         self,
@@ -730,6 +778,108 @@ class Store:
                 self.db.rollback()
                 raise
         return {"incidents": incidents, "events": events, "executions": executions}
+
+    def notification_pauses(self) -> dict[str, bool]:
+        """Persisted per-destination pause flags; missing rows mean not paused."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT destination, paused FROM notification_state"
+            ).fetchall()
+        return {row["destination"]: bool(row["paused"]) for row in rows}
+
+    def set_notification_paused(self, destination: str, paused: bool) -> None:
+        """Persist a pause so a control-plane restart does not silently resume alerts."""
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO notification_state(destination,paused,updated_at) VALUES(?,?,?)"
+                " ON CONFLICT(destination) DO UPDATE SET paused=excluded.paused,"
+                " updated_at=excluded.updated_at",
+                (destination, int(paused), utc_now()),
+            )
+            self.db.commit()
+
+    def notification_windows(self) -> dict[str, str]:
+        """Saved quiet-window overrides; destinations without one use the configured value."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT destination, windows FROM notification_state WHERE windows IS NOT NULL"
+            ).fetchall()
+        return {row["destination"]: row["windows"] for row in rows}
+
+    def set_notification_windows(self, destination: str, windows: str | None) -> None:
+        """Save or clear (with None) one destination's quiet windows across restarts."""
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO notification_state(destination,paused,updated_at,windows)"
+                " VALUES(?,?,?,?)"
+                " ON CONFLICT(destination) DO UPDATE SET windows=excluded.windows,"
+                " updated_at=excluded.updated_at",
+                (destination, 0, utc_now(), windows),
+            )
+            self.db.commit()
+
+    def record_notification_delivery(
+        self,
+        destination: str,
+        event: str,
+        result: str,
+        incident_id: str | None = None,
+        *,
+        at: str | None = None,
+    ) -> None:
+        """Append one delivery outcome, keeping the newest bounded history."""
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO notification_deliveries(at,destination,event,result,incident_id)"
+                " VALUES(?,?,?,?,?)",
+                (at or utc_now(), destination, event, result, incident_id),
+            )
+            self.db.execute(
+                "DELETE FROM notification_deliveries WHERE id NOT IN "
+                "(SELECT id FROM notification_deliveries ORDER BY id DESC LIMIT ?)",
+                (NOTIFICATION_HISTORY_LIMIT,),
+            )
+            self.db.commit()
+
+    def notification_deliveries(
+        self,
+        limit: int = 20,
+        destination: str | None = None,
+        result: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Newest delivery outcomes first, optionally filtered, without payloads."""
+        limit = max(1, min(limit, 100))
+        clauses = []
+        params: list[Any] = []
+        if destination is not None:
+            clauses.append("destination = ?")
+            params.append(destination)
+        if result is not None:
+            clauses.append("result = ?")
+            params.append(result)
+        if since is not None:
+            clauses.append("substr(at,1,10) >= ?")
+            params.append(since)
+        if until is not None:
+            clauses.append("substr(at,1,10) <= ?")
+            params.append(until)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, at, destination, event, result, incident_id"
+                f" FROM notification_deliveries{where} ORDER BY id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def clear_notification_deliveries(self) -> int:
+        """Delete the delivery log and return how many rows were removed."""
+        with self.lock:
+            cleared = self.db.execute("DELETE FROM notification_deliveries").rowcount
+            self.db.commit()
+        return int(cleared)
 
     def add_audit(
         self,

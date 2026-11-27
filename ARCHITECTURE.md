@@ -73,10 +73,20 @@ flowchart TB
 | `GET` | `/readyz` | Readiness: database, engine, Prometheus, Loki | No |
 | `GET` | `/metrics` | The control plane's own Prometheus metrics | No |
 | `GET` | `/api/engine/status` | Engine heartbeat and backend circuit breakers | No |
+| `GET` | `/api/notifications/status` | Per-destination delivery health and queue state | No |
+| `GET` | `/api/notifications/history` | Recent delivery outcomes for the Settings log | No |
+| `GET` | `/api/notifications/history/export` | Download the filtered delivery log as CSV | No |
+| `POST` | `/api/notifications/history/clear` | Clear the Settings delivery log | Yes |
+| `POST` | `/api/notifications/test` | Queue a synthetic test delivery | Yes |
+| `POST` | `/api/notifications/resume-all` | Resume every configured destination | Yes |
+| `POST` | `/api/notifications/{destination}/windows` | Save or reset one destination's daily quiet windows | Yes |
+| `POST` | `/api/notifications/{destination}/pause` | Pause new deliveries to one destination | Yes |
+| `POST` | `/api/notifications/{destination}/resume` | Resume deliveries to one destination | Yes |
 | `GET` | `/api/overview` | Dashboard overview | No |
 | `GET` | `/api/incidents` | List incidents (paginated) | No |
 | `GET` | `/api/incidents/export` | Export as JSON/CSV | No |
 | `GET` | `/api/incidents/{incident_id}` | Get incident detail | No |
+| `GET` | `/api/incidents/{incident_id}/postmortem` | Markdown postmortem for a resolved or closed incident | No |
 | `POST` | `/api/incidents/{incident_id}/investigate` | Trigger investigation | Yes |
 | `POST` | `/api/incidents/{incident_id}/approve` | Approve remediation | Yes |
 | `POST` | `/api/incidents/{incident_id}/execute` | Execute approved fix | Yes |
@@ -134,6 +144,7 @@ stateDiagram-v2
 | **Browser hardening** | CSP, `X-Frame-Options`, `nosniff` and `Referrer-Policy` on every response; HSTS over HTTPS |
 | **Error text** | Clients get the error class and HTTP status; detail (with URL credentials removed) stays in the server log |
 | **LLM input** | Logs, metrics and runbooks are marked untrusted in the prompt; the metrics tool takes named queries only and the logs tool returns selected, truncated fields |
+| **Webhook authenticity** | HMAC-SHA256 over the timestamp and raw body; a secret is required when a URL is set, and only incident summary fields leave the process. Slack and PagerDuty adapters use their own endpoint credentials and the same summary fields |
 
 ### ⚠️ Risks & Mitigations
 
@@ -171,7 +182,7 @@ Fault state updated in memory
         ↓
 Prometheus scrapes /metrics every 5s
         ↓
-Engine rule fires (checkout error rate > 15% for AEGIS_DETECTION_CYCLES cycles)
+Engine rule fires (checkout error rate > 15%, or SLO burn above its configured threshold, for AEGIS_DETECTION_CYCLES cycles)
         ↓
 Incident Engine detects → Creates incident in SQLite
         ↓
@@ -241,6 +252,7 @@ The incident engine evaluates these in-process with the queries in `aegis/querie
 | Rule | Condition | Severity |
 |------|-----------|----------|
 | `checkout_error_rate` | Checkout 5xx share of API requests > 15% (2 m rate) | high |
+| `checkout_slo_burn` | Checkout error-budget burn rate > 6x by default (2 m rate, 99.5% SLO; target, window, and threshold configurable) | high |
 | `checkout_p95_latency` | Checkout p95 API latency > 0.75 s | medium |
 | `inventory_dependency_errors` | Checkout's inventory dependency errors > 0.05/s | high |
 | `checkout_cpu_burn` | Synthetic CPU stress active on checkout | medium |
