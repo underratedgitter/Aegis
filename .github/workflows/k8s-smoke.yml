@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,9 +17,22 @@ concurrency:
 
 jobs:
   kind:
-    name: apply on kind
+    name: apply on kind (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: base
+            manifest: deploy/k8s/base
+            namespace: aegis
+          - target: staging
+            manifest: deploy/k8s/overlays/staging
+            namespace: aegis-staging
+          - target: production
+            manifest: deploy/k8s/overlays/production
+            namespace: aegis
 
     steps:
       - uses: actions/checkout@v7
@@ -25,13 +40,13 @@ jobs:
       - name: Create the kind cluster
         uses: helm/kind-action@v1
         with:
-          cluster_name: aegis-smoke
+          cluster_name: aegis-${{ matrix.target }}
 
       - name: Build the image
         run: docker build -t ghcr.io/underratedgitter/aegis:1.0.1 .
 
       - name: Load the image into kind
-        run: kind load docker-image ghcr.io/underratedgitter/aegis:1.0.1 --name aegis-smoke
+        run: kind load docker-image ghcr.io/underratedgitter/aegis:1.0.1 --name aegis-${{ matrix.target }}
 
       - name: Install a default storage class
         # kind ships no provisioner, so the SQLite claim would stay Pending without one.
@@ -44,20 +59,20 @@ jobs:
 
       - name: Create the namespace and API key
         run: |
-          kubectl create namespace aegis
-          kubectl -n aegis create secret generic aegis-secrets \
+          kubectl create namespace "${{ matrix.namespace }}"
+          kubectl -n "${{ matrix.namespace }}" create secret generic aegis-secrets \
             --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
 
       - name: Apply the manifests and wait for readiness
         run: |
-          kubectl apply -k deploy/k8s/base
-          kubectl -n aegis rollout status deployment/inventory --timeout=180s
-          kubectl -n aegis rollout status deployment/checkout --timeout=180s
-          kubectl -n aegis rollout status deployment/control --timeout=180s
+          kubectl apply -k "${{ matrix.manifest }}"
+          kubectl -n "${{ matrix.namespace }}" rollout status deployment/inventory --timeout=180s
+          kubectl -n "${{ matrix.namespace }}" rollout status deployment/checkout --timeout=180s
+          kubectl -n "${{ matrix.namespace }}" rollout status deployment/control --timeout=180s
 
       - name: Check the API through the Service
         run: |
-          kubectl -n aegis port-forward svc/control 8080:80 >/tmp/port-forward.log 2>&1 &
+          kubectl -n "${{ matrix.namespace }}" port-forward svc/control 8080:80 >/tmp/port-forward.log 2>&1 &
           for attempt in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8080/healthz && break
             sleep 1
@@ -70,6 +85,6 @@ jobs:
       - name: Show the cluster state on failure
         if: failure()
         run: |
-          kubectl -n aegis get pods,svc,pvc
-          kubectl -n aegis describe pods
-          kubectl -n aegis logs -l app.kubernetes.io/name=aegis --tail=100 --all-containers
+          kubectl -n "${{ matrix.namespace }}" get pods,svc,pvc
+          kubectl -n "${{ matrix.namespace }}" describe pods
+          kubectl -n "${{ matrix.namespace }}" logs -l app.kubernetes.io/name=aegis --tail=100 --all-containers

@@ -352,10 +352,11 @@ kubectl apply -k deploy/k8s/overlays/production
 
 ### Manifest smoke test
 
-`.github/workflows/k8s-smoke.yml` creates a kind cluster, builds the image from the checkout, loads
-it into the cluster, installs a default storage class, applies `deploy/k8s/base`, waits for all three
-Deployments and checks `/healthz`, `/readyz` and `/api/overview` through the control Service. It runs
-on every push and pull request, so a manifest that cannot schedule or become ready fails CI.
+`.github/workflows/k8s-smoke.yml` runs a matrix of kind clusters for the base, staging and production
+manifests. Each job builds the image from the checkout, loads it into its cluster, installs a default
+storage class, applies the target manifest, waits for all three Deployments and checks `/healthz`,
+`/readyz` and `/api/overview` through the control Service. It runs on every push and pull request,
+nightly at 04:17 UTC, and on demand, so a manifest that cannot schedule or become ready fails CI.
 
 ## Local development
 

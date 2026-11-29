@@ -40,7 +40,7 @@ Branches → Add branch protection rule** for `main`, enable:
   - `pytest (3.11)`, `pytest (3.12)`, `pytest (3.13)`
   - `compose and image`
   - `analyze python`
-  - `apply on kind`
+  - `apply on kind (base)`, `apply on kind (staging)`, `apply on kind (production)`
 - **Require branches to be up to date before merging**, so a pull request is
   tested against the current `main`.
 - **Do not allow force pushes** or deletions.

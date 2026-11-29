@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The Kubernetes smoke test now applies the base, staging and production
+  manifests in a matrix and also runs nightly.
+
 ## [1.0.1] - 2026-11-29
 
 Patch release that makes the Kubernetes manifests runner-ready, adds a
