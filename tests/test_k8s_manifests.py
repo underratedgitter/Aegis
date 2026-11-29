@@ -19,6 +19,8 @@ DOCUMENTS = [
 ]
 STAGING_DIR = K8S_DIR / "overlays/staging"
 STAGING = yaml.safe_load((STAGING_DIR / "kustomization.yaml").read_text())
+PRODUCTION_DIR = K8S_DIR / "overlays/production"
+PRODUCTION = yaml.safe_load((PRODUCTION_DIR / "kustomization.yaml").read_text())
 MONITORING = yaml.safe_load((K8S_DIR / "monitoring/servicemonitor.yaml").read_text())
 MONITORING_KUSTOMIZATION = yaml.safe_load((K8S_DIR / "monitoring/kustomization.yaml").read_text())
 
@@ -41,6 +43,10 @@ def _containers(document: dict) -> list[dict]:
 
 def _patch(name: str) -> dict:
     return yaml.safe_load((STAGING_DIR / name).read_text())
+
+
+def _production_patch(name: str) -> dict:
+    return yaml.safe_load((PRODUCTION_DIR / name).read_text())
 
 
 def test_kustomize_applies_exactly_the_manifests_in_the_directory():
@@ -191,3 +197,40 @@ def test_the_staging_patches_agree_on_the_host_and_stay_safe():
     assert ingress["tls"] == [{"hosts": [host], "secretName": "aegis-staging-tls"}]
     assert config["AEGIS_REMEDIATION_DRY_RUN"] == "true"
     assert _patch("pvc-patch.yaml")["spec"]["resources"]["requests"]["storage"] == "512Mi"
+
+
+def test_the_production_overlay_derives_from_the_base_in_the_release_namespace():
+    assert PRODUCTION["namespace"] == "aegis"
+    assert PRODUCTION["resources"] == ["../../base"]
+    assert PRODUCTION["patches"] == [
+        {"path": "configmap-patch.yaml"},
+        {"path": "pvc-patch.yaml"},
+        {"path": "ingress-patch.yaml"},
+        {"path": "resources-patch.yaml"},
+    ]
+
+
+def test_the_production_patches_agree_on_the_host_and_keep_real_remediation():
+    config = _production_patch("configmap-patch.yaml")["data"]
+    ingress = _production_patch("ingress-patch.yaml")["spec"]
+    host = ingress["rules"][0]["host"]
+
+    assert config["AEGIS_ALLOWED_HOSTS"] == host
+    assert ingress["tls"] == [{"hosts": [host], "secretName": "aegis-tls"}]
+    assert ingress["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"] == "control"
+    assert config["AEGIS_RETENTION_DAYS"] == "90"
+    assert config["AEGIS_REMEDIATION_DRY_RUN"] == "false"
+    assert _production_patch("pvc-patch.yaml")["spec"]["resources"]["requests"]["storage"] == "2Gi"
+
+
+def test_the_production_overlay_raises_the_control_plane_allocation():
+    documents = [
+        document
+        for document in yaml.safe_load_all((PRODUCTION_DIR / "resources-patch.yaml").read_text())
+        if document
+    ]
+    control = next(document for document in documents if document["metadata"]["name"] == "control")
+    resources = control["spec"]["template"]["spec"]["containers"][0]["resources"]
+
+    assert resources["limits"]["memory"] == "1Gi"
+    assert {document["kind"] for document in documents} == {"Deployment"}

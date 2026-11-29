@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 CODEQL = yaml.safe_load((ROOT / ".github/workflows/codeql.yml").read_text())
+SMOKE = yaml.safe_load((ROOT / ".github/workflows/k8s-smoke.yml").read_text())
 DEPENDABOT = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
 
 
@@ -103,6 +104,21 @@ def test_dependabot_keeps_every_ecosystem_current():
         "github-actions",
     }
     assert all(update["schedule"]["interval"] == "weekly" for update in DEPENDABOT["updates"])
+
+
+def test_the_kind_smoke_test_applies_the_release_manifests():
+    triggers = SMOKE.get("on", SMOKE.get(True))
+    commands = " ".join(step.get("run", "") for job in SMOKE["jobs"].values() for step in job["steps"])
+    version = PYPROJECT["project"]["version"]
+
+    assert {"push", "pull_request", "workflow_dispatch"} <= set(triggers)
+    assert SMOKE["permissions"] == {"contents": "read"}
+    assert f"docker build -t ghcr.io/underratedgitter/aegis:{version} ." in commands
+    assert "kind load docker-image" in commands
+    assert "kubectl apply -k deploy/k8s/base" in commands
+    assert "rollout status deployment/control" in commands
+    assert "/readyz" in commands
+    assert "local-path-provisioner" in commands
 
 
 def test_codeql_scans_python_and_can_upload_results():

@@ -1,0 +1,75 @@
+name: Kubernetes smoke test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kind:
+    name: apply on kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create the kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: aegis-smoke
+
+      - name: Build the image
+        run: docker build -t ghcr.io/underratedgitter/aegis:1.0.0 .
+
+      - name: Load the image into kind
+        run: kind load docker-image ghcr.io/underratedgitter/aegis:1.0.0 --name aegis-smoke
+
+      - name: Install a default storage class
+        # kind ships no provisioner, so the SQLite claim would stay Pending without one.
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.30/deploy/local-path-storage.yaml
+          kubectl wait --for=condition=available deployment/local-path-provisioner \
+            -n local-path-storage --timeout=120s
+          kubectl patch storageclass local-path \
+            -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+
+      - name: Create the namespace and API key
+        run: |
+          kubectl create namespace aegis
+          kubectl -n aegis create secret generic aegis-secrets \
+            --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
+
+      - name: Apply the manifests and wait for readiness
+        run: |
+          kubectl apply -k deploy/k8s/base
+          kubectl -n aegis rollout status deployment/inventory --timeout=180s
+          kubectl -n aegis rollout status deployment/checkout --timeout=180s
+          kubectl -n aegis rollout status deployment/control --timeout=180s
+
+      - name: Check the API through the Service
+        run: |
+          kubectl -n aegis port-forward svc/control 8080:80 >/tmp/port-forward.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/healthz && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/readyz
+          curl -fsS http://127.0.0.1:8080/api/overview
+          curl -fsS -o /dev/null -w 'control room: %{http_code}\n' http://127.0.0.1:8080/
+
+      - name: Show the cluster state on failure
+        if: failure()
+        run: |
+          kubectl -n aegis get pods,svc,pvc
+          kubectl -n aegis describe pods
+          kubectl -n aegis logs -l app.kubernetes.io/name=aegis --tail=100 --all-containers

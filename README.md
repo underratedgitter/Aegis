@@ -334,8 +334,26 @@ kubectl create namespace aegis-staging
 kubectl apply -k deploy/k8s/overlays/staging
 ```
 
-Use it as the template for a production overlay with your own host, issuer, retention and
-resources.
+Use it as the template for another environment with its own host, issuer, retention and resources.
+
+### Production overlay
+
+[`deploy/k8s/overlays/production`](deploy/k8s/overlays/production) is the production template: the
+`aegis` namespace, 90-day retention, real remediation, a 2 GiB claim, a larger control-plane
+allocation and `aegis.example.com` with the production certificate issuer. Replace the placeholder
+host, issuer, sizes and retention before applying it:
+
+```bash
+kubectl create namespace aegis
+kubectl apply -k deploy/k8s/overlays/production
+```
+
+### Manifest smoke test
+
+`.github/workflows/k8s-smoke.yml` creates a kind cluster, builds the image from the checkout, loads
+it into the cluster, installs a default storage class, applies `deploy/k8s/base`, waits for all three
+Deployments and checks `/healthz`, `/readyz` and `/api/overview` through the control Service. It runs
+on every push and pull request, so a manifest that cannot schedule or become ready fails CI.
 
 ## Local development
 

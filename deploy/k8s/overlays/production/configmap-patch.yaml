@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-config
+data:
+  AEGIS_ALLOWED_HOSTS: aegis.example.com
+  AEGIS_POLL_SECONDS: "5"
+  AEGIS_RETENTION_DAYS: "90"
+  AEGIS_REMEDIATION_DRY_RUN: "false"
