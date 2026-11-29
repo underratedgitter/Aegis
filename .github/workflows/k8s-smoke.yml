@@ -1,0 +1,121 @@
+name: Kubernetes smoke test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kind:
+    name: apply on kind (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: base
+            manifest: deploy/k8s/base
+            namespace: aegis
+          - target: staging
+            manifest: deploy/k8s/overlays/staging
+            namespace: aegis-staging
+          - target: production
+            manifest: deploy/k8s/overlays/production
+            namespace: aegis
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create the kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: aegis-${{ matrix.target }}
+
+      - name: Build the image
+        run: docker build -t ghcr.io/underratedgitter/aegis:1.0.1 .
+
+      - name: Load the image into kind
+        run: kind load docker-image ghcr.io/underratedgitter/aegis:1.0.1 --name aegis-${{ matrix.target }}
+
+      - name: Install a default storage class
+        # kind ships no provisioner, so the SQLite claim would stay Pending without one.
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.30/deploy/local-path-storage.yaml
+          kubectl wait --for=condition=available deployment/local-path-provisioner \
+            -n local-path-storage --timeout=120s
+          kubectl patch storageclass local-path \
+            -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+
+      - name: Create the namespace and API key
+        run: |
+          kubectl create namespace "${{ matrix.namespace }}"
+          kubectl -n "${{ matrix.namespace }}" create secret generic aegis-secrets \
+            --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
+
+      - name: Apply the manifests and wait for readiness
+        run: |
+          kubectl apply -k "${{ matrix.manifest }}"
+          kubectl -n "${{ matrix.namespace }}" rollout status deployment/inventory --timeout=180s
+          kubectl -n "${{ matrix.namespace }}" rollout status deployment/checkout --timeout=180s
+          kubectl -n "${{ matrix.namespace }}" rollout status deployment/control --timeout=180s
+
+      - name: Check the API through the Service
+        run: |
+          kubectl -n "${{ matrix.namespace }}" port-forward svc/control 8080:80 >/tmp/port-forward.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/healthz && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/readyz
+          curl -fsS http://127.0.0.1:8080/api/overview
+          curl -fsS -o /dev/null -w 'control room: %{http_code}\n' http://127.0.0.1:8080/
+
+      - name: Show the cluster state on failure
+        if: failure()
+        run: |
+          kubectl -n "${{ matrix.namespace }}" get pods,svc,pvc
+          kubectl -n "${{ matrix.namespace }}" describe pods
+          kubectl -n "${{ matrix.namespace }}" logs -l app.kubernetes.io/name=aegis --tail=100 --all-containers
+
+  report-failure:
+    name: report nightly failure
+    needs: kind
+    # Only the nightly run files an issue; a red pull request already has an owner.
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Open or update the tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          label=nightly-smoke
+          gh label create "$label" --repo "$GITHUB_REPOSITORY" \
+            --color B60205 --description "Nightly Kubernetes smoke test failure" 2>/dev/null || true
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$label" --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" \
+              --body "The nightly Kubernetes smoke test failed again: $RUN_URL"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Nightly Kubernetes smoke test failed" --label "$label" \
+              --body "The nightly run at $RUN_URL failed. Check which overlay job failed and open its logs before re-running."
+          fi
