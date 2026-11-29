@@ -10,6 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A staging ServiceMonitor overlay so the staging Services are scraped by the
   same Prometheus instance.
+- A weekly health report issue covering workflow failures, open nightly smoke
+  issues and the latest release.
+- A `Protect release tags` ruleset that makes published `v*` tags immutable.
 
 ### Changed
 

@@ -285,6 +285,11 @@ a checkout of this repository or your own runbooks directory.
 
 The release tag is also deployable as-is: see [Kubernetes deployment](#kubernetes-deployment).
 
+Release tags are immutable: the `Protect release tags` ruleset rejects updates and deletions of
+`v*` tags, so a published version cannot be moved. Every Monday at 09:00 UTC the `Weekly health
+report` workflow opens an issue labeled `weekly-health` with the last seven days of workflow runs,
+failures, open nightly smoke issues and the latest release.
+
 The published image is `ghcr.io/underratedgitter/aegis:1.0.1` (also `:1.0` and `:1`). Compose
 still builds locally, so the demo needs no registry access.
 
