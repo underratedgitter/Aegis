@@ -6,6 +6,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-control--plane-009688?logo=fastapi&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker_Compose-ready-2496ED?logo=docker&logoColor=white)
 [![Tests](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml/badge.svg)](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml)
+[![Kubernetes smoke](https://github.com/underratedgitter/Aegis/actions/workflows/k8s-smoke.yml/badge.svg)](https://github.com/underratedgitter/Aegis/actions/workflows/k8s-smoke.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 Aegis watches a small checkout-and-inventory application, detects abnormal behavior, correlates related signals into incidents, investigates them using real telemetry and runbooks, and proposes a bounded remediation.
@@ -270,7 +271,7 @@ changelog section. The tag must equal the `version` in `pyproject.toml`.
 Install the package without Docker when you already have the telemetry stack and runbooks:
 
 ```bash
-pip install .                 # or: pip install dist/aegis-1.0.0-py3-none-any.whl
+pip install .                 # or: pip install dist/aegis-1.0.1-py3-none-any.whl
 aegis-control                 # control plane; reads AEGIS_* settings and PORT
 PORT=8081 SERVICE_NAME=inventory aegis-service
 PORT=8080 DEPENDENCY_URL=http://localhost:8081 aegis-service
@@ -284,7 +285,7 @@ a checkout of this repository or your own runbooks directory.
 
 The release tag is also deployable as-is: see [Kubernetes deployment](#kubernetes-deployment).
 
-The published image is `ghcr.io/underratedgitter/aegis:1.0.0` (also `:1.0` and `:1`). Compose
+The published image is `ghcr.io/underratedgitter/aegis:1.0.1` (also `:1.0` and `:1`). Compose
 still builds locally, so the demo needs no registry access.
 
 ## Kubernetes deployment
@@ -310,8 +311,9 @@ that process, so the Deployment uses `replicas: 1` with `strategy: Recreate`. Th
 `deploy/k8s/base/kustomization.yaml` is kept equal to the package version by
 `tests/test_k8s_manifests.py`. Add `OPENAI_API_KEY`, `AEGIS_WEBHOOK_URL`/`AEGIS_WEBHOOK_SECRET`,
 Slack or PagerDuty credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
-manifests set probe `host: 127.0.0.1` because Aegis rejects unknown `Host` headers, so keep the
-ingress hostname in `AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
+manifests use `exec` probes that call `127.0.0.1` inside the container, because kubelet HTTP probes
+run from the node and Aegis rejects unknown `Host` headers; keep the ingress hostname in
+`AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
 drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real services otherwise.
 Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
 DaemonSet, so Loki receives the JSONL access and fault logs.
@@ -322,6 +324,10 @@ With kube-prometheus-stack installed, `kubectl apply -k deploy/k8s/monitoring` a
 ServiceMonitor that scrapes the control plane and demo services on `/metrics`. It carries
 `release: kube-prometheus-stack`; change that label to match your Prometheus
 `serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it.
+
+For the staging namespace, apply `deploy/k8s/monitoring/overlays/staging` instead; it creates the
+same ServiceMonitor in `aegis-staging` so it selects the staging Services. Prometheus must watch the
+`aegis-staging` namespace for ServiceMonitors, which kube-prometheus-stack does by default.
 
 ### Staging overlay
 
@@ -334,8 +340,27 @@ kubectl create namespace aegis-staging
 kubectl apply -k deploy/k8s/overlays/staging
 ```
 
-Use it as the template for a production overlay with your own host, issuer, retention and
-resources.
+Use it as the template for another environment with its own host, issuer, retention and resources.
+
+### Production overlay
+
+[`deploy/k8s/overlays/production`](deploy/k8s/overlays/production) is the production template: the
+`aegis` namespace, 90-day retention, real remediation, a 2 GiB claim, a larger control-plane
+allocation and `aegis.example.com` with the production certificate issuer. Replace the placeholder
+host, issuer, sizes and retention before applying it:
+
+```bash
+kubectl create namespace aegis
+kubectl apply -k deploy/k8s/overlays/production
+```
+
+### Manifest smoke test
+
+`.github/workflows/k8s-smoke.yml` runs a matrix of kind clusters for the base, staging and production
+manifests. Each job builds the image from the checkout, loads it into its cluster, installs a default
+storage class, applies the target manifest, waits for all three Deployments and checks `/healthz`,
+`/readyz` and `/api/overview` through the control Service. It runs on every push and pull request,
+nightly at 04:17 UTC, and on demand, so a manifest that cannot schedule or become ready fails CI.
 
 ## Local development
 

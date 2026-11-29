@@ -58,24 +58,28 @@ spec:
               value: inventory
             - name: PORT
               value: "8000"
+            - name: LOG_PATH
+              value: /var/log/aegis/inventory.jsonl
           envFrom:
             - configMapRef:
                 name: aegis-config
             - secretRef:
                 name: aegis-secrets
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
-              host: 127.0.0.1
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/readyz').raise_for_status()"
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-              host: 127.0.0.1
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/healthz').raise_for_status()"
             initialDelaySeconds: 10
             periodSeconds: 20
             timeoutSeconds: 5
@@ -164,24 +168,28 @@ spec:
               value: "8000"
             - name: DEPENDENCY_URL
               value: http://inventory:8000
+            - name: LOG_PATH
+              value: /var/log/aegis/checkout.jsonl
           envFrom:
             - configMapRef:
                 name: aegis-config
             - secretRef:
                 name: aegis-secrets
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
-              host: 127.0.0.1
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/readyz').raise_for_status()"
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-              host: 127.0.0.1
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/healthz').raise_for_status()"
             initialDelaySeconds: 10
             periodSeconds: 20
             timeoutSeconds: 5

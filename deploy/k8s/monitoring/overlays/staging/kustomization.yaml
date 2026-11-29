@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Requires the ServiceMonitor CRD from kube-prometheus-stack and the staging
+# namespace: kubectl create namespace aegis-staging
+# kubectl apply -k deploy/k8s/monitoring/overlays/staging
+namespace: aegis-staging
+
+resources:
+  - ../../base
