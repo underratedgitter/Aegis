@@ -28,10 +28,10 @@ jobs:
           cluster_name: aegis-smoke
 
       - name: Build the image
-        run: docker build -t ghcr.io/underratedgitter/aegis:1.0.0 .
+        run: docker build -t ghcr.io/underratedgitter/aegis:1.0.1 .
 
       - name: Load the image into kind
-        run: kind load docker-image ghcr.io/underratedgitter/aegis:1.0.0 --name aegis-smoke
+        run: kind load docker-image ghcr.io/underratedgitter/aegis:1.0.1 --name aegis-smoke
 
       - name: Install a default storage class
         # kind ships no provisioner, so the SQLite claim would stay Pending without one.

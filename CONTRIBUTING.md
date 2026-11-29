@@ -29,6 +29,27 @@ kubectl kustomize deploy/k8s/overlays/production >/dev/null
 tools individually. CI runs lint, type-check and the full suite on Python
 3.11–3.13, validates the Compose file and builds the image.
 
+## Branch protection
+
+`main` should only accept pull requests whose checks pass. In **Settings →
+Branches → Add branch protection rule** for `main`, enable:
+
+- **Require a pull request before merging** (one approval).
+- **Require status checks to pass before merging** and select these check
+  names, which the workflows above produce:
+  - `pytest (3.11)`, `pytest (3.12)`, `pytest (3.13)`
+  - `compose and image`
+  - `analyze python`
+  - `apply on kind`
+- **Require branches to be up to date before merging**, so a pull request is
+  tested against the current `main`.
+- **Do not allow force pushes** or deletions.
+
+Do not require `Release` or `Dependabot Updates`: they run on tags and on
+Dependabot's own schedule, not on pull requests. The required checks are the
+ones a pull request can actually produce; `apply on kind` catches manifest
+changes that cannot schedule or become ready.
+
 ## Conventions
 
 - **Small, focused changes.** Fix the cause rather than weakening a check. Do

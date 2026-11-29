@@ -6,6 +6,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-control--plane-009688?logo=fastapi&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker_Compose-ready-2496ED?logo=docker&logoColor=white)
 [![Tests](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml/badge.svg)](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml)
+[![Kubernetes smoke](https://github.com/underratedgitter/Aegis/actions/workflows/k8s-smoke.yml/badge.svg)](https://github.com/underratedgitter/Aegis/actions/workflows/k8s-smoke.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 Aegis watches a small checkout-and-inventory application, detects abnormal behavior, correlates related signals into incidents, investigates them using real telemetry and runbooks, and proposes a bounded remediation.
@@ -270,7 +271,7 @@ changelog section. The tag must equal the `version` in `pyproject.toml`.
 Install the package without Docker when you already have the telemetry stack and runbooks:
 
 ```bash
-pip install .                 # or: pip install dist/aegis-1.0.0-py3-none-any.whl
+pip install .                 # or: pip install dist/aegis-1.0.1-py3-none-any.whl
 aegis-control                 # control plane; reads AEGIS_* settings and PORT
 PORT=8081 SERVICE_NAME=inventory aegis-service
 PORT=8080 DEPENDENCY_URL=http://localhost:8081 aegis-service
@@ -284,7 +285,7 @@ a checkout of this repository or your own runbooks directory.
 
 The release tag is also deployable as-is: see [Kubernetes deployment](#kubernetes-deployment).
 
-The published image is `ghcr.io/underratedgitter/aegis:1.0.0` (also `:1.0` and `:1`). Compose
+The published image is `ghcr.io/underratedgitter/aegis:1.0.1` (also `:1.0` and `:1`). Compose
 still builds locally, so the demo needs no registry access.
 
 ## Kubernetes deployment
