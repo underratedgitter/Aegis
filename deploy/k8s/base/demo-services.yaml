@@ -58,6 +58,8 @@ spec:
               value: inventory
             - name: PORT
               value: "8000"
+            - name: LOG_PATH
+              value: /var/log/aegis/inventory.jsonl
           envFrom:
             - configMapRef:
                 name: aegis-config
@@ -164,6 +166,8 @@ spec:
               value: "8000"
             - name: DEPENDENCY_URL
               value: http://inventory:8000
+            - name: LOG_PATH
+              value: /var/log/aegis/checkout.jsonl
           envFrom:
             - configMapRef:
                 name: aegis-config

@@ -159,6 +159,28 @@ def test_every_service_exposes_a_named_http_port_for_scraping():
         assert [port["name"] for port in service["spec"]["ports"]] == ["http"]
 
 
+def test_the_control_plane_prepares_claim_ownership_before_starting():
+    control = _deployment("control")
+    init = control["spec"]["template"]["spec"]["initContainers"]
+
+    assert [container["name"] for container in init] == ["fix-data-ownership"]
+    assert init[0]["command"] == ["chown", "-R", "10001:10001", "/data"]
+    assert init[0]["securityContext"]["capabilities"] == {"drop": ["ALL"], "add": ["CHOWN"]}
+    assert init[0]["securityContext"]["readOnlyRootFilesystem"] is True
+    assert init[0]["volumeMounts"] == [{"name": "data", "mountPath": "/data"}]
+
+
+def test_demo_services_write_logs_to_the_mounted_directory():
+    # The image's root filesystem is read-only, so the default ./logs cannot be created.
+    for component in ("checkout", "inventory"):
+        env = {
+            entry["name"]: entry["value"]
+            for entry in _containers(_deployment(component))[0]["env"]
+        }
+
+        assert env["LOG_PATH"] == f"/var/log/aegis/{component}.jsonl"
+
+
 def test_the_checkout_service_points_at_the_inventory_service():
     checkout = _containers(_deployment("checkout"))[0]
     env = {entry["name"]: entry["value"] for entry in checkout["env"]}
