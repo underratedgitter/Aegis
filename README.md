@@ -310,8 +310,9 @@ that process, so the Deployment uses `replicas: 1` with `strategy: Recreate`. Th
 `deploy/k8s/base/kustomization.yaml` is kept equal to the package version by
 `tests/test_k8s_manifests.py`. Add `OPENAI_API_KEY`, `AEGIS_WEBHOOK_URL`/`AEGIS_WEBHOOK_SECRET`,
 Slack or PagerDuty credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
-manifests set probe `host: 127.0.0.1` because Aegis rejects unknown `Host` headers, so keep the
-ingress hostname in `AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
+manifests use `exec` probes that call `127.0.0.1` inside the container, because kubelet HTTP probes
+run from the node and Aegis rejects unknown `Host` headers; keep the ingress hostname in
+`AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
 drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real services otherwise.
 Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
 DaemonSet, so Loki receives the JSONL access and fault logs.

@@ -94,20 +94,19 @@ def test_the_control_plane_keeps_its_database_on_a_claim():
     assert claims[0]["spec"]["accessModes"] == ["ReadWriteOnce"]
 
 
-def test_probes_use_loopback_because_the_default_host_header_is_rejected():
+def test_probes_run_in_the_container_and_use_loopback():
+    # A kubelet httpGet probe runs from the node; host 127.0.0.1 would hit the node
+    # loopback, and the default pod IP would be rejected as an unknown Host header.
     for component in ("control", "checkout", "inventory"):
         container = _containers(_deployment(component))[0]
+        readiness = " ".join(container["readinessProbe"]["exec"]["command"])
+        liveness = " ".join(container["livenessProbe"]["exec"]["command"])
 
-        assert container["readinessProbe"]["httpGet"] == {
-            "path": "/readyz",
-            "port": "http",
-            "host": "127.0.0.1",
-        }
-        assert container["livenessProbe"]["httpGet"] == {
-            "path": "/healthz",
-            "port": "http",
-            "host": "127.0.0.1",
-        }
+        assert "http://127.0.0.1:8000/readyz" in readiness
+        assert "http://127.0.0.1:8000/healthz" in liveness
+        assert "raise_for_status()" in readiness
+        assert "httpGet" not in container["readinessProbe"]
+        assert "httpGet" not in container["livenessProbe"]
 
 
 def test_every_container_is_hardened_like_the_compose_stack():
