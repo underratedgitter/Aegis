@@ -48,6 +48,9 @@ administrators too. The live rule in **Settings → Branches** is:
 - **Require conversation resolution**, and **do not allow force pushes** or
   deletions.
 - **Do not allow bypassing the above settings**, including for administrators.
+- The `Protect release tags` ruleset blocks updates and deletions of `v*`
+  tags, so a published version cannot be moved; tag only commits already on
+  `main`.
 
 Do not require `Release` or `Dependabot Updates`: they run on tags and on
 Dependabot's own schedule, not on pull requests. The required checks are the
@@ -104,3 +107,6 @@ Release commits go through the same pull request rule as everything else.
 6. The `Release` workflow verifies the tag matches the package version, reruns
    the checks, builds and checks the distributions, publishes the multi-arch
    image to GHCR, and creates the GitHub release from the changelog section.
+7. The tag ruleset does not apply retroactively: a tag that points at the
+   wrong commit cannot be deleted or moved once the ruleset exists, so verify
+   `git rev-parse v<version>` before pushing.

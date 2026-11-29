@@ -12,6 +12,7 @@ PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 CODEQL = yaml.safe_load((ROOT / ".github/workflows/codeql.yml").read_text())
 SMOKE = yaml.safe_load((ROOT / ".github/workflows/k8s-smoke.yml").read_text())
+HEALTH = yaml.safe_load((ROOT / ".github/workflows/weekly-health.yml").read_text())
 DEPENDABOT = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
 
 
@@ -140,6 +141,21 @@ def test_a_failed_nightly_smoke_run_opens_a_tracking_issue():
     assert "gh issue comment" in commands
     assert "gh issue create" in commands
     assert "nightly-smoke" in commands
+
+
+def test_the_weekly_health_report_summarizes_ci_and_releases():
+    triggers = HEALTH.get("on", HEALTH.get(True))
+    job = HEALTH["jobs"]["report"]
+    commands = " ".join(step.get("run", "") for step in job["steps"])
+
+    assert triggers["schedule"] == [{"cron": "0 9 * * 1"}]
+    assert HEALTH["permissions"] == {"contents": "read", "issues": "write", "actions": "read"}
+    assert "gh run list" in commands
+    assert "gh release view" in commands
+    assert "gh issue list" in commands
+    assert "gh issue create" in commands
+    assert "nightly-smoke" in commands
+    assert "weekly-health" in commands
 
 
 def test_codeql_scans_python_and_can_upload_results():
