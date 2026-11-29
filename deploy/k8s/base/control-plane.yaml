@@ -49,6 +49,24 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # hostPath-based provisioners (local-path, kind) do not apply fsGroup, so the
+        # claim can arrive root-owned and SQLite cannot create the database.
+        - name: fix-data-ownership
+          image: ghcr.io/underratedgitter/aegis
+          imagePullPolicy: IfNotPresent
+          command: ["chown", "-R", "10001:10001", "/data"]
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN]
+          volumeMounts:
+            - name: data
+              mountPath: /data
       containers:
         - name: control
           image: ghcr.io/underratedgitter/aegis
@@ -64,22 +82,25 @@ spec:
                 name: aegis-config
             - secretRef:
                 name: aegis-secrets
-          # The kubelet sends the pod IP as the Host header by default, which Aegis
-          # rejects. Probe loopback instead, which is in the default allowed hosts.
+          # kubelet HTTP probes run from the node and would send the pod IP as the
+          # Host header, which Aegis rejects. Exec probes run inside the container,
+          # so they can use loopback, which is in the default allowed hosts.
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
-              host: 127.0.0.1
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/readyz').raise_for_status()"
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-              host: 127.0.0.1
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/healthz').raise_for_status()"
             initialDelaySeconds: 10
             periodSeconds: 20
             timeoutSeconds: 5

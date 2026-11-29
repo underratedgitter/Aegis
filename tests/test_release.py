@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 CODEQL = yaml.safe_load((ROOT / ".github/workflows/codeql.yml").read_text())
+SMOKE = yaml.safe_load((ROOT / ".github/workflows/k8s-smoke.yml").read_text())
 DEPENDABOT = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
 
 
@@ -103,6 +104,42 @@ def test_dependabot_keeps_every_ecosystem_current():
         "github-actions",
     }
     assert all(update["schedule"]["interval"] == "weekly" for update in DEPENDABOT["updates"])
+
+
+def test_the_kind_smoke_test_applies_every_release_manifest():
+    triggers = SMOKE.get("on", SMOKE.get(True))
+    job = SMOKE["jobs"]["kind"]
+    commands = " ".join(step.get("run", "") for step in job["steps"])
+    version = PYPROJECT["project"]["version"]
+
+    assert {"push", "pull_request", "schedule", "workflow_dispatch"} <= set(triggers)
+    assert triggers["schedule"] == [{"cron": "17 4 * * *"}]
+    assert SMOKE["permissions"] == {"contents": "read"}
+    assert job["strategy"]["matrix"]["include"] == [
+        {"target": "base", "manifest": "deploy/k8s/base", "namespace": "aegis"},
+        {"target": "staging", "manifest": "deploy/k8s/overlays/staging", "namespace": "aegis-staging"},
+        {"target": "production", "manifest": "deploy/k8s/overlays/production", "namespace": "aegis"},
+    ]
+    assert f"docker build -t ghcr.io/underratedgitter/aegis:{version} ." in commands
+    assert "kind load docker-image" in commands
+    assert 'kubectl apply -k "${{ matrix.manifest }}"' in commands
+    assert "rollout status deployment/control" in commands
+    assert "/readyz" in commands
+    assert "local-path-provisioner" in commands
+
+
+def test_a_failed_nightly_smoke_run_opens_a_tracking_issue():
+    job = SMOKE["jobs"]["report-failure"]
+    commands = " ".join(step.get("run", "") for step in job["steps"])
+
+    assert job["needs"] == "kind"
+    assert "failure()" in job["if"]
+    assert "schedule" in job["if"]
+    assert job["permissions"] == {"contents": "read", "issues": "write"}
+    assert "gh issue list" in commands
+    assert "gh issue comment" in commands
+    assert "gh issue create" in commands
+    assert "nightly-smoke" in commands
 
 
 def test_codeql_scans_python_and_can_upload_results():

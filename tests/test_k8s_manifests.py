@@ -19,8 +19,13 @@ DOCUMENTS = [
 ]
 STAGING_DIR = K8S_DIR / "overlays/staging"
 STAGING = yaml.safe_load((STAGING_DIR / "kustomization.yaml").read_text())
-MONITORING = yaml.safe_load((K8S_DIR / "monitoring/servicemonitor.yaml").read_text())
+PRODUCTION_DIR = K8S_DIR / "overlays/production"
+PRODUCTION = yaml.safe_load((PRODUCTION_DIR / "kustomization.yaml").read_text())
+MONITORING = yaml.safe_load((K8S_DIR / "monitoring/base/servicemonitor.yaml").read_text())
 MONITORING_KUSTOMIZATION = yaml.safe_load((K8S_DIR / "monitoring/kustomization.yaml").read_text())
+STAGING_MONITORING = yaml.safe_load(
+    (K8S_DIR / "monitoring/overlays/staging/kustomization.yaml").read_text()
+)
 
 
 def _documents(kind: str) -> list[dict]:
@@ -41,6 +46,10 @@ def _containers(document: dict) -> list[dict]:
 
 def _patch(name: str) -> dict:
     return yaml.safe_load((STAGING_DIR / name).read_text())
+
+
+def _production_patch(name: str) -> dict:
+    return yaml.safe_load((PRODUCTION_DIR / name).read_text())
 
 
 def test_kustomize_applies_exactly_the_manifests_in_the_directory():
@@ -88,20 +97,19 @@ def test_the_control_plane_keeps_its_database_on_a_claim():
     assert claims[0]["spec"]["accessModes"] == ["ReadWriteOnce"]
 
 
-def test_probes_use_loopback_because_the_default_host_header_is_rejected():
+def test_probes_run_in_the_container_and_use_loopback():
+    # A kubelet httpGet probe runs from the node; host 127.0.0.1 would hit the node
+    # loopback, and the default pod IP would be rejected as an unknown Host header.
     for component in ("control", "checkout", "inventory"):
         container = _containers(_deployment(component))[0]
+        readiness = " ".join(container["readinessProbe"]["exec"]["command"])
+        liveness = " ".join(container["livenessProbe"]["exec"]["command"])
 
-        assert container["readinessProbe"]["httpGet"] == {
-            "path": "/readyz",
-            "port": "http",
-            "host": "127.0.0.1",
-        }
-        assert container["livenessProbe"]["httpGet"] == {
-            "path": "/healthz",
-            "port": "http",
-            "host": "127.0.0.1",
-        }
+        assert "http://127.0.0.1:8000/readyz" in readiness
+        assert "http://127.0.0.1:8000/healthz" in liveness
+        assert "raise_for_status()" in readiness
+        assert "httpGet" not in container["readinessProbe"]
+        assert "httpGet" not in container["livenessProbe"]
 
 
 def test_every_container_is_hardened_like_the_compose_stack():
@@ -153,6 +161,28 @@ def test_every_service_exposes_a_named_http_port_for_scraping():
         assert [port["name"] for port in service["spec"]["ports"]] == ["http"]
 
 
+def test_the_control_plane_prepares_claim_ownership_before_starting():
+    control = _deployment("control")
+    init = control["spec"]["template"]["spec"]["initContainers"]
+
+    assert [container["name"] for container in init] == ["fix-data-ownership"]
+    assert init[0]["command"] == ["chown", "-R", "10001:10001", "/data"]
+    assert init[0]["securityContext"]["capabilities"] == {"drop": ["ALL"], "add": ["CHOWN"]}
+    assert init[0]["securityContext"]["readOnlyRootFilesystem"] is True
+    assert init[0]["volumeMounts"] == [{"name": "data", "mountPath": "/data"}]
+
+
+def test_demo_services_write_logs_to_the_mounted_directory():
+    # The image's root filesystem is read-only, so the default ./logs cannot be created.
+    for component in ("checkout", "inventory"):
+        env = {
+            entry["name"]: entry["value"]
+            for entry in _containers(_deployment(component))[0]["env"]
+        }
+
+        assert env["LOG_PATH"] == f"/var/log/aegis/{component}.jsonl"
+
+
 def test_the_checkout_service_points_at_the_inventory_service():
     checkout = _containers(_deployment("checkout"))[0]
     env = {entry["name"]: entry["value"] for entry in checkout["env"]}
@@ -170,6 +200,11 @@ def test_the_service_monitor_scrapes_every_aegis_service():
     ]
     for service in _documents("Service"):
         assert service["metadata"]["labels"]["app.kubernetes.io/name"] == "aegis"
+
+
+def test_the_staging_service_monitor_targets_the_staging_namespace():
+    assert STAGING_MONITORING["namespace"] == "aegis-staging"
+    assert STAGING_MONITORING["resources"] == ["../../base"]
 
 
 def test_the_staging_overlay_derives_from_the_base_in_its_own_namespace():
@@ -191,3 +226,40 @@ def test_the_staging_patches_agree_on_the_host_and_stay_safe():
     assert ingress["tls"] == [{"hosts": [host], "secretName": "aegis-staging-tls"}]
     assert config["AEGIS_REMEDIATION_DRY_RUN"] == "true"
     assert _patch("pvc-patch.yaml")["spec"]["resources"]["requests"]["storage"] == "512Mi"
+
+
+def test_the_production_overlay_derives_from_the_base_in_the_release_namespace():
+    assert PRODUCTION["namespace"] == "aegis"
+    assert PRODUCTION["resources"] == ["../../base"]
+    assert PRODUCTION["patches"] == [
+        {"path": "configmap-patch.yaml"},
+        {"path": "pvc-patch.yaml"},
+        {"path": "ingress-patch.yaml"},
+        {"path": "resources-patch.yaml"},
+    ]
+
+
+def test_the_production_patches_agree_on_the_host_and_keep_real_remediation():
+    config = _production_patch("configmap-patch.yaml")["data"]
+    ingress = _production_patch("ingress-patch.yaml")["spec"]
+    host = ingress["rules"][0]["host"]
+
+    assert config["AEGIS_ALLOWED_HOSTS"] == host
+    assert ingress["tls"] == [{"hosts": [host], "secretName": "aegis-tls"}]
+    assert ingress["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"] == "control"
+    assert config["AEGIS_RETENTION_DAYS"] == "90"
+    assert config["AEGIS_REMEDIATION_DRY_RUN"] == "false"
+    assert _production_patch("pvc-patch.yaml")["spec"]["resources"]["requests"]["storage"] == "2Gi"
+
+
+def test_the_production_overlay_raises_the_control_plane_allocation():
+    documents = [
+        document
+        for document in yaml.safe_load_all((PRODUCTION_DIR / "resources-patch.yaml").read_text())
+        if document
+    ]
+    control = next(document for document in documents if document["metadata"]["name"] == "control")
+    resources = control["spec"]["template"]["spec"]["containers"][0]["resources"]
+
+    assert resources["limits"]["memory"] == "1Gi"
+    assert {document["kind"] for document in documents} == {"Deployment"}
