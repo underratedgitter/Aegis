@@ -128,6 +128,20 @@ def test_the_kind_smoke_test_applies_every_release_manifest():
     assert "local-path-provisioner" in commands
 
 
+def test_a_failed_nightly_smoke_run_opens_a_tracking_issue():
+    job = SMOKE["jobs"]["report-failure"]
+    commands = " ".join(step.get("run", "") for step in job["steps"])
+
+    assert job["needs"] == "kind"
+    assert "failure()" in job["if"]
+    assert "schedule" in job["if"]
+    assert job["permissions"] == {"contents": "read", "issues": "write"}
+    assert "gh issue list" in commands
+    assert "gh issue comment" in commands
+    assert "gh issue create" in commands
+    assert "nightly-smoke" in commands
+
+
 def test_codeql_scans_python_and_can_upload_results():
     triggers = CODEQL.get("on", CODEQL.get(True))
     steps = [step for job in CODEQL["jobs"].values() for step in job["steps"]]

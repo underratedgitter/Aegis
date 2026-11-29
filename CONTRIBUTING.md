@@ -31,19 +31,23 @@ tools individually. CI runs lint, type-check and the full suite on Python
 
 ## Branch protection
 
-`main` should only accept pull requests whose checks pass. In **Settings →
-Branches → Add branch protection rule** for `main`, enable:
+`main` only accepts pull requests whose checks pass, and that rule applies to
+administrators too. The live rule in **Settings → Branches** is:
 
-- **Require a pull request before merging** (one approval).
-- **Require status checks to pass before merging** and select these check
-  names, which the workflows above produce:
+- **Require a pull request before merging.** Approvals are optional while the
+  repository has a single maintainer; raise the count to one when a second
+  maintainer can review, because GitHub does not let authors approve their own
+  pull requests.
+- **Require status checks to pass before merging** with these checks:
   - `pytest (3.11)`, `pytest (3.12)`, `pytest (3.13)`
   - `compose and image`
   - `analyze python`
   - `apply on kind (base)`, `apply on kind (staging)`, `apply on kind (production)`
 - **Require branches to be up to date before merging**, so a pull request is
   tested against the current `main`.
-- **Do not allow force pushes** or deletions.
+- **Require conversation resolution**, and **do not allow force pushes** or
+  deletions.
+- **Do not allow bypassing the above settings**, including for administrators.
 
 Do not require `Release` or `Dependabot Updates`: they run on tags and on
 Dependabot's own schedule, not on pull requests. The required checks are the
@@ -86,12 +90,17 @@ fault-injection walkthrough, the webhook receiver and the reliability proof.
 
 ## Release process (maintainers)
 
+Release commits go through the same pull request rule as everything else.
+
 1. Move the `Unreleased` entries in `CHANGELOG.md` under the new version and
    date.
 2. Bump `version` in `pyproject.toml`; the API version and the release check
    read it from there.
 3. Run `make check` and `make build`.
-4. Commit, then tag and push: `git tag v1.0.0 && git push origin v1.0.0`.
-5. The `Release` workflow verifies the tag matches the package version, reruns
+4. Open a pull request with the changelog and version bump, wait for the
+   required checks, and merge it. Only tag commits that are on `main`.
+5. Tag the merge commit and push the tag:
+   `git tag v1.0.0 && git push origin v1.0.0`.
+6. The `Release` workflow verifies the tag matches the package version, reruns
    the checks, builds and checks the distributions, publishes the multi-arch
    image to GHCR, and creates the GitHub release from the changelog section.

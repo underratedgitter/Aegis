@@ -6,4 +6,4 @@ kind: Kustomization
 namespace: aegis
 
 resources:
-  - servicemonitor.yaml
+  - ./base
