@@ -21,8 +21,11 @@ STAGING_DIR = K8S_DIR / "overlays/staging"
 STAGING = yaml.safe_load((STAGING_DIR / "kustomization.yaml").read_text())
 PRODUCTION_DIR = K8S_DIR / "overlays/production"
 PRODUCTION = yaml.safe_load((PRODUCTION_DIR / "kustomization.yaml").read_text())
-MONITORING = yaml.safe_load((K8S_DIR / "monitoring/servicemonitor.yaml").read_text())
+MONITORING = yaml.safe_load((K8S_DIR / "monitoring/base/servicemonitor.yaml").read_text())
 MONITORING_KUSTOMIZATION = yaml.safe_load((K8S_DIR / "monitoring/kustomization.yaml").read_text())
+STAGING_MONITORING = yaml.safe_load(
+    (K8S_DIR / "monitoring/overlays/staging/kustomization.yaml").read_text()
+)
 
 
 def _documents(kind: str) -> list[dict]:
@@ -197,6 +200,11 @@ def test_the_service_monitor_scrapes_every_aegis_service():
     ]
     for service in _documents("Service"):
         assert service["metadata"]["labels"]["app.kubernetes.io/name"] == "aegis"
+
+
+def test_the_staging_service_monitor_targets_the_staging_namespace():
+    assert STAGING_MONITORING["namespace"] == "aegis-staging"
+    assert STAGING_MONITORING["resources"] == ["../../base"]
 
 
 def test_the_staging_overlay_derives_from_the_base_in_its_own_namespace():

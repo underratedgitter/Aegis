@@ -6,10 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A staging ServiceMonitor overlay so the staging Services are scraped by the
+  same Prometheus instance.
+
 ### Changed
 
 - The Kubernetes smoke test now applies the base, staging and production
   manifests in a matrix and also runs nightly.
+- A failed nightly smoke run opens (or comments on) a labeled GitHub issue, so
+  a broken manifest cannot go unnoticed.
 
 ## [1.0.1] - 2026-11-29
 

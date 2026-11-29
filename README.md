@@ -325,6 +325,10 @@ ServiceMonitor that scrapes the control plane and demo services on `/metrics`. I
 `release: kube-prometheus-stack`; change that label to match your Prometheus
 `serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it.
 
+For the staging namespace, apply `deploy/k8s/monitoring/overlays/staging` instead; it creates the
+same ServiceMonitor in `aegis-staging` so it selects the staging Services. Prometheus must watch the
+`aegis-staging` namespace for ServiceMonitors, which kube-prometheus-stack does by default.
+
 ### Staging overlay
 
 [`deploy/k8s/overlays/staging`](deploy/k8s/overlays/staging) reuses the base with a separate

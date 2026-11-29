@@ -88,3 +88,34 @@ jobs:
           kubectl -n "${{ matrix.namespace }}" get pods,svc,pvc
           kubectl -n "${{ matrix.namespace }}" describe pods
           kubectl -n "${{ matrix.namespace }}" logs -l app.kubernetes.io/name=aegis --tail=100 --all-containers
+
+  report-failure:
+    name: report nightly failure
+    needs: kind
+    # Only the nightly run files an issue; a red pull request already has an owner.
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Open or update the tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          label=nightly-smoke
+          gh label create "$label" --repo "$GITHUB_REPOSITORY" \
+            --color B60205 --description "Nightly Kubernetes smoke test failure" 2>/dev/null || true
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$label" --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" \
+              --body "The nightly Kubernetes smoke test failed again: $RUN_URL"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Nightly Kubernetes smoke test failed" --label "$label" \
+              --body "The nightly run at $RUN_URL failed. Check which overlay job failed and open its logs before re-running."
+          fi
