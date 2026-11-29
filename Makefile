@@ -1,4 +1,4 @@
-.PHONY: start up down logs backup test test-cov lint format typecheck chaos e2e-reliability webhook-receiver clean help
+.PHONY: start up down logs backup build check test test-cov lint format typecheck chaos e2e-reliability webhook-receiver clean help
 
 # Default target
 help:
@@ -9,6 +9,8 @@ help:
 	@echo "  make down      - Stop all services"
 	@echo "  make logs      - View logs for control, checkout, and inventory"
 	@echo "  make backup    - Save a consistent copy of the incident database to ./backups"
+	@echo "  make build     - Build the wheel and sdist into ./dist"
+	@echo "  make check     - Run lint, type-check and tests (the release gate)"
 	@echo "  make test      - Run tests"
 	@echo "  make test-cov  - Run tests with a coverage report (terminal and htmlcov/)"
 	@echo "  make lint      - Run linter"
@@ -39,6 +41,11 @@ backup:
 	docker compose cp control:/data/backups/$$name backups/$$name && \
 	docker compose exec -T control rm /data/backups/$$name && \
 	echo "Backup written to backups/$$name"
+
+build:
+	python -m build
+
+check: lint typecheck test
 
 test:
 	python -m pytest -v --tb=short

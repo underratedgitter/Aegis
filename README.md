@@ -5,6 +5,8 @@
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-control--plane-009688?logo=fastapi&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker_Compose-ready-2496ED?logo=docker&logoColor=white)
+[![Tests](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml/badge.svg)](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 Aegis watches a small checkout-and-inventory application, detects abnormal behavior, correlates related signals into incidents, investigates them using real telemetry and runbooks, and proposes a bounded remediation.
 
@@ -27,12 +29,15 @@ It is deliberately runnable without an API key. Local fallback mode performs the
 - [Demo workflow](#demo-workflow-at-a-glance)
 - [Architecture](#architecture)
 - [Useful API calls](#useful-api-calls)
+- [Releases](#releases)
+- [Kubernetes deployment](#kubernetes-deployment)
 - [Local development](#local-development)
 - [Safety and design decisions](#safety-model-and-design-decisions)
 - [Remediation safety](#remediation-safety)
 - [Webhook notifications](#webhook-notifications)
 - [Webhook receiver demo](#webhook-receiver-demo)
 - [Troubleshooting](#troubleshooting)
+- [License](#license)
 
 ## What Aegis demonstrates
 
@@ -254,6 +259,62 @@ Each demo service also exposes its own application and admin endpoints:
 - `POST /admin/faults/clear` (requires key) — Clear active faults (`{"fault": "<fault_name>"}` or empty for all).
 - `POST /admin/scale` (requires key) — Set simulated replica gauge (`{"replicas": 1..3}`).
 
+## Releases
+
+Aegis follows [Semantic Versioning](https://semver.org/). Release notes live in
+[`CHANGELOG.md`](CHANGELOG.md), and a release is cut by pushing a `v<version>` tag (for example
+`v1.0.0`). The release workflow re-runs lint, type-check and the test suite, builds and checks the
+wheel and sdist, publishes the container image, and creates the GitHub release from the matching
+changelog section. The tag must equal the `version` in `pyproject.toml`.
+
+Install the package without Docker when you already have the telemetry stack and runbooks:
+
+```bash
+pip install .                 # or: pip install dist/aegis-1.0.0-py3-none-any.whl
+aegis-control                 # control plane; reads AEGIS_* settings and PORT
+PORT=8081 SERVICE_NAME=inventory aegis-service
+PORT=8080 DEPENDENCY_URL=http://localhost:8081 aegis-service
+aegis-backup                  # same as python -m aegis.backup_main
+```
+
+The console scripts are thin wrappers over the same modules, so `python -m aegis.control_main`,
+`python -m aegis.service_main` and `python -m aegis.backup_main` keep working. The runbooks are
+read from `AEGIS_RUNBOOK_DIR` (default `./runbooks`), which is not part of the wheel; point it at
+a checkout of this repository or your own runbooks directory.
+
+The release tag is also deployable as-is: see [Kubernetes deployment](#kubernetes-deployment).
+
+The published image is `ghcr.io/underratedgitter/aegis:1.0.0` (also `:1.0` and `:1`). Compose
+still builds locally, so the demo needs no registry access.
+
+## Kubernetes deployment
+
+[`deploy/k8s`](deploy/k8s) is a Kustomize base for the control plane and the two demo services. It
+assumes Prometheus and Loki already exist in the cluster (defaults:
+`prometheus.monitoring.svc.cluster.local:9090` and `loki.monitoring.svc.cluster.local:3100`), stores
+SQLite on a 1 GiB `ReadWriteOnce` claim, and terminates TLS at an NGINX ingress with a cert-manager
+certificate.
+
+```bash
+kubectl create namespace aegis
+kubectl -n aegis create secret generic aegis-secrets \
+  --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
+# Set your host in both deploy/k8s/configmap.yaml and deploy/k8s/ingress.yaml first.
+kubectl apply -k deploy/k8s
+kubectl -n aegis rollout status deploy/control
+```
+
+The control plane must run as exactly one replica: the incident engine and the SQLite writer are in
+that process, so the Deployment uses `replicas: 1` with `strategy: Recreate`. The image tag in
+`deploy/k8s/kustomization.yaml` is kept equal to the package version by
+`tests/test_k8s_manifests.py`. Add `OPENAI_API_KEY`, `AEGIS_WEBHOOK_URL`/`AEGIS_WEBHOOK_SECRET`,
+Slack or PagerDuty credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
+manifests set probe `host: 127.0.0.1` because Aegis rejects unknown `Host` headers, so keep the
+ingress hostname in `AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
+drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real services otherwise.
+Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
+DaemonSet, so Loki receives the JSONL access and fault logs.
+
 ## Local development
 
 ```bash
@@ -468,3 +529,7 @@ make down
 ## Current scope
 
 This repository provides dashboard and API-based incident visibility. Email and mobile notifications are not included; signed webhooks and Slack/PagerDuty adapters are. The demo uses simulated faults and simulated scaling instead of changing real infrastructure.
+
+## License
+
+Aegis is released under the [MIT License](LICENSE).

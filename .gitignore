@@ -9,3 +9,8 @@ data/
 backups/
 logs/
 grafana/data/
+dist/
+build/
+htmlcov/
+.coverage
+.DS_Store

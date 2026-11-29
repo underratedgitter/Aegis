@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-config
+  labels:
+    app.kubernetes.io/name: aegis
+    app.kubernetes.io/part-of: aegis
+data:
+  # Point these at the cluster's existing Prometheus and Loki. The defaults match a
+  # kube-prometheus-stack / Loki install in a "monitoring" namespace.
+  PROMETHEUS_URL: http://prometheus.monitoring.svc.cluster.local:9090
+  LOKI_URL: http://loki.monitoring.svc.cluster.local:3100
+
+  # The bundled demo services. Replace with real service URLs when dropping demo-services.yaml.
+  CHECKOUT_URL: http://checkout:8000
+  INVENTORY_URL: http://inventory:8000
+
+  AEGIS_DB_PATH: /data/aegis.db
+  AEGIS_LOG_DIR: /var/log/aegis
+  AEGIS_RUNBOOK_DIR: /app/runbooks
+
+  # Must include the ingress host below, or Aegis answers 400 to every request through it.
+  AEGIS_ALLOWED_HOSTS: aegis.example.com
+
+  AEGIS_POLL_SECONDS: "5"
+  AEGIS_DETECTION_CYCLES: "2"
+  AEGIS_RESOLUTION_CYCLES: "2"
+  AEGIS_RETENTION_DAYS: "30"
+  AEGIS_NOTIFICATION_TIMEZONE: UTC
+  AEGIS_REMEDIATION_DRY_RUN: "false"

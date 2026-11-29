@@ -8,7 +8,8 @@ from aegis.settings import Settings, SettingsError
 # below the orchestrator's stop timeout (docker compose: stop_grace_period 30s).
 SHUTDOWN_TIMEOUT_SECONDS = 10
 
-if __name__ == "__main__":
+
+def main() -> None:
     try:
         port = Settings().port
     except SettingsError as exc:
@@ -19,3 +20,7 @@ if __name__ == "__main__":
         port=port,
         timeout_graceful_shutdown=SHUTDOWN_TIMEOUT_SECONDS,
     )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,25 @@
 [project]
 name = "aegis"
-version = "0.2.0"
-description = "A local AI SRE copilot with evidence-first investigation and guardrailed remediation"
+version = "1.0.0"
+description = "An evidence-first AI SRE copilot with human-approved, guardrailed remediation"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "underratedgitter" }]
+keywords = ["sre", "incident-response", "observability", "prometheus", "runbooks", "ai"]
 requires-python = ">=3.11"
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Web Environment",
+  "Framework :: FastAPI",
+  "Intended Audience :: System Administrators",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Monitoring",
+]
 dependencies = [
   "fastapi>=0.162,<1",
   "uvicorn[standard]>=0.54,<1",
@@ -12,15 +29,34 @@ dependencies = [
   "openai>=3.46,<4",
 ]
 
+[project.scripts]
+aegis-control = "aegis.control_main:main"
+aegis-service = "aegis.service_main:main"
+aegis-backup = "aegis.backup_main:cli"
+
+[project.urls]
+Homepage = "https://github.com/underratedgitter/Aegis"
+Documentation = "https://github.com/underratedgitter/Aegis#readme"
+Repository = "https://github.com/underratedgitter/Aegis"
+Issues = "https://github.com/underratedgitter/Aegis/issues"
+Changelog = "https://github.com/underratedgitter/Aegis/blob/main/CHANGELOG.md"
+Security = "https://github.com/underratedgitter/Aegis/blob/main/SECURITY.md"
+
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["aegis*"]
 
+# The control room is served from disk, so the wheel must carry it.
+[tool.setuptools.package-data]
+aegis = ["static/*"]
+
 [project.optional-dependencies]
 dev = [
+  "build>=1.2,<2",
+  "pyyaml>=6,<7",
   "pytest>=9,<10",
   "pytest-cov>=7,<8",
   "pytest-asyncio>=1.4,<2",

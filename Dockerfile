@@ -8,8 +8,15 @@ ENV PYTHONUNBUFFERED=1 \
     AEGIS_LOG_DIR=/var/log/aegis \
     AEGIS_RUNBOOK_DIR=/app/runbooks
 
+LABEL org.opencontainers.image.title="Aegis" \
+      org.opencontainers.image.description="An evidence-first AI SRE copilot with human-approved remediation" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/underratedgitter/Aegis" \
+      org.opencontainers.image.documentation="https://github.com/underratedgitter/Aegis#readme"
+
 WORKDIR /app
 COPY pyproject.toml .
+COPY README.md LICENSE ./
 COPY aegis ./aegis
 COPY runbooks ./runbooks
 

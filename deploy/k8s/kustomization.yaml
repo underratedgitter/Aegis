@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: aegis
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - pvc.yaml
+  - control-plane.yaml
+  - demo-services.yaml
+  - ingress.yaml
+
+# tests/test_k8s_manifests.py keeps this tag equal to the package version.
+images:
+  - name: ghcr.io/underratedgitter/aegis
+    newTag: 1.0.0

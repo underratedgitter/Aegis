@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes to Aegis are documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-11-29
+
+First tagged release. Aegis is a local, evidence-first AI SRE copilot for a
+checkout-and-inventory environment: it detects abnormal signals, correlates
+them into incidents, investigates with real telemetry and runbooks, and
+proposes a bounded remediation that a human must approve.
+
+### Added
+
+- Checkout and inventory demo services with Prometheus metrics, structured
+  JSONL logs, bounded fault injection (latency, errors, dependency failure,
+  CPU stress) and simulated replica scaling.
+- Docker Compose stack with Prometheus, Grafana, Loki and Promtail, bound to
+  loopback by default.
+- Threshold rules plus a rolling z-score anomaly detector, a configurable
+  checkout availability SLO, and fast error-budget burn-rate alerts.
+- Signal correlation into one incident per root cause, including rewriting
+  checkout symptoms to an inventory dependency when that is the common cause.
+- Evidence-citing investigator with five read-only tools (current metrics,
+  recent logs, runbooks, incident timeline, and similar past incidents), with
+  an optional OpenAI tool-calling path and a deterministic local fallback.
+- Human approval gate, idempotent execution, per-target allowlists, rate
+  limiting, retries, post-action verification and escalation.
+- Markdown postmortem for every resolved incident.
+- Signed webhook notifications plus Slack and PagerDuty adapters, a bounded
+  delivery queue, per-destination pause/resume, quiet windows and a delivery
+  log with CSV export.
+- Web control room for incidents, evidence, timelines, metrics and the
+  approval gate, with a settings view for notifications and engine health.
+- SQLite incident history with versioned migrations, retention pruning,
+  online backups, audit log, paging, filtering and CSV/JSON export.
+- Published package with `aegis-control`, `aegis-service` and `aegis-backup`
+  console scripts, and a multi-arch container image.
+- Kustomize deployment for Kubernetes: hardened control-plane and demo-service
+  Deployments, a persistent claim for SQLite, and a TLS ingress, with the image
+  tag kept in step with the package version.
+
+### Security
+
+- Bearer-key protection for every state-changing route, failed-key lockout,
+  request-size limits, strict security headers, Host-header validation,
+  same-origin CORS by default and startup validation of every setting.
+- Container image runs as an unprivileged user with a read-only root
+  filesystem, all Linux capabilities dropped and `no-new-privileges`; the
+  Kubernetes Deployments repeat the same restrictions.
+- Dependabot keeps Python, image, Compose and action dependencies current, and
+  CodeQL analyzes every push and pull request plus a weekly schedule.
+- Untrusted telemetry is confined to a narrow read-only tool surface for the
+  LLM investigator; remediation cannot run shell commands or arbitrary URLs.
+
+### Operations
+
+- Engine supervision with cycle timeouts, exponential backoff, a heartbeat and
+  readiness states, plus graceful shutdown and startup recovery for
+  interrupted investigations and executions.
+- Circuit breakers for Prometheus, Loki and the LLM, with bounded retries and
+  explicit degradation instead of false resolution.
+- Fault-injection end-to-end proof (`make e2e-reliability`) covering outages,
+  restarts and a kill under load.
+
+### Documentation
+
+- README, architecture and API reference, runbooks, a webhook receiver demo,
+  and this changelog.
+
+[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/underratedgitter/Aegis/releases/tag/v1.0.0

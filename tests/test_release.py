@@ -1,0 +1,117 @@
+"""Release metadata is part of the contract: the tag, the package and the changelog agree."""
+
+import importlib
+import re
+import tomllib
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
+WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+CODEQL = yaml.safe_load((ROOT / ".github/workflows/codeql.yml").read_text())
+DEPENDABOT = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
+
+
+def _commands() -> str:
+    return " ".join(step.get("run", "") for job in WORKFLOW["jobs"].values() for step in job["steps"])
+
+
+def _triggers() -> dict:
+    return WORKFLOW.get("on", WORKFLOW.get(True))
+
+
+def test_the_license_file_matches_the_package_metadata():
+    license_text = (ROOT / "LICENSE").read_text()
+
+    assert PYPROJECT["project"]["license"] == "MIT"
+    assert PYPROJECT["project"]["license-files"] == ["LICENSE"]
+    assert license_text.startswith("MIT License")
+    assert "Permission is hereby granted" in license_text
+
+
+def test_the_changelog_documents_the_released_version():
+    version = PYPROJECT["project"]["version"]
+
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version)
+    assert re.search(rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$", (ROOT / "CHANGELOG.md").read_text(), re.MULTILINE)
+
+
+def test_the_console_scripts_are_importable_callables():
+    scripts = PYPROJECT["project"]["scripts"]
+
+    assert set(scripts) == {"aegis-control", "aegis-service", "aegis-backup"}
+    for target in scripts.values():
+        module_name, attribute = target.split(":")
+        assert callable(getattr(importlib.import_module(module_name), attribute))
+
+
+def test_the_wheel_ships_the_control_room_assets():
+    assert "static/*" in PYPROJECT["tool"]["setuptools"]["package-data"]["aegis"]
+
+
+def test_release_runs_on_version_tags_only():
+    triggers = _triggers()
+
+    assert triggers["push"]["tags"] == ["v*.*.*"]
+    assert WORKFLOW["permissions"] == {"contents": "write", "packages": "write"}
+    assert WORKFLOW["jobs"]["publish"]["runs-on"] == "ubuntu-latest"
+
+
+def test_release_refuses_a_tag_that_does_not_match_the_package():
+    commands = _commands()
+
+    assert "pyproject.toml" in commands
+    assert "GITHUB_REF_NAME" in commands
+    assert "does not match pyproject version" in commands
+
+
+def test_release_checks_and_publishes_the_distributions():
+    commands = _commands()
+
+    assert "ruff check aegis tests scripts" in commands
+    assert "mypy aegis --ignore-missing-imports" in commands
+    assert "pytest" in commands
+    assert "python -m build" in commands
+    assert "twine check dist/*" in commands
+    assert "gh release create" in commands
+
+
+def test_release_pushes_a_multi_arch_image_to_ghcr():
+    commands = _commands()
+    build = next(step for job in WORKFLOW["jobs"].values() for step in job["steps"] if step.get("uses") == "docker/build-push-action@v6")
+
+    assert "ghcr.io/${GITHUB_REPOSITORY,,}" in commands
+    assert build["with"]["platforms"] == "linux/amd64,linux/arm64"
+    assert build["with"]["push"] is True
+
+
+def test_release_notes_come_from_the_changelog():
+    commands = _commands()
+
+    assert "CHANGELOG.md" in commands
+    assert "--notes-file release-notes.md" in commands
+
+
+def test_dependabot_keeps_every_ecosystem_current():
+    assert DEPENDABOT["version"] == 2
+    assert {update["package-ecosystem"] for update in DEPENDABOT["updates"]} == {
+        "pip",
+        "docker",
+        "docker-compose",
+        "github-actions",
+    }
+    assert all(update["schedule"]["interval"] == "weekly" for update in DEPENDABOT["updates"])
+
+
+def test_codeql_scans_python_and_can_upload_results():
+    triggers = CODEQL.get("on", CODEQL.get(True))
+    steps = [step for job in CODEQL["jobs"].values() for step in job["steps"]]
+    init = next(step for step in steps if step.get("uses") == "github/codeql-action/init@v3")
+
+    assert {"push", "pull_request", "schedule"} <= set(triggers)
+    assert CODEQL["permissions"]["security-events"] == "write"
+    assert init["with"]["languages"] == "python"
+    assert init["with"]["queries"] == "security-and-quality"
+    assert any(step.get("uses") == "github/codeql-action/analyze@v3" for step in steps)

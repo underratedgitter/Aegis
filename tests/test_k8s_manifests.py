@@ -1,0 +1,146 @@
+"""The Kubernetes manifests are part of the release contract, so they are tested like code."""
+
+import tomllib
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_DIR = ROOT / "deploy/k8s"
+KUSTOMIZATION = yaml.safe_load((MANIFEST_DIR / "kustomization.yaml").read_text())
+PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
+DOCUMENTS = [
+    document
+    for path in sorted(MANIFEST_DIR.glob("*.yaml"))
+    if path.name != "kustomization.yaml"
+    for document in yaml.safe_load_all(path.read_text())
+    if document
+]
+
+
+def _documents(kind: str) -> list[dict]:
+    return [document for document in DOCUMENTS if document["kind"] == kind]
+
+
+def _deployment(component: str) -> dict:
+    return next(
+        document
+        for document in _documents("Deployment")
+        if document["metadata"]["labels"]["app.kubernetes.io/component"] == component
+    )
+
+
+def _containers(document: dict) -> list[dict]:
+    return document["spec"]["template"]["spec"]["containers"]
+
+
+def test_kustomize_applies_exactly_the_manifests_in_the_directory():
+    resources = set(KUSTOMIZATION["resources"])
+
+    assert {f"{path.name}" for path in MANIFEST_DIR.glob("*.yaml")} - {"kustomization.yaml"} == resources
+
+
+def test_every_manifest_lands_in_the_declared_namespace():
+    assert KUSTOMIZATION["namespace"] == "aegis"
+    for document in DOCUMENTS:
+        if document["kind"] != "Namespace":
+            assert document["metadata"].get("namespace", KUSTOMIZATION["namespace"]) == "aegis"
+
+
+def test_the_image_tag_matches_the_package_version():
+    assert KUSTOMIZATION["images"] == [
+        {
+            "name": "ghcr.io/underratedgitter/aegis",
+            "newTag": PYPROJECT["project"]["version"],
+        }
+    ]
+    for deployment in _documents("Deployment"):
+        for container in _containers(deployment):
+            assert container["image"] == "ghcr.io/underratedgitter/aegis"
+
+
+def test_the_control_plane_runs_exactly_one_replica():
+    # A second replica would evaluate the same signals and write the same SQLite file.
+    control = _deployment("control")
+
+    assert control["spec"]["replicas"] == 1
+    assert control["spec"]["strategy"]["type"] == "Recreate"
+
+
+def test_the_control_plane_keeps_its_database_on_a_claim():
+    control = _deployment("control")
+    mounts = {mount["name"]: mount["mountPath"] for mount in _containers(control)[0]["volumeMounts"]}
+    volumes = {volume["name"]: volume for volume in control["spec"]["template"]["spec"]["volumes"]}
+
+    assert mounts["data"] == "/data"
+    assert volumes["data"]["persistentVolumeClaim"]["claimName"] == "aegis-data"
+    claims = _documents("PersistentVolumeClaim")
+    assert [claim["metadata"]["name"] for claim in claims] == ["aegis-data"]
+    assert claims[0]["spec"]["accessModes"] == ["ReadWriteOnce"]
+
+
+def test_probes_use_loopback_because_the_default_host_header_is_rejected():
+    for component in ("control", "checkout", "inventory"):
+        container = _containers(_deployment(component))[0]
+
+        assert container["readinessProbe"]["httpGet"] == {
+            "path": "/readyz",
+            "port": "http",
+            "host": "127.0.0.1",
+        }
+        assert container["livenessProbe"]["httpGet"] == {
+            "path": "/healthz",
+            "port": "http",
+            "host": "127.0.0.1",
+        }
+
+
+def test_every_container_is_hardened_like_the_compose_stack():
+    for deployment in _documents("Deployment"):
+        pod = deployment["spec"]["template"]["spec"]
+        assert pod["securityContext"]["runAsNonRoot"] is True
+        assert pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+        for container in _containers(deployment):
+            assert container["securityContext"]["allowPrivilegeEscalation"] is False
+            assert container["securityContext"]["readOnlyRootFilesystem"] is True
+            assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+            assert container["resources"]["limits"]["memory"].endswith("i")
+
+
+def test_the_control_plane_gets_a_writable_log_and_tmp_volume():
+    control = _deployment("control")
+    volumes = {volume["name"] for volume in control["spec"]["template"]["spec"]["volumes"]}
+    mounts = {mount["name"] for mount in _containers(control)[0]["volumeMounts"]}
+
+    assert {"logs", "tmp"} <= volumes
+    assert {"logs", "tmp"} <= mounts
+
+
+def test_credentials_come_from_a_secret_that_is_not_committed():
+    assert _documents("Secret") == []
+    for deployment in _documents("Deployment"):
+        sources = deployment["spec"]["template"]["spec"]["containers"][0]["envFrom"]
+        assert {"secretRef": {"name": "aegis-secrets"}} in sources
+
+    config = next(iter(_documents("ConfigMap")))["data"]
+    assert "AEGIS_API_KEY" not in config
+
+
+def test_the_ingress_terminates_tls_for_the_allowed_host():
+    ingress = next(iter(_documents("Ingress")))
+    host = ingress["spec"]["rules"][0]["host"]
+    config = next(iter(_documents("ConfigMap")))["data"]
+
+    assert ingress["spec"]["tls"] == [{"hosts": [host], "secretName": "aegis-tls"}]
+    assert ingress["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"] == "control"
+    assert config["AEGIS_ALLOWED_HOSTS"] == host
+
+
+def test_the_checkout_service_points_at_the_inventory_service():
+    checkout = _containers(_deployment("checkout"))[0]
+    env = {entry["name"]: entry["value"] for entry in checkout["env"]}
+
+    assert env["SERVICE_NAME"] == "checkout"
+    assert env["DEPENDENCY_URL"] == "http://inventory:8000"
+    services = {service["metadata"]["name"] for service in _documents("Service")}
+    assert services == {"control", "checkout", "inventory"}
