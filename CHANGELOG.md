@@ -42,6 +42,8 @@ proposes a bounded remediation that a human must approve.
 - Kustomize deployment for Kubernetes: hardened control-plane and demo-service
   Deployments, a persistent claim for SQLite, and a TLS ingress, with the image
   tag kept in step with the package version.
+- Optional ServiceMonitor for kube-prometheus-stack and a staging overlay with
+  its own namespace, host, retention, claim size and dry-run remediation.
 
 ### Security
 

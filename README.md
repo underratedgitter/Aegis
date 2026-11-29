@@ -289,7 +289,8 @@ still builds locally, so the demo needs no registry access.
 
 ## Kubernetes deployment
 
-[`deploy/k8s`](deploy/k8s) is a Kustomize base for the control plane and the two demo services. It
+[`deploy/k8s/base`](deploy/k8s/base) is a Kustomize base for the control plane and the two demo
+services. It
 assumes Prometheus and Loki already exist in the cluster (defaults:
 `prometheus.monitoring.svc.cluster.local:9090` and `loki.monitoring.svc.cluster.local:3100`), stores
 SQLite on a 1 GiB `ReadWriteOnce` claim, and terminates TLS at an NGINX ingress with a cert-manager
@@ -300,13 +301,13 @@ kubectl create namespace aegis
 kubectl -n aegis create secret generic aegis-secrets \
   --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
 # Set your host in both deploy/k8s/configmap.yaml and deploy/k8s/ingress.yaml first.
-kubectl apply -k deploy/k8s
+kubectl apply -k deploy/k8s/base
 kubectl -n aegis rollout status deploy/control
 ```
 
 The control plane must run as exactly one replica: the incident engine and the SQLite writer are in
 that process, so the Deployment uses `replicas: 1` with `strategy: Recreate`. The image tag in
-`deploy/k8s/kustomization.yaml` is kept equal to the package version by
+`deploy/k8s/base/kustomization.yaml` is kept equal to the package version by
 `tests/test_k8s_manifests.py`. Add `OPENAI_API_KEY`, `AEGIS_WEBHOOK_URL`/`AEGIS_WEBHOOK_SECRET`,
 Slack or PagerDuty credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
 manifests set probe `host: 127.0.0.1` because Aegis rejects unknown `Host` headers, so keep the
@@ -314,6 +315,27 @@ ingress hostname in `AEGIS_ALLOWED_HOSTS`. The demo services are included for a 
 drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real services otherwise.
 Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
 DaemonSet, so Loki receives the JSONL access and fault logs.
+
+### Monitoring
+
+With kube-prometheus-stack installed, `kubectl apply -k deploy/k8s/monitoring` adds a
+ServiceMonitor that scrapes the control plane and demo services on `/metrics`. It carries
+`release: kube-prometheus-stack`; change that label to match your Prometheus
+`serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it.
+
+### Staging overlay
+
+[`deploy/k8s/overlays/staging`](deploy/k8s/overlays/staging) reuses the base with a separate
+`aegis-staging` namespace, `staging.aegis.example.com` and a staging certificate, 7-day retention, a
+512 MiB claim and `AEGIS_REMEDIATION_DRY_RUN=true`:
+
+```bash
+kubectl create namespace aegis-staging
+kubectl apply -k deploy/k8s/overlays/staging
+```
+
+Use it as the template for a production overlay with your own host, issuer, retention and
+resources.
 
 ## Local development
 

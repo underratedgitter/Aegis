@@ -6,7 +6,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST_DIR = ROOT / "deploy/k8s"
+K8S_DIR = ROOT / "deploy/k8s"
+MANIFEST_DIR = K8S_DIR / "base"
 KUSTOMIZATION = yaml.safe_load((MANIFEST_DIR / "kustomization.yaml").read_text())
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
 DOCUMENTS = [
@@ -16,6 +17,10 @@ DOCUMENTS = [
     for document in yaml.safe_load_all(path.read_text())
     if document
 ]
+STAGING_DIR = K8S_DIR / "overlays/staging"
+STAGING = yaml.safe_load((STAGING_DIR / "kustomization.yaml").read_text())
+MONITORING = yaml.safe_load((K8S_DIR / "monitoring/servicemonitor.yaml").read_text())
+MONITORING_KUSTOMIZATION = yaml.safe_load((K8S_DIR / "monitoring/kustomization.yaml").read_text())
 
 
 def _documents(kind: str) -> list[dict]:
@@ -34,17 +39,21 @@ def _containers(document: dict) -> list[dict]:
     return document["spec"]["template"]["spec"]["containers"]
 
 
+def _patch(name: str) -> dict:
+    return yaml.safe_load((STAGING_DIR / name).read_text())
+
+
 def test_kustomize_applies_exactly_the_manifests_in_the_directory():
     resources = set(KUSTOMIZATION["resources"])
 
     assert {f"{path.name}" for path in MANIFEST_DIR.glob("*.yaml")} - {"kustomization.yaml"} == resources
 
 
-def test_every_manifest_lands_in_the_declared_namespace():
+def test_the_namespace_is_applied_by_the_transformer():
+    # No Namespace object in the base, so an overlay can target its own namespace.
     assert KUSTOMIZATION["namespace"] == "aegis"
-    for document in DOCUMENTS:
-        if document["kind"] != "Namespace":
-            assert document["metadata"].get("namespace", KUSTOMIZATION["namespace"]) == "aegis"
+    assert _documents("Namespace") == []
+    assert all("namespace" not in document["metadata"] for document in DOCUMENTS)
 
 
 def test_the_image_tag_matches_the_package_version():
@@ -136,11 +145,49 @@ def test_the_ingress_terminates_tls_for_the_allowed_host():
     assert config["AEGIS_ALLOWED_HOSTS"] == host
 
 
+def test_every_service_exposes_a_named_http_port_for_scraping():
+    services = _documents("Service")
+
+    assert {service["metadata"]["name"] for service in services} == {"control", "checkout", "inventory"}
+    for service in services:
+        assert [port["name"] for port in service["spec"]["ports"]] == ["http"]
+
+
 def test_the_checkout_service_points_at_the_inventory_service():
     checkout = _containers(_deployment("checkout"))[0]
     env = {entry["name"]: entry["value"] for entry in checkout["env"]}
 
     assert env["SERVICE_NAME"] == "checkout"
     assert env["DEPENDENCY_URL"] == "http://inventory:8000"
-    services = {service["metadata"]["name"] for service in _documents("Service")}
-    assert services == {"control", "checkout", "inventory"}
+
+
+def test_the_service_monitor_scrapes_every_aegis_service():
+    assert MONITORING["kind"] == "ServiceMonitor"
+    assert MONITORING_KUSTOMIZATION["namespace"] == "aegis"
+    assert MONITORING["spec"]["selector"]["matchLabels"] == {"app.kubernetes.io/name": "aegis"}
+    assert MONITORING["spec"]["endpoints"] == [
+        {"port": "http", "path": "/metrics", "interval": "15s", "scrapeTimeout": "10s"}
+    ]
+    for service in _documents("Service"):
+        assert service["metadata"]["labels"]["app.kubernetes.io/name"] == "aegis"
+
+
+def test_the_staging_overlay_derives_from_the_base_in_its_own_namespace():
+    assert STAGING["namespace"] == "aegis-staging"
+    assert STAGING["resources"] == ["../../base"]
+    assert STAGING["patches"] == [
+        {"path": "configmap-patch.yaml"},
+        {"path": "pvc-patch.yaml"},
+        {"path": "ingress-patch.yaml"},
+    ]
+
+
+def test_the_staging_patches_agree_on_the_host_and_stay_safe():
+    config = _patch("configmap-patch.yaml")["data"]
+    ingress = _patch("ingress-patch.yaml")["spec"]
+    host = ingress["rules"][0]["host"]
+
+    assert config["AEGIS_ALLOWED_HOSTS"] == host
+    assert ingress["tls"] == [{"hosts": [host], "secretName": "aegis-staging-tls"}]
+    assert config["AEGIS_REMEDIATION_DRY_RUN"] == "true"
+    assert _patch("pvc-patch.yaml")["spec"]["resources"]["requests"]["storage"] == "512Mi"

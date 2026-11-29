@@ -20,7 +20,8 @@ full stack and the end-to-end fault-injection proof.
 ```bash
 make check        # ruff + mypy + pytest
 make build        # wheel and sdist (optional, verifies packaging)
-kubectl kustomize deploy/k8s >/dev/null   # optional, verifies the manifests
+kubectl kustomize deploy/k8s/base >/dev/null   # optional, verifies the manifests
+kubectl kustomize deploy/k8s/overlays/staging >/dev/null
 ```
 
 `make lint`, `make typecheck`, `make test` and `make test-cov` run the same

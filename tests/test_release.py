@@ -80,7 +80,7 @@ def test_release_checks_and_publishes_the_distributions():
 
 def test_release_pushes_a_multi_arch_image_to_ghcr():
     commands = _commands()
-    build = next(step for job in WORKFLOW["jobs"].values() for step in job["steps"] if step.get("uses") == "docker/build-push-action@v6")
+    build = next(step for job in WORKFLOW["jobs"].values() for step in job["steps"] if step.get("uses") == "docker/build-push-action@v7")
 
     assert "ghcr.io/${GITHUB_REPOSITORY,,}" in commands
     assert build["with"]["platforms"] == "linux/amd64,linux/arm64"
@@ -108,10 +108,10 @@ def test_dependabot_keeps_every_ecosystem_current():
 def test_codeql_scans_python_and_can_upload_results():
     triggers = CODEQL.get("on", CODEQL.get(True))
     steps = [step for job in CODEQL["jobs"].values() for step in job["steps"]]
-    init = next(step for step in steps if step.get("uses") == "github/codeql-action/init@v3")
+    init = next(step for step in steps if step.get("uses") == "github/codeql-action/init@v4")
 
     assert {"push", "pull_request", "schedule"} <= set(triggers)
     assert CODEQL["permissions"]["security-events"] == "write"
     assert init["with"]["languages"] == "python"
     assert init["with"]["queries"] == "security-and-quality"
-    assert any(step.get("uses") == "github/codeql-action/analyze@v3" for step in steps)
+    assert any(step.get("uses") == "github/codeql-action/analyze@v4" for step in steps)

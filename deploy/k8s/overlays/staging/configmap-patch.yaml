@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-config
+data:
+  AEGIS_ALLOWED_HOSTS: staging.aegis.example.com
+  AEGIS_POLL_SECONDS: "10"
+  AEGIS_RETENTION_DAYS: "7"
+  # Exercise the approval flow without changing the demo services.
+  AEGIS_REMEDIATION_DRY_RUN: "true"
