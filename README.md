@@ -6,6 +6,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-control--plane-009688?logo=fastapi&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker_Compose-ready-2496ED?logo=docker&logoColor=white)
 [![Tests](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml/badge.svg)](https://github.com/underratedgitter/Aegis/actions/workflows/tests.yml)
+[![Kubernetes smoke](https://github.com/underratedgitter/Aegis/actions/workflows/k8s-smoke.yml/badge.svg)](https://github.com/underratedgitter/Aegis/actions/workflows/k8s-smoke.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 Aegis watches a small checkout-and-inventory application, detects abnormal behavior, correlates related signals into incidents, investigates them using real telemetry and runbooks, and proposes a bounded remediation.
@@ -270,7 +271,7 @@ changelog section. The tag must equal the `version` in `pyproject.toml`.
 Install the package without Docker when you already have the telemetry stack and runbooks:
 
 ```bash
-pip install .                 # or: pip install dist/aegis-1.0.0-py3-none-any.whl
+pip install .                 # or: pip install dist/aegis-1.0.1-py3-none-any.whl
 aegis-control                 # control plane; reads AEGIS_* settings and PORT
 PORT=8081 SERVICE_NAME=inventory aegis-service
 PORT=8080 DEPENDENCY_URL=http://localhost:8081 aegis-service
@@ -284,7 +285,7 @@ a checkout of this repository or your own runbooks directory.
 
 The release tag is also deployable as-is: see [Kubernetes deployment](#kubernetes-deployment).
 
-The published image is `ghcr.io/underratedgitter/aegis:1.0.0` (also `:1.0` and `:1`). Compose
+The published image is `ghcr.io/underratedgitter/aegis:1.0.1` (also `:1.0` and `:1`). Compose
 still builds locally, so the demo needs no registry access.
 
 ## Kubernetes deployment
@@ -324,6 +325,10 @@ ServiceMonitor that scrapes the control plane and demo services on `/metrics`. I
 `release: kube-prometheus-stack`; change that label to match your Prometheus
 `serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it.
 
+For the staging namespace, apply `deploy/k8s/monitoring/overlays/staging` instead; it creates the
+same ServiceMonitor in `aegis-staging` so it selects the staging Services. Prometheus must watch the
+`aegis-staging` namespace for ServiceMonitors, which kube-prometheus-stack does by default.
+
 ### Staging overlay
 
 [`deploy/k8s/overlays/staging`](deploy/k8s/overlays/staging) reuses the base with a separate
@@ -351,10 +356,11 @@ kubectl apply -k deploy/k8s/overlays/production
 
 ### Manifest smoke test
 
-`.github/workflows/k8s-smoke.yml` creates a kind cluster, builds the image from the checkout, loads
-it into the cluster, installs a default storage class, applies `deploy/k8s/base`, waits for all three
-Deployments and checks `/healthz`, `/readyz` and `/api/overview` through the control Service. It runs
-on every push and pull request, so a manifest that cannot schedule or become ready fails CI.
+`.github/workflows/k8s-smoke.yml` runs a matrix of kind clusters for the base, staging and production
+manifests. Each job builds the image from the checkout, loads it into its cluster, installs a default
+storage class, applies the target manifest, waits for all three Deployments and checks `/healthz`,
+`/readyz` and `/api/overview` through the control Service. It runs on every push and pull request,
+nightly at 04:17 UTC, and on demand, so a manifest that cannot schedule or become ready fails CI.
 
 ## Local development
 

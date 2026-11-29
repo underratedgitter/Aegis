@@ -6,6 +6,47 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A staging ServiceMonitor overlay so the staging Services are scraped by the
+  same Prometheus instance.
+
+### Changed
+
+- The Kubernetes smoke test now applies the base, staging and production
+  manifests in a matrix and also runs nightly.
+- A failed nightly smoke run opens (or comments on) a labeled GitHub issue, so
+  a broken manifest cannot go unnoticed.
+
+## [1.0.1] - 2026-11-29
+
+Patch release that makes the Kubernetes manifests runner-ready, adds a
+production overlay and proves the manifests in CI.
+
+### Added
+
+- Production overlay template with 90-day retention, real remediation, a
+  2 GiB claim and larger control-plane allocations.
+- A kind-based smoke test that builds the image from the checkout, applies
+  `deploy/k8s/base`, waits for every Deployment and checks the API through the
+  control Service on every push and pull request.
+
+### Fixed
+
+- Demo services in Kubernetes now set `LOG_PATH` to the mounted log directory;
+  the previous default tried to create `./logs` on a read-only root filesystem.
+- The control-plane claim is chowned to uid 10001 by a minimal init container,
+  because hostPath-based provisioners do not apply `fsGroup`.
+- Probes now run inside the container: kubelet HTTP probes run from the node,
+  so loopback missed the pod and the default pod IP was rejected as an unknown
+  `Host` header.
+
+### Changed
+
+- Release workflow container actions moved to their Node 24 majors:
+  `docker/login-action@v4`, `docker/metadata-action@v6`,
+  `docker/setup-buildx-action@v4` and `docker/setup-qemu-action@v4`.
+
 ## [1.0.0] - 2026-11-29
 
 First tagged release. Aegis is a local, evidence-first AI SRE copilot for a
@@ -42,11 +83,8 @@ proposes a bounded remediation that a human must approve.
 - Kustomize deployment for Kubernetes: hardened control-plane and demo-service
   Deployments, a persistent claim for SQLite, and a TLS ingress, with the image
   tag kept in step with the package version.
-- Optional ServiceMonitor for kube-prometheus-stack and staging plus production
-  overlays with their own namespaces, hosts, retention, claim sizes and
-  remediation settings.
-- A kind-based smoke test that applies the base manifests on every push and
-  pull request and checks the control plane through its Service.
+- Optional ServiceMonitor for kube-prometheus-stack and a staging overlay with
+  its own namespace, host, retention, claim size and dry-run remediation.
 
 ### Security
 
@@ -76,5 +114,6 @@ proposes a bounded remediation that a human must approve.
 - README, architecture and API reference, runbooks, a webhook receiver demo,
   and this changelog.
 
-[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/underratedgitter/Aegis/releases/tag/v1.0.1
 [1.0.0]: https://github.com/underratedgitter/Aegis/releases/tag/v1.0.0
