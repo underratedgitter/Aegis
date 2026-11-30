@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-11-30
+
+The control room follows your service catalog, and the README is a landing
+page with the reference material in `docs/`.
+
 ### Added
 
 - `GET /api/catalog`: the services, SLO and mode (demo or catalog) the control
@@ -175,7 +180,8 @@ proposes a bounded remediation that a human must approve.
 - README, architecture and API reference, runbooks, a webhook receiver demo,
   and this changelog.
 
-[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/underratedgitter/Aegis/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/underratedgitter/Aegis/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/underratedgitter/Aegis/releases/tag/v1.0.1
 [1.0.0]: https://github.com/underratedgitter/Aegis/releases/tag/v1.0.0
