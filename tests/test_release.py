@@ -42,6 +42,10 @@ def test_the_license_file_matches_the_package_metadata():
 def test_the_image_label_names_the_same_license():
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert 'org.opencontainers.image.licenses="BUSL-1.1"' in dockerfile
+    # The published image takes its labels from the metadata step, which must not fall back to
+    # GitHub's detected license (NOASSERTION for the BSL).
+    meta = next(step for job in WORKFLOW["jobs"].values() for step in job["steps"] if step.get("id") == "meta")
+    assert "org.opencontainers.image.licenses=BUSL-1.1" in meta["with"]["labels"]
 
 
 def test_the_changelog_documents_the_released_version():
