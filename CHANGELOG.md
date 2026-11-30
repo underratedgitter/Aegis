@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A service catalog (`AEGIS_CATALOG_PATH`, TOML) so Aegis can watch any
+  services, not only the bundled demo. Signals, liveness checks, dependency
+  correlation, runbooks, fixes, the metric panel and the SLO all come from it,
+  and it is validated at startup. See `examples/payments-catalog.toml`.
+- Catalog services can read their logs from Loki: set `logs` to a LogQL stream
+  selector and investigations and the Telemetry view cite those lines.
 - A staging ServiceMonitor overlay so the staging Services are scraped by the
   same Prometheus instance.
 - A weekly health report issue covering workflow failures, open nightly smoke
@@ -16,6 +22,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking:** with `AEGIS_API_KEY` set, every `/api` read (incidents,
+  exports, postmortems, logs, metrics, runbooks, overview, engine and
+  notification status) now needs the key too. The control room sends it on
+  every request and downloads protected files with it; a key the server
+  rejects is dropped from the tab so polling cannot trip the lockout.
+- Detection, correlation, investigation, remediation and the control room read
+  the service catalog. With no catalog configured the demo keeps its rules,
+  correlation, runbooks and fixes; an incident whose root cause is not in the
+  catalog now gets a low-confidence advisory investigation with no fix, and the
+  LLM prompt names the catalog's fixable services.
+- A recommendation's `target` is any well-formed service name; the executor
+  checks it against the catalog before acting.
+- The control room's service count reflects the catalog instead of a fixed 2.
 - The Kubernetes smoke test now applies the base, staging and production
   manifests in a matrix and also runs nightly.
 - A failed nightly smoke run opens (or comments on) a labeled GitHub issue, so

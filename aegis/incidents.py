@@ -13,19 +13,9 @@ from typing import TYPE_CHECKING, Any
 
 from aegis.agent import AgentInvestigator
 from aegis.anomaly import RollingZScoreDetector
-from aegis.models import BLIND_ROOT, LIVENESS_RULE, AlertRule, Severity
+from aegis.catalog import DEFAULT_CATALOG
+from aegis.models import BLIND_ROOT, AlertRule, Severity
 from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
-from aegis.queries import (
-    CHECKOUT_CPU_BURN,
-    CHECKOUT_DOWN,
-    CHECKOUT_ERROR_RATE,
-    CHECKOUT_P95_LATENCY,
-    CHECKOUT_SLO_BURN_RATE,
-    DEPENDENCY_ERROR_THRESHOLD,
-    INVENTORY_DEPENDENCY_ERRORS,
-    SLO_BURN_THRESHOLD,
-    build_slo_burn_rate,
-)
 from aegis.storage import Store, utc_now
 
 if TYPE_CHECKING:
@@ -50,7 +40,7 @@ PRUNE_INTERVAL_SECONDS = 3600
 # resolve underneath it, and investigating ones return to open or pending by themselves.
 AUTO_RESOLVABLE = frozenset({"open", "recommendation_pending"})
 
-# Fraction of the dependency threshold below which checkout symptoms stop being
+# Fraction of the dependency threshold below which a service's symptoms stop being
 # attributed to an already-open dependency incident.
 ATTRIBUTION_RELEASE = 0.5
 
@@ -66,85 +56,19 @@ class Reading:
 
     value: float | None
     available: bool
-    # Unreadable for a known reason that is not a telemetry outage (checkout is down),
+    # Unreadable for a known reason that is not a telemetry outage (its service is down),
     # so it must not count towards Aegis being blind.
     explained: bool = False
 
 # ─── Alert Rules ──────────────────────────────────────────────────────────────
 
-RULES = (
-    AlertRule(
-        name="checkout_error_rate",
-        title="Checkout error rate is elevated",
-        severity=Severity.HIGH,
-        query=CHECKOUT_ERROR_RATE,
-        threshold=0.15,
-        root_cause_key="service:checkout",
-    ),
-    AlertRule(
-        name="checkout_slo_burn",
-        title="Checkout is burning its availability error budget too fast",
-        severity=Severity.HIGH,
-        query=CHECKOUT_SLO_BURN_RATE,
-        threshold=SLO_BURN_THRESHOLD,
-        root_cause_key="service:checkout",
-    ),
-    AlertRule(
-        name="checkout_p95_latency",
-        title="Checkout p95 latency is elevated",
-        severity=Severity.MEDIUM,
-        query=CHECKOUT_P95_LATENCY,
-        threshold=0.75,
-        root_cause_key="service:checkout",
-    ),
-    AlertRule(
-        name="inventory_dependency_errors",
-        title="Checkout is receiving inventory dependency failures",
-        severity=Severity.HIGH,
-        query=INVENTORY_DEPENDENCY_ERRORS,
-        threshold=DEPENDENCY_ERROR_THRESHOLD,
-        root_cause_key="dependency:inventory",
-    ),
-    AlertRule(
-        name="checkout_cpu_burn",
-        title="Checkout CPU stress is active",
-        severity=Severity.MEDIUM,
-        query=CHECKOUT_CPU_BURN,
-        threshold=0.5,
-        root_cause_key="service:checkout:cpu",
-    ),
-    AlertRule(
-        name="checkout_down",
-        title="Checkout is not answering metric scrapes",
-        severity=Severity.HIGH,
-        query=CHECKOUT_DOWN,
-        threshold=0.5,
-        root_cause_key="service:checkout",
-    ),
-)
+# The bundled demo's rules with the default SLO; a running engine uses rules_for(settings).
+RULES = DEFAULT_CATALOG.rules()
+
 
 def rules_for(settings: Settings) -> tuple[AlertRule, ...]:
-    """The default rules with the SLO query and threshold taken from settings."""
-    return tuple(
-        rule.model_copy(
-            update={
-                "query": build_slo_burn_rate(settings.slo_target, settings.slo_burn_window),
-                "threshold": settings.slo_burn_threshold,
-            }
-        )
-        if rule.name == "checkout_slo_burn"
-        else rule
-        for rule in RULES
-    )
-
-
-# LIVENESS_RULE (models.py) reads whether the checkout target is alive, which decides
-# whether an empty result from the others means "quiet" or "unknown".
-INVENTORY_DEPENDENCY_RULE = "inventory_dependency_errors"
-DEPENDENCY_ROOT = "dependency:inventory"
-DEPENDENCY_SYMPTOMS = frozenset(
-    {"checkout_error_rate", "checkout_slo_burn", "checkout_p95_latency"}
-)
+    """The alert rules of the configured service catalog, in catalog order."""
+    return settings.catalog.rules()
 
 
 class IncidentEngine:
@@ -161,6 +85,7 @@ class IncidentEngine:
         self.store = store
         self.telemetry = telemetry
         self.notifier = notifier
+        self.catalog = settings.catalog
         self.rules = rules_for(settings)
         self.rules_by_name = {rule.name: rule for rule in self.rules}
         self.detector = RollingZScoreDetector()
@@ -317,23 +242,27 @@ class IncidentEngine:
     def _read_all(self) -> dict[str, Reading]:
         """Read every signal once per cycle, so correlation and detection see the same numbers.
 
-        An empty result has two meanings. While the checkout target answers scrapes it
-        is a quiet service (no traffic, no error series yet), which is healthy. When
-        that cannot be confirmed it is missing data, which says nothing about health.
+        An empty result has two meanings. While the signal's service answers scrapes (its
+        liveness signal says so) it is a quiet service (no traffic, no error series yet),
+        which is healthy. When that cannot be confirmed it is missing data, which says
+        nothing about health.
         """
         readings = {rule.name: self._read(rule) for rule in self.rules}
-        liveness = readings[LIVENESS_RULE]
-        live = liveness.value is not None and not self.rules_by_name[LIVENESS_RULE].fires(
-            liveness.value
-        )
-        # Prometheus answered and says checkout is down: its other series are gone because
-        # the service is, which is the checkout_down incident's story and not a blind spot.
-        down = liveness.value is not None and not live
         resolved: dict[str, Reading] = {}
         for name, reading in readings.items():
             empty = reading.available and reading.value is None
-            if empty and not (live and name != LIVENESS_RULE):
-                reading = Reading(None, available=False, explained=down and name != LIVENESS_RULE)
+            if empty:
+                liveness_name = self.catalog.liveness_for(name)
+                liveness = readings[liveness_name]
+                live = liveness.value is not None and not self.rules_by_name[liveness_name].fires(
+                    liveness.value
+                )
+                # Prometheus answered and says the service is down: its other series are gone
+                # because the service is, which is the liveness incident's story and not a
+                # blind spot.
+                down = liveness.value is not None and not live
+                if not (live and name != liveness_name):
+                    reading = Reading(None, available=False, explained=down and name != liveness_name)
             resolved[name] = reading
         return resolved
 
@@ -386,26 +315,28 @@ class IncidentEngine:
     ) -> str | None:
         """Pick the root cause a firing rule belongs to; None when it cannot be decided.
 
-        Checkout symptoms with inventory dependency errors are attributed to the
-        dependency. Once that incident is open the attribution holds until the errors
-        fall to half the threshold, so a reading hovering at the threshold cannot split
-        one fault into two incidents.
+        A symptom that a dependency cause absorbs (checkout errors while inventory calls
+        fail, say) is attributed to the dependency while the dependency's signal breaches.
+        Once that incident is open the attribution holds until the signal falls to half
+        its threshold, so a reading hovering at the threshold cannot split one fault into
+        two incidents.
         """
         root = rule.root_cause_key
-        if rule.name not in DEPENDENCY_SYMPTOMS:
+        cause = self.catalog.absorbing_cause(rule.name)
+        if cause is None or cause.via is None:
             return root
-        dependency = readings[INVENTORY_DEPENDENCY_RULE]
+        dependency = readings[cause.via]
         if not dependency.available:
             # Recording under the wrong root would open a duplicate incident.
             logger.warning("Dependency check unreadable for rule %s", rule.name)
-            unverified.update({root, DEPENDENCY_ROOT})
+            unverified.update({root, cause.key})
             return None
+        threshold = self.rules_by_name[cause.via].threshold
         level = dependency.value or 0.0
-        if level > DEPENDENCY_ERROR_THRESHOLD or (
-            level > DEPENDENCY_ERROR_THRESHOLD * ATTRIBUTION_RELEASE
-            and self.store.find_active_by_root(DEPENDENCY_ROOT)
+        if level > threshold or (
+            level > threshold * ATTRIBUTION_RELEASE and self.store.find_active_by_root(cause.key)
         ):
-            return DEPENDENCY_ROOT
+            return cause.key
         return root
 
     def _record(
@@ -465,7 +396,7 @@ class IncidentEngine:
     def _check_blind(self) -> dict[str, Any] | None:
         """Open one telemetry incident once any signal has been unreadable for too long.
 
-        Without it an outage of Prometheus or of the checkout target would look like a
+        Without it an outage of Prometheus or of a watched service would look like a
         healthy service forever. The incident is for the operator: there is nothing for
         the investigator to analyse, and it resolves when the signals come back.
         """

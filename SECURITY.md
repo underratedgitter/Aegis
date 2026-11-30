@@ -28,7 +28,8 @@ for a release before publishing details.
 Aegis is designed to be reachable by a local operator. It is not hardened for
 direct exposure to the public internet. Before running it anywhere shared:
 
-- **Set `AEGIS_API_KEY`.** Without it, every state-changing route (chaos,
+- **Set `AEGIS_API_KEY`.** With it, every `/api` route needs the key, including
+  the reads of incidents, logs, metrics and exports. Without it, every route (chaos,
   approve, execute, resolve, notification controls, audit) is open to anyone
   who can reach the port. Startup logs a `SECURITY WARNING` when it is unset.
 - **Keep `AEGIS_BIND_ADDR=127.0.0.1`** unless a reverse proxy sits in front.

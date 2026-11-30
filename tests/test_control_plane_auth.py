@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
@@ -26,13 +27,28 @@ PROTECTED_ROUTES = [
     ("get", "/api/audit"),
 ]
 
-# Read-only routes stay open so the control room renders without a key.
-PUBLIC_ROUTES = [
-    ("get", "/healthz"),
+# Reads of incident, log, metric and notification data need the key too once one is set:
+# they expose a customer's telemetry and incident history.
+PROTECTED_READS = [
     ("get", "/api/incidents"),
+    ("get", "/api/incidents/export"),
+    ("get", "/api/incidents/inc-auth-1"),
+    ("get", "/api/incidents/inc-auth-1/postmortem"),
+    ("get", "/api/logs"),
+    ("get", "/api/runbooks"),
+    ("get", "/api/overview"),
+    ("get", "/api/engine/status"),
     ("get", "/api/notifications/status"),
     ("get", "/api/notifications/history"),
     ("get", "/api/notifications/history/export"),
+]
+
+# Probes, the self-metrics scrape and the UI shell stay open: they carry no incident data.
+PUBLIC_ROUTES = [
+    ("get", "/healthz"),
+    ("get", "/readyz"),
+    ("get", "/metrics"),
+    ("get", "/"),
 ]
 
 
@@ -102,9 +118,28 @@ class TestAuthEnforced:
         )
         assert response.status_code == 200
 
+    @pytest.mark.parametrize("method,path", PROTECTED_READS)
+    def test_reads_need_the_key(self, client, with_api_key, method, path):
+        assert _call(client, method, path).status_code == 401
+
+    def test_every_api_route_is_guarded(self):
+        unguarded = [
+            (sorted(route.methods), route.path)
+            for route in app.routes
+            if isinstance(route, APIRoute)
+            and route.path.startswith("/api/")
+            and not any(d.call is control_plane.verify_api_key for d in route.dependant.dependencies)
+        ]
+        assert unguarded == []
+
+    def test_reads_work_with_the_key(self, client, with_api_key):
+        headers = {"Authorization": f"Bearer {with_api_key}"}
+        for path in ("/api/incidents", "/api/logs", "/api/runbooks", "/api/incidents/export"):
+            assert client.get(path, headers=headers).status_code == 200, path
+
     @pytest.mark.parametrize("method,path", PUBLIC_ROUTES)
-    def test_read_only_routes_stay_public(self, client, with_api_key, method, path):
-        assert _call(client, method, path).status_code == 200
+    def test_probes_and_ui_shell_stay_public(self, client, with_api_key, method, path):
+        assert _call(client, method, path).status_code != 401
 
 
 class TestBatchApproveRouting:
@@ -150,6 +185,17 @@ class TestWebUiSendsKey:
         assert self.APP_JS.count("await post(") >= 4
         # The protected audit GET carries the header too.
         assert "headers: authHeaders()" in self.APP_JS
+
+    def test_reads_and_downloads_send_the_key(self):
+        # getJson attaches the key when the caller passes no options of its own.
+        assert "fetch(url, options ?? {headers: authHeaders()})" in self.APP_JS
+        # Links to protected downloads are fetched with the key instead of navigated to.
+        assert 'data-action="download"' in self.APP_JS
+        assert "async function download(" in self.APP_JS
+        assert "export?format=${format}`, {headers: authHeaders()})" in self.APP_JS
+
+    def test_a_rejected_key_is_dropped_so_polling_cannot_lock_the_tab_out(self):
+        assert 'storageSet("aegis-api-key", "")' in self.APP_JS
 
     def test_key_is_kept_out_of_urls_and_persistent_storage(self):
         assert "localStorage" not in self.APP_JS

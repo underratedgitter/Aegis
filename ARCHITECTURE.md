@@ -72,34 +72,34 @@ flowchart TB
 | `GET` | `/healthz` | Liveness | No |
 | `GET` | `/readyz` | Readiness: database, engine, Prometheus, Loki | No |
 | `GET` | `/metrics` | The control plane's own Prometheus metrics | No |
-| `GET` | `/api/engine/status` | Engine heartbeat and backend circuit breakers | No |
-| `GET` | `/api/notifications/status` | Per-destination delivery health and queue state | No |
-| `GET` | `/api/notifications/history` | Recent delivery outcomes for the Settings log | No |
-| `GET` | `/api/notifications/history/export` | Download the filtered delivery log as CSV | No |
+| `GET` | `/api/engine/status` | Engine heartbeat and backend circuit breakers | Yes |
+| `GET` | `/api/notifications/status` | Per-destination delivery health and queue state | Yes |
+| `GET` | `/api/notifications/history` | Recent delivery outcomes for the Settings log | Yes |
+| `GET` | `/api/notifications/history/export` | Download the filtered delivery log as CSV | Yes |
 | `POST` | `/api/notifications/history/clear` | Clear the Settings delivery log | Yes |
 | `POST` | `/api/notifications/test` | Queue a synthetic test delivery | Yes |
 | `POST` | `/api/notifications/resume-all` | Resume every configured destination | Yes |
 | `POST` | `/api/notifications/{destination}/windows` | Save or reset one destination's daily quiet windows | Yes |
 | `POST` | `/api/notifications/{destination}/pause` | Pause new deliveries to one destination | Yes |
 | `POST` | `/api/notifications/{destination}/resume` | Resume deliveries to one destination | Yes |
-| `GET` | `/api/overview` | Dashboard overview | No |
-| `GET` | `/api/incidents` | List incidents (paginated) | No |
-| `GET` | `/api/incidents/export` | Export as JSON/CSV | No |
-| `GET` | `/api/incidents/{incident_id}` | Get incident detail | No |
-| `GET` | `/api/incidents/{incident_id}/postmortem` | Markdown postmortem for a resolved or closed incident | No |
+| `GET` | `/api/overview` | Dashboard overview | Yes |
+| `GET` | `/api/incidents` | List incidents (paginated) | Yes |
+| `GET` | `/api/incidents/export` | Export as JSON/CSV | Yes |
+| `GET` | `/api/incidents/{incident_id}` | Get incident detail | Yes |
+| `GET` | `/api/incidents/{incident_id}/postmortem` | Markdown postmortem for a resolved or closed incident | Yes |
 | `POST` | `/api/incidents/{incident_id}/investigate` | Trigger investigation | Yes |
 | `POST` | `/api/incidents/{incident_id}/approve` | Approve remediation | Yes |
 | `POST` | `/api/incidents/{incident_id}/execute` | Execute approved fix | Yes |
 | `POST` | `/api/incidents/{incident_id}/resolve` | Close an incident manually with a note | Yes |
 | `POST` | `/api/incidents/batch/approve` | Batch approve all | Yes |
 | `POST` | `/api/chaos` | Inject chaos fault | Yes (503 while no key is set) |
-| `GET` | `/api/metrics` | Metric snapshot | No |
-| `GET` | `/api/logs` | Recent logs | No |
-| `GET` | `/api/runbooks` | List runbooks | No |
+| `GET` | `/api/metrics` | Metric snapshot | Yes |
+| `GET` | `/api/logs` | Recent logs | Yes |
+| `GET` | `/api/runbooks` | List runbooks | Yes |
 | `GET` | `/api/audit` | Audit log | Yes |
 | `POST` | `/api/engine/run-once` | Force engine cycle | Yes |
 
-"Yes" means `Authorization: Bearer $AEGIS_API_KEY` is required whenever `AEGIS_API_KEY` is set. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
+"Yes" means `Authorization: Bearer $AEGIS_API_KEY` is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
 
 ## 🔄 Incident Lifecycle
 

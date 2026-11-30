@@ -1,0 +1,83 @@
+# Example service catalog: point Aegis at your own services.
+#
+#   AEGIS_CATALOG_PATH=examples/payments-catalog.toml
+#
+# Aegis reads each signal from Prometheus every poll cycle, opens an incident under the
+# signal's cause when it breaches, and investigates with the cause's runbook. A cause
+# proposes an automated fix only when its target service has an admin_url implementing
+# the Aegis admin API (POST /admin/faults/clear, POST /admin/scale, GET /healthz);
+# without one, Aegis investigates and advises, and an operator acts.
+
+[[services]]
+name = "payments"
+# The signal that says whether payments answers scrapes at all. While it reports the
+# service up, an empty query result means "no traffic" and is healthy; otherwise it is
+# missing data and never counts as healthy.
+liveness = "payments_down"
+# LogQL stream selector for this service's logs in Loki (LOKI_URL). Investigations cite
+# these lines; without one Aegis reads <name>.jsonl from AEGIS_LOG_DIR instead.
+logs = '{job="payments"}'
+
+[[services]]
+name = "ledger"
+logs = '{job="ledger"}'
+
+[[signals]]
+name = "payments_error_rate"
+title = "Payments error rate is elevated"
+severity = "high"
+service = "payments"
+cause = "service:payments"
+query = 'sum(rate(http_requests_total{job="payments",code=~"5.."}[2m])) / clamp_min(sum(rate(http_requests_total{job="payments"}[2m])), 0.001)'
+threshold = 0.05
+runbook = "payments-high-error-rate"
+
+[[signals]]
+name = "payments_p95_latency"
+title = "Payments p95 latency is elevated"
+severity = "medium"
+service = "payments"
+cause = "service:payments"
+query = 'histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{job="payments"}[2m])) by (le))'
+threshold = 1.0
+runbook = "high-latency"
+
+[[signals]]
+name = "ledger_dependency_errors"
+title = "Payments is receiving ledger failures"
+severity = "high"
+service = "payments"
+cause = "dependency:ledger"
+query = 'sum(rate(dependency_errors_total{job="payments",dependency="ledger"}[2m]))'
+threshold = 0.1
+
+[[signals]]
+name = "payments_down"
+title = "Payments is not answering metric scrapes"
+severity = "high"
+service = "payments"
+cause = "service:payments"
+query = '1 - min(up{job="payments"})'
+threshold = 0.5
+
+[[causes]]
+key = "service:payments"
+hypothesis = "Payments is failing on its own; its dependencies look healthy."
+confidence = "medium"
+runbook = "payments-high-error-rate"
+
+[[causes]]
+key = "dependency:ledger"
+hypothesis = "Ledger is failing or timing out, and payments surfaces it as errors."
+confidence = "high"
+runbook = "ledger-dependency-failure"
+# While ledger_dependency_errors breaches, these payments symptoms are filed under this
+# cause instead of opening a second incident for the same fault.
+absorbs = ["payments_error_rate", "payments_p95_latency"]
+via = "ledger_dependency_errors"
+
+# Optional availability SLO shown in the control room.
+[slo]
+name = "payments availability"
+requests_query = 'sum(increase(http_requests_total{job="payments"}[30m]))'
+errors_query = 'sum(increase(http_requests_total{job="payments",code=~"5.."}[30m]))'

@@ -252,15 +252,24 @@ function errorDetail(payload) {
 }
 
 async function getJson(url, options) {
+  const sentKey = getApiKey();
   let response;
   try {
-    response = await fetch(url, options);
+    response = await fetch(url, options ?? {headers: authHeaders()});
   } catch {
     throw new ApiError("Cannot reach the control plane.", 0);
   }
   // A proxy error page or 5xx may not be JSON; keep the HTTP status as the message.
   const payload = await response.json().catch(() => ({detail: `HTTP ${response.status}`}));
-  if (response.status === 401) throw new ApiError("API key required. Add the AEGIS_API_KEY in Settings.", 401);
+  if (response.status === 401) {
+    // Drop a key the server rejects: polling with it would trip the failed-key lockout.
+    // Only if it is still the stored one: a new key saved meanwhile must survive.
+    if (sentKey && getApiKey() === sentKey) {
+      storageSet("aegis-api-key", "");
+      updateKeyChip();
+    }
+    throw new ApiError("API key required. Add the AEGIS_API_KEY in Settings.", 401);
+  }
   if (response.status === 429) {
     const wait = response.headers.get("Retry-After");
     throw new ApiError(wait ? `Too many attempts. Retry in ${wait}s.` : "Rate limit exceeded. Slow down and retry shortly.", 429);
@@ -477,7 +486,7 @@ function renderOverview() {
   const telemetryUp = Object.values(o.telemetry).filter((t) => t.available).length;
   setKpi("kpi-telemetry", `${telemetryUp}/2`, telemetryUp === 2 ? "tone-good" : "tone-bad");
   const servicesUp = o.services.filter((s) => s.available).length;
-  setKpi("kpi-services", `${servicesUp}/2`, servicesUp === 2 ? "tone-good" : "tone-bad");
+  setKpi("kpi-services", `${servicesUp}/${o.services.length}`, servicesUp === o.services.length ? "tone-good" : "tone-bad");
   const budget = o.slos?.[0]?.error_budget_remaining;
   setKpi("kpi-budget", budget == null ? "—" : `${(budget * 100).toFixed(0)}%`, budget == null ? "" : budget < 0.25 ? "tone-bad" : budget < 0.6 ? "tone-warn" : "tone-good");
   setNavBadge(o.open_incidents);
@@ -663,7 +672,7 @@ function detailHtml(incident) {
     canInvestigate ? actionButton("investigate", incident.id, "Re-investigate", "btn-ghost") : "",
     canResolve ? actionButton("resolve", incident.id, "Resolve", "btn-ghost") : "",
     FINAL_STATUSES.has(incident.status)
-      ? `<a class="btn btn-ghost" href="/api/incidents/${encodeURIComponent(incident.id)}/postmortem" download>${iconSvg("download")}Postmortem</a>`
+      ? `<a class="btn btn-ghost" href="/api/incidents/${encodeURIComponent(incident.id)}/postmortem" data-action="download" data-url="/api/incidents/${encodeURIComponent(incident.id)}/postmortem" download>${iconSvg("download")}Postmortem</a>`
       : "",
   ].join("");
   return `<div class="detail">
@@ -816,19 +825,40 @@ async function batchApprove() {
   });
 }
 
+function saveBlob(blob, filename) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+// A plain link cannot send the API key, so protected files are fetched with it and saved.
+async function download(url) {
+  try {
+    let response = await fetch(url, {headers: authHeaders()});
+    if (response.status === 401 && (await askForKey("An API key is required to download this file."))) {
+      response = await fetch(url, {headers: authHeaders()});
+    }
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new ApiError(errorDetail(payload) || `Download failed (HTTP ${response.status}).`, response.status);
+    }
+    const name = /filename="?([^";]+)"?/.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? "aegis-download";
+    saveBlob(await response.blob(), name);
+  } catch (error) {
+    toast(error instanceof ApiError ? error.message : "Cannot reach the control plane.", "error");
+  }
+}
+
 async function exportIncidents(format) {
   try {
-    const response = await fetch(`/api/incidents/export?format=${format}`);
-    if (!response.ok) throw new ApiError(`Export failed (HTTP ${response.status}).`, response.status);
+    const response = await fetch(`/api/incidents/export?format=${format}`, {headers: authHeaders()});
+    if (!response.ok) throw new ApiError(response.status === 401 ? "API key required. Add the AEGIS_API_KEY in Settings." : `Export failed (HTTP ${response.status}).`, response.status);
     const text = format === "json" ? JSON.stringify(await response.json(), null, 2) : await response.text();
-    const blob = new Blob([text], {type: format === "json" ? "application/json" : "text/csv"});
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = `aegis-incidents-${new Date().toISOString().slice(0, 10)}.${format}`;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    saveBlob(new Blob([text], {type: format === "json" ? "application/json" : "text/csv"}), `aegis-incidents-${new Date().toISOString().slice(0, 10)}.${format}`);
     toast(`Exported incidents as ${format.toUpperCase()}.`);
   } catch (error) {
     toast(error instanceof ApiError ? error.message : "Cannot reach the control plane.", "error");
@@ -1052,7 +1082,7 @@ function notificationHistoryHtml(history) {
     <label>From<input type="date" data-history-filter="since" value="${esc(filters.since)}"></label>
     <label>To<input type="date" data-history-filter="until" value="${esc(filters.until)}"></label>
     <button type="button" class="btn btn-ghost btn-sm" data-action="clear-notification-history"${state.busy !== null ? " disabled" : ""}>Clear history</button>
-    <a class="btn btn-ghost btn-sm" href="/api/notifications/history/export?${esc(historyQuery("100"))}" download>Export CSV</a>
+    <a class="btn btn-ghost btn-sm" href="/api/notifications/history/export?${esc(historyQuery("100"))}" data-action="download" data-url="/api/notifications/history/export?${esc(historyQuery("100"))}" download>Export CSV</a>
   </div>`;
   const deliveries = history?.deliveries ?? [];
   const rows = deliveries.map((item) => {
@@ -1106,6 +1136,19 @@ function renderLogs() {
   setHtml("logs", rows.length ? rows.map(logRowHtml).join("") : emptyHtml("No log lines", state.logs.length ? "Nothing matches the current filters." : "No structured logs are available from this control plane yet.", "telemetry"));
 }
 
+// Offer every service logs have come from; which services exist is the catalog's business.
+function syncLogServices(logs) {
+  const select = $("log-service");
+  const known = new Set([...select.options].map((option) => option.value));
+  for (const service of new Set(logs.map((entry) => entry.service).filter((name) => typeof name === "string" && name))) {
+    if (known.has(service)) continue;
+    const option = document.createElement("option");
+    option.value = service;
+    option.textContent = service;
+    select.append(option);
+  }
+}
+
 function renderTelemetry() {
   setHtml("tel-metrics", state.metrics ? metricsListHtml(state.metrics, {spark: true}) : pendingHtml("telemetry", 4));
   setHtml("tel-sources", state.ready ? `<ul class="health-list">${readyRows(state.ready).join("")}</ul>` : pendingHtml("telemetry", 3));
@@ -1117,6 +1160,7 @@ async function loadTelemetry() {
   state.metrics = metrics;
   state.ready = ready;
   state.logs = logs;
+  syncLogServices(logs);
   recordSamples(metrics);
   delete state.errors.telemetry;
 }
@@ -1540,6 +1584,7 @@ const ACTIONS = {
   resolve: ({id}) => resolveIncident(id),
   "batch-approve": () => batchApprove(),
   export: ({format}) => exportIncidents(format),
+  download: ({url}) => download(url),
   "run-once": () => runEngineOnce(),
   "test-notification": ({destination}) => testNotification(destination),
   "pause-notification": ({destination}) => setNotificationPaused(destination, true),

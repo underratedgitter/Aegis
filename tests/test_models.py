@@ -71,11 +71,14 @@ class TestRecommendation:
         assert rec.action == RemediationAction.CLEAR_FAULT
         assert rec.target == "checkout"
 
-    def test_invalid_target(self):
+    @pytest.mark.parametrize("target", ["Checkout", "../inventory", "checkout; rm -rf /", "", "x" * 64])
+    def test_invalid_target(self, target):
+        # Well-formed names are checked against the service catalog by the executor
+        # (tests/test_catalog.py); the model rejects anything that is not a service name.
         with pytest.raises(ValidationError):
             Recommendation(
                 action=RemediationAction.CLEAR_FAULT,
-                target="invalid-service",
+                target=target,
                 parameters={"fault": "errors"},
             )
 

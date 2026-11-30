@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,12 +15,6 @@ import httpx
 from aegis.breaker import CircuitBreaker
 from aegis.errors import error_summary
 from aegis.models import MetricSnapshot, SLOSnapshot, TelemetryStatus
-from aegis.queries import (
-    CHECKOUT_ERRORS_30M,
-    CHECKOUT_REQUESTS_30M,
-    SNAPSHOT_QUERIES,
-    build_slo_burn_rate,
-)
 from aegis.selfmetrics import BACKEND_ERRORS
 
 if TYPE_CHECKING:
@@ -31,6 +26,9 @@ logger = logging.getLogger(__name__)
 CONNECT_TIMEOUT_SECONDS = 1.0
 READ_TIMEOUT_SECONDS = 3.0
 LOKI_TIMEOUT_SECONDS = 1.0
+# How far back a Loki log query looks, and the longest line kept from it.
+LOKI_LOG_LOOKBACK_SECONDS = 3600
+LOG_LINE_MAX_CHARS = 4000
 
 # Prometheus queries are idempotent reads, so transient failures are retried with
 # exponential backoff. Attempts are bounded so a hung server cannot stall callers.
@@ -136,27 +134,25 @@ class Telemetry:
         return isinstance(exc, httpx.TransportError)
 
     def metric_snapshot(self) -> list[MetricSnapshot]:
-        """Get a snapshot of all key metrics."""
-        queries = dict(SNAPSHOT_QUERIES)
-        # The SLO query depends on the configured target and burn window; the other
-        # snapshot queries are fixed.
-        queries["checkout_slo_burn_rate"] = build_slo_burn_rate(
-            self.settings.slo_target, self.settings.slo_burn_window
-        )
+        """Get a snapshot of the catalog's named metrics."""
+        queries = self.settings.catalog.snapshot_queries
         return [
             MetricSnapshot(name=name, **self.prometheus_query(query))
             for name, query in queries.items()
         ]
 
-    def slo_snapshot(self) -> SLOSnapshot:
-        """Calculate the current SLO status for checkout service."""
-        total = self.prometheus_query(CHECKOUT_REQUESTS_30M).get("value")
-        errors = self.prometheus_query(CHECKOUT_ERRORS_30M).get("value")
+    def slo_snapshot(self) -> SLOSnapshot | None:
+        """The catalog's availability SLO right now, or None when it defines none."""
+        slo = self.settings.catalog.slo
+        if slo is None:
+            return None
+        total = self.prometheus_query(slo.requests_query).get("value")
+        errors = self.prometheus_query(slo.errors_query).get("value")
         target = self.settings.slo_target
         window = self.settings.slo_window
         if not total:
             return SLOSnapshot(
-                name="checkout availability",
+                name=slo.name,
                 target=target,
                 actual=None,
                 error_budget_remaining=None,
@@ -166,7 +162,7 @@ class Telemetry:
         actual = max(0.0, 1.0 - error_rate)
         budget_consumed = error_rate / (1.0 - target)
         return SLOSnapshot(
-            name="checkout availability",
+            name=slo.name,
             target=target,
             actual=actual,
             error_budget_remaining=max(0.0, 1.0 - budget_consumed),
@@ -198,7 +194,78 @@ class Telemetry:
         return buffer.decode("utf-8", errors="replace").splitlines()[-limit:]
 
     def recent_logs(self, service: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
-        """Read recent structured JSON logs from local files."""
+        """Recent logs, newest first: from Loki for catalog services with a selector, else local files.
+
+        `service` is only ever looked up in the catalog; it is never put into a query.
+        """
+        selectors = self.settings.catalog.log_selectors
+        if service is not None and service in selectors:
+            return self._loki_logs(service, selectors[service], limit)
+        logs = self._file_logs(service, limit)
+        if service is None:
+            for name, selector in selectors.items():
+                logs += self._loki_logs(name, selector, limit)
+        logs.sort(key=lambda item: str(item.get("ts", "")), reverse=True)
+        return logs[:limit]
+
+    def _loki_logs(self, service: str, selector: str, limit: int) -> list[dict[str, Any]]:
+        """One service's newest lines from Loki; an outage or bad answer yields none."""
+        if not self.loki_breaker.allow():
+            return []
+        end = time.time_ns()
+        params = {
+            "query": selector,
+            "limit": str(limit),
+            "direction": "backward",
+            "start": str(end - LOKI_LOG_LOOKBACK_SECONDS * 1_000_000_000),
+            "end": str(end),
+        }
+        try:
+            response = self._client.get(
+                f"{self.settings.loki_url.rstrip('/')}/loki/api/v1/query_range", params=params
+            )
+            response.raise_for_status()
+            streams = response.json()["data"]["result"]
+            entries = [
+                self._log_entry(service, int(stamp), line)
+                for stream in streams
+                for stamp, line in stream["values"]
+            ]
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            BACKEND_ERRORS.labels("loki").inc()
+            logger.warning("Loki log query for %s failed: %s", service, exc)
+            if self._is_outage(exc) or isinstance(exc, httpx.InvalidURL):
+                self.loki_breaker.record_failure(error_summary(exc))
+            return []
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            BACKEND_ERRORS.labels("loki").inc()
+            logger.warning("Loki answer for %s could not be parsed: %s", service, exc)
+            return []
+        self.loki_breaker.record_success()
+        entries.sort(key=lambda item: str(item.get("ts", "")), reverse=True)
+        return entries[:limit]
+
+    @staticmethod
+    def _log_entry(service: str, stamp_ns: int, line: str) -> dict[str, Any]:
+        """A Loki line as a log entry: a JSON object keeps its fields, anything else is the message.
+
+        Loki's timestamp replaces the line's own (loggers write epoch numbers, strings or
+        nothing), and `msg` (zap, logrus, pino) counts as the message.
+        """
+        text = str(line)[:LOG_LINE_MAX_CHARS]
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        entry: dict[str, Any] = parsed if isinstance(parsed, dict) else {}
+        message = entry.get("message", entry.get("msg"))
+        entry["message"] = message if isinstance(message, str) else text
+        entry["ts"] = datetime.fromtimestamp(stamp_ns / 1e9, UTC).isoformat()
+        entry["service"] = service
+        return entry
+
+    def _file_logs(self, service: str | None, limit: int) -> list[dict[str, Any]]:
+        """Recent structured JSON logs from the local files in AEGIS_LOG_DIR."""
         try:
             files = sorted(
                 Path(self.settings.log_dir).glob("*.jsonl"),

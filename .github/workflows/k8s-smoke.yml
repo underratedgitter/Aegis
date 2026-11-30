@@ -59,9 +59,12 @@ jobs:
 
       - name: Create the namespace and API key
         run: |
+          key="$(openssl rand -hex 32)"
+          echo "::add-mask::$key"
+          echo "AEGIS_API_KEY=$key" >> "$GITHUB_ENV"
           kubectl create namespace "${{ matrix.namespace }}"
           kubectl -n "${{ matrix.namespace }}" create secret generic aegis-secrets \
-            --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
+            --from-literal=AEGIS_API_KEY="$key"
 
       - name: Apply the manifests and wait for readiness
         run: |
@@ -79,7 +82,9 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8080/healthz
           curl -fsS http://127.0.0.1:8080/readyz
-          curl -fsS http://127.0.0.1:8080/api/overview
+          # Every /api read needs the key; without it the API must refuse.
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/overview)" = 401
+          curl -fsS -H "Authorization: Bearer $AEGIS_API_KEY" http://127.0.0.1:8080/api/overview
           curl -fsS -o /dev/null -w 'control room: %{http_code}\n' http://127.0.0.1:8080/
 
       - name: Show the cluster state on failure
