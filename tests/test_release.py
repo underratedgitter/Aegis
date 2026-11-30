@@ -27,10 +27,21 @@ def _triggers() -> dict:
 def test_the_license_file_matches_the_package_metadata():
     license_text = (ROOT / "LICENSE").read_text()
 
-    assert PYPROJECT["project"]["license"] == "MIT"
+    assert PYPROJECT["project"]["license"] == "BUSL-1.1"
     assert PYPROJECT["project"]["license-files"] == ["LICENSE"]
-    assert license_text.startswith("MIT License")
-    assert "Permission is hereby granted" in license_text
+    assert license_text.startswith("Business Source License 1.1")
+    # The parameters that make it Aegis's license: no free production use, and each version
+    # becomes Apache 2.0 four years after it is published.
+    assert "Additional Use Grant: None" in license_text
+    assert "Change License:       Apache License, Version 2.0" in license_text
+    assert "Four years from the date the Licensed Work is published" in license_text
+    # The MariaDB terms themselves must not be edited (covenant 4 of the license).
+    assert "4. Not to modify this License in any other way." in license_text
+
+
+def test_the_image_label_names_the_same_license():
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert 'org.opencontainers.image.licenses="BUSL-1.1"' in dockerfile
 
 
 def test_the_changelog_documents_the_released_version():

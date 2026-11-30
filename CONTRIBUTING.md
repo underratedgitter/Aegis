@@ -27,7 +27,14 @@ kubectl kustomize deploy/k8s/overlays/production >/dev/null
 
 `make lint`, `make typecheck`, `make test` and `make test-cov` run the same
 tools individually. CI runs lint, type-check and the full suite on Python
-3.11–3.13, validates the Compose file and builds the image.
+3.11–3.15, validates the Compose file and builds the image.
+
+## License of contributions
+
+Aegis is licensed under the Business Source License 1.1 (see `LICENSE`). By
+submitting a contribution you agree that it is licensed to the project under
+the same terms, and that the Licensor may also license it under other terms,
+including commercial licenses and the Change License named in `LICENSE`.
 
 ## Branch protection
 

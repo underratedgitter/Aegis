@@ -46,7 +46,7 @@ make start
 
 The control room opens at <http://localhost:8000> (API docs at <http://localhost:8000/docs>, Grafana at <http://localhost:3001>). Paste the `AEGIS_API_KEY` that `make start` wrote to `.env`, open **Chaos lab**, break inventory, and watch the incident arrive, get investigated and wait for your approval.
 
-Prefer a package? `pip install` the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases), or run `ghcr.io/underratedgitter/aegis:2.1.0`. More options are in [Getting started](docs/getting-started.md).
+Prefer a package? `pip install` the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases), or run `ghcr.io/underratedgitter/aegis:2.2.0`. More options are in [Getting started](docs/getting-started.md).
 
 ## Watch your own services
 
@@ -161,4 +161,10 @@ Aegis is in **beta** and ready for pilots. It is incident response for the signa
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Aegis is source-available under the [Business Source License 1.1](LICENSE).
+
+- **Free** to read, modify and use for evaluation, development, testing and pilots outside production.
+- **Production use** needs a commercial license. To get one, [open an issue](https://github.com/underratedgitter/Aegis/issues) or contact the maintainer.
+- **Each version becomes open source** (Apache License 2.0) four years after it is published.
+
+Versions 2.1.0 and earlier were released under the MIT License and stay under it.

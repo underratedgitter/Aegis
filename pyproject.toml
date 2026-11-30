@@ -1,9 +1,9 @@
 [project]
 name = "aegis"
-version = "2.1.0"
+version = "2.2.0"
 description = "An evidence-first AI SRE copilot with human-approved, guardrailed remediation"
 readme = "README.md"
-license = "MIT"
+license = "BUSL-1.1"
 license-files = ["LICENSE"]
 authors = [{ name = "underratedgitter" }]
 keywords = ["sre", "incident-response", "observability", "prometheus", "runbooks", "ai"]
