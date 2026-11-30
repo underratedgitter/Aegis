@@ -10,7 +10,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 LABEL org.opencontainers.image.title="Aegis" \
       org.opencontainers.image.description="An evidence-first AI SRE copilot with human-approved remediation" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="BUSL-1.1" \
       org.opencontainers.image.source="https://github.com/underratedgitter/Aegis" \
       org.opencontainers.image.documentation="https://github.com/underratedgitter/Aegis#readme"
 
