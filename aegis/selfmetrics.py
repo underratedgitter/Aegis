@@ -48,22 +48,37 @@ CLOSED_STATUSES = ("resolved", "closed")
 # notifications -> selfmetrics).
 class _BreakerView(Protocol):
     @property
-    def state(self) -> str: ...
+    def state(self) -> str:
+        """closed, open or half_open."""
+        raise NotImplementedError
 
 
 class _StatusView(Protocol):
     @property
-    def state(self) -> str: ...
+    def state(self) -> str:
+        """The engine state: ok, degraded, stalled or stopped."""
+        raise NotImplementedError
+
     @property
-    def consecutive_failures(self) -> int: ...
+    def consecutive_failures(self) -> int:
+        """Cycle failures since the last success."""
+        raise NotImplementedError
+
     @property
-    def last_success_age_seconds(self) -> float | None: ...
+    def last_success_age_seconds(self) -> float | None:
+        """Seconds since the last successful cycle, if there was one."""
+        raise NotImplementedError
+
     @property
-    def breakers(self) -> Mapping[str, _BreakerView]: ...
+    def breakers(self) -> Mapping[str, _BreakerView]:
+        """Backend circuit breakers by name."""
+        raise NotImplementedError
 
 
 class EngineView(Protocol):
-    def status(self) -> _StatusView: ...
+    def status(self) -> _StatusView:
+        """The engine's current heartbeat."""
+        raise NotImplementedError
 
 
 class ControlPlaneCollector:
