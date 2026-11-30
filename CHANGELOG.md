@@ -18,6 +18,13 @@ its API reads. The API change is breaking: see Changed.
   multi-tenant Loki. Each backend receives only its own credentials, and they
   are validated at startup.
 - Python 3.14 and 3.15 in the test matrix; the container image runs 3.15.
+
+### Fixed
+
+- `docker compose up` never started the control plane, Promtail or Grafana:
+  the `grafana/loki` 3.7 image is distroless, so its `wget` health check
+  always failed. Loki now has no health check and its dependents wait for it
+  to start; `/readyz` still reports it.
 - A service catalog (`AEGIS_CATALOG_PATH`, TOML) so Aegis can watch any
   services, not only the bundled demo. Signals, liveness checks, dependency
   correlation, runbooks, fixes, the metric panel and the SLO all come from it,

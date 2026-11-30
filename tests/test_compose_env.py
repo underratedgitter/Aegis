@@ -111,3 +111,13 @@ def test_demo_services_get_enough_cpu_for_a_healthy_latency_baseline(service):
     # At 0.25 CPU a healthy checkout's p95 crossed the 750 ms alert and opened false latency incidents.
     cpus = float(COMPOSE["services"][service]["deploy"]["resources"]["limits"]["cpus"])
     assert cpus >= 1.0
+
+
+def test_nothing_waits_for_a_loki_health_check_that_cannot_run():
+    # grafana/loki 3.7+ is distroless: no shell, no wget, so any CMD health check fails
+    # forever and every service waiting on "service_healthy" never starts.
+    loki = COMPOSE["services"]["loki"]
+    assert "healthcheck" not in loki
+    for name, service in COMPOSE["services"].items():
+        condition = (service.get("depends_on") or {}).get("loki", {}).get("condition")
+        assert condition in (None, "service_started"), name
