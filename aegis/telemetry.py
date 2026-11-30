@@ -155,11 +155,20 @@ class Telemetry:
 
     def metric_snapshot(self) -> list[MetricSnapshot]:
         """Get a snapshot of the catalog's named metrics."""
-        queries = self.settings.catalog.snapshot_queries
-        return [
-            MetricSnapshot(name=name, **self.prometheus_query(query))
-            for name, query in queries.items()
-        ]
+        catalog = self.settings.catalog
+        snapshots = []
+        for name, query in catalog.snapshot_queries.items():
+            signal = catalog.signal(name)
+            snapshots.append(
+                MetricSnapshot(
+                    name=name,
+                    title=signal.title if signal else None,
+                    threshold=signal.threshold if signal else None,
+                    direction=signal.direction if signal else None,
+                    **self.prometheus_query(query),
+                )
+            )
+        return snapshots
 
     def slo_snapshot(self) -> SLOSnapshot | None:
         """The catalog's availability SLO right now, or None when it defines none."""

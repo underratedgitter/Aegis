@@ -529,7 +529,7 @@ def overview() -> OverviewResponse:
         resolved_incidents=len(durations),
         agent_assisted_rate=round(store.investigated_count() / total, 2) if total else None,
         slos=[slo.model_dump()] if (slo := telemetry.slo_snapshot()) else [],
-        services=[_service_status(name, url) for name, url in settings.catalog.remediation_targets.items()],
+        services=_catalog_service_statuses(),
         telemetry={"prometheus": _prometheus_status(), "loki": telemetry.loki_status()},
     )
 
@@ -772,6 +772,18 @@ def chaos(request: ChaosRequest) -> ChaosResponse:
         raise HTTPException(status_code=502, detail=f"Demo service unavailable: {error_summary(exc)}") from exc
 
 
+@app.get("/api/catalog", dependencies=READ)
+def catalog() -> dict[str, Any]:
+    """What Aegis watches, so the control room can label and offer only what applies."""
+    current = settings.catalog
+    slo = current.slo
+    return {
+        "demo": not settings.catalog_path,
+        "services": [{"name": s.name, "fixable": bool(s.admin_url)} for s in current.services],
+        "slo": {"name": slo.name, "target": settings.slo_target, "window": settings.slo_window} if slo else None,
+    }
+
+
 @app.get("/api/metrics", dependencies=READ)
 def metrics() -> list[MetricSnapshot]:
     return telemetry.metric_snapshot()
@@ -836,6 +848,32 @@ def _incident_with_events(
             incident["root_cause_key"], incident_id, 5
         ),
     }
+
+
+LIVENESS_DETAIL = {
+    "ok": (True, "answering metric scrapes"),
+    "breaching": (False, "not answering metric scrapes"),
+    "unavailable": (None, "unknown: Prometheus cannot be read"),
+}
+
+
+def _catalog_service_statuses() -> list[ServiceStatus]:
+    """Each catalog service's health: its admin API if it has one, else its liveness signal."""
+    signals = engine.status().signals
+    statuses = []
+    for service in settings.catalog.services:
+        if service.admin_url:
+            statuses.append(_service_status(service.name, service.admin_url))
+        elif service.liveness:
+            available, detail = LIVENESS_DETAIL.get(
+                signals.get(service.liveness, ""), (None, "no scrape data yet")
+            )
+            statuses.append(ServiceStatus(name=service.name, available=available, detail=detail))
+        else:
+            statuses.append(
+                ServiceStatus(name=service.name, available=None, detail="watched through the services that call it")
+            )
+    return statuses
 
 
 def _service_status(name: str, url: str) -> ServiceStatus:

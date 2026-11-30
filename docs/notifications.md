@@ -1,0 +1,55 @@
+# Notifications
+
+## Webhook notifications
+
+Set `AEGIS_WEBHOOK_URL` and a secret of at least 16 characters to send signed notifications for `incident.opened`, `incident.resolved` and `incident.escalated`. Delivery runs on a bounded background queue: the engine and request path never wait for the receiver, at most 100 events are queued, and a failed delivery is retried up to `AEGIS_WEBHOOK_MAX_ATTEMPTS` times with exponential backoff for transport errors, HTTP 5xx and 429. A 4xx response is not retried.
+
+Every request has:
+
+| Header | Value |
+|---|---|
+| `X-Aegis-Event` | `incident.opened`, `incident.resolved` or `incident.escalated` |
+| `X-Aegis-Delivery` | A unique delivery id |
+| `X-Aegis-Timestamp` | Unix seconds |
+| `X-Aegis-Signature` | `sha256=<HMAC-SHA256(secret, timestamp + "." + raw body)>` |
+
+The body is JSON with `event`, `delivery_id`, `occurred_at`, and a summary `incident` (`id`, `title`, `severity`, `status`, `root_cause_key`, `first_seen`, `resolved_at`). Escalations add `verification` and `rules`; resolutions add `resolution` (`automatic` or `manual`) and, for manual resolutions, `approver` and `note`.
+
+Verify the signature against the raw body before trusting it, and reject timestamps older than a few minutes to limit replay:
+
+```python
+import hashlib, hmac
+expected = "sha256=" + hmac.new(
+    secret.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256
+).hexdigest()
+hmac.compare_digest(expected, signature)
+```
+
+The URL is operator-configured, not user-supplied. The notifier sends only the incident summary above, never logs, evidence, or the API key. The Settings view shows each destination's delivered/failed/dropped counts, last success and failure times, queue depth and worker state, plus a **Test** button and **Pause**/**Resume** control for each destination, a **Resume all** action when anything is paused, and inline test status (queued, delivered, failed, or dropped). A bounded **Recent deliveries** log shows the newest 20 outcomes (the database keeps 200), can be filtered by destination, result, and date, and can be exported as CSV. The top bar summarizes whether notifications are online, partially paused, fully paused, stopped, or off. The same data is at `GET /api/notifications/status`, `GET /api/notifications/history`, and `aegis_notification_deliveries_total{destination,result}` is exported at `/metrics`.
+
+Pausing affects new deliveries only; events already on the bounded queue still drain. Pause state is stored in SQLite and restored before the notification worker starts. Test sends and pause/resume changes require `AEGIS_API_KEY` when one is configured, are rate-limited like other mutations, and are recorded in the audit log. A PagerDuty test sends a resolve with a throwaway dedup key rather than opening a real incident.
+
+`AEGIS_WEBHOOK_PAUSE_WINDOWS`, `AEGIS_SLACK_PAUSE_WINDOWS` and `AEGIS_PAGERDUTY_PAUSE_WINDOWS` add per-destination daily quiet windows, such as `22:00-07:00` or `22:00-07:00,12:00-12:30`. Windows may cross midnight and are wall-clock times in `AEGIS_NOTIFICATION_TIMEZONE` (default `UTC`, any IANA zone such as `Europe/Berlin`), so the windows stay right across DST changes. New notifications and test sends for that destination are suppressed during its window, while already-queued events drain. The Settings view can save different hours per destination; saved hours are stored in SQLite, apply immediately, survive restarts, and override the configured value until **Use configured** resets them. The Settings view and top bar show which destinations are scheduled, their windows, and the timezone they are read in.
+
+### Slack and PagerDuty adapters
+
+Set `AEGIS_SLACK_WEBHOOK_URL` to a Slack incoming-webhook URL to post a short message for each event. Set `AEGIS_PAGERDUTY_ROUTING_KEY` to an Events API v2 integration key to send `trigger` events for opens/escalations and a matching `resolve` for resolutions; `AEGIS_PAGERDUTY_EVENTS_URL` defaults to `https://events.pagerduty.com/v2/enqueue`. Both adapters share the bounded queue, retry policy, and incident summary fields with the generic webhook, and both are disabled by default.
+
+PagerDuty deduplicates on `aegis-<incident id>`, so a resolution closes the alert opened for that incident. Escalations use the same deduplication key and are marked critical when the incident is critical. Slack text is escaped so incident titles or resolution notes cannot inject a channel mention. These endpoints authenticate themselves through their URL or routing key; unlike the generic webhook, their requests are not HMAC-signed. The generic webhook remains available alongside them.
+
+### Webhook receiver demo
+
+`scripts/webhook_receiver.py` verifies the same signature locally and prints each event:
+
+```bash
+# Terminal 1: receive on the host
+AEGIS_WEBHOOK_SECRET=0123456789abcdef python3 scripts/webhook_receiver.py
+
+# Terminal 2: point Aegis at it, then start the stack
+# Add to .env:
+# AEGIS_WEBHOOK_URL=http://host.docker.internal:9099/aegis
+# AEGIS_WEBHOOK_SECRET=0123456789abcdef
+make start
+```
+
+Inject a fault (for example `python3 scripts/chaos.py --service inventory --fault dependency --duration 60`) and the receiver prints the opened and resolved events. The control container reaches the host as `host.docker.internal`; Compose includes the `host-gateway` mapping. The receiver binds `127.0.0.1` by default, so for the Compose demo pass `--host 0.0.0.0` (only on a trusted network), or run the control plane locally and keep the default loopback bind. A missing, stale, or invalid signature is rejected with HTTP 401 before the body is trusted.

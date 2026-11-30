@@ -1,0 +1,185 @@
+# Operations and deployment
+
+## Operations
+
+### Containers
+
+- The image runs as the unprivileged user `aegis` (uid 10001), installs runtime dependencies only, and has a built-in `HEALTHCHECK` on `/healthz`.
+- Compose runs the Aegis containers with a read-only root filesystem (`/tmp` is a tmpfs), all Linux capabilities dropped, `no-new-privileges`, an init process, rotated container logs (10 MB x 3), and `restart: unless-stopped`. Every Aegis module logs JSON (INFO and above, with exception text and the process's service name); the demo services also write `LOG_PATH` as JSONL, rotated at 10 MB with 3 backups. Promtail keeps its read positions on the `promtail-data` volume, so recreating the container does not re-ship old logs to Loki. Checkout waits for a healthy inventory; the control plane waits for healthy checkout, inventory and Prometheus, and for Loki to start (the Loki image is distroless and has no health check; `/readyz` reports it).
+- Compose passes `AEGIS_CORS_ORIGINS`, `AEGIS_ALLOWED_HOSTS`, `AEGIS_AUTH_FAIL_MAX`, `AEGIS_AUTH_FAIL_WINDOW` and `AEGIS_MAX_BODY_BYTES` to all three Aegis containers and `AEGIS_SIGNAL_EVENT_INTERVAL`, `AEGIS_RETENTION_DAYS`, `AEGIS_DETECTION_CYCLES`, `AEGIS_BLIND_SECONDS`, `AEGIS_REOPEN_COOLDOWN_SECONDS`, `AEGIS_CYCLE_TIMEOUT_SECONDS`, `AEGIS_ENGINE_STALE_INTERVALS`, `AEGIS_ENGINE_MAX_BACKOFF_SECONDS` and `AEGIS_SHUTDOWN_GRACE_SECONDS` plus the `AEGIS_REMEDIATION_*` settings to the control plane, as well as `AEGIS_MAX_EVIDENCE`, `AEGIS_RATE_LIMIT_MAX`, `AEGIS_RATE_LIMIT_MUTATION_MAX` and `AEGIS_RATE_LIMIT_WINDOW`, each with the default from `aegis/settings.py`; set them in the shell or `.env`. `tests/test_compose_env.py` derives the expected list from the `Settings` fields, so a new setting without a passthrough fails the suite.
+- Third-party images are pinned to explicit versions in `docker-compose.yml`; bump them deliberately.
+- Upgrading an existing stack: volumes created by an earlier (root) image are not writable by uid 10001. Fix ownership once:
+
+  ```bash
+  docker compose run --rm --no-deps --user root --cap-add CHOWN control chown -R aegis:aegis /data /var/log/aegis
+  ```
+
+### Graceful shutdown
+
+On `SIGTERM` (`docker compose stop`/`down`) uvicorn drains open requests for up to 10 s, then the control plane stops the incident engine: an in-flight evaluation cycle gets `AEGIS_SHUTDOWN_GRACE_SECONDS` (default 10) to finish and is then abandoned, in-flight investigations are awaited for the same window plus 5 s, and only then the database is closed (checkpointing the WAL). An incident left in `executing` by an abandoned or killed process is returned to `approved` at the next startup. Compose allows 30 s (`stop_grace_period`) before `SIGKILL`.
+
+### Engine supervision
+
+The engine loop cannot silently die or stall. Each evaluation cycle runs under a timeout (`AEGIS_CYCLE_TIMEOUT_SECONDS`, default 60); a cycle that raises or overruns is logged and counted as a failure, and the loop carries on. A cycle that overran is abandoned, and no new cycle starts until it ends, so two cycles never run at once. After consecutive failures the pause between cycles doubles each time, from `AEGIS_POLL_SECONDS` up to `AEGIS_ENGINE_MAX_BACKOFF_SECONDS` (default 60), and returns to the poll interval after one success.
+
+The heartbeat is the time of the last successful cycle. The engine is `degraded` while cycles are failing, and `stalled` (readiness 503) when there has been no success for `AEGIS_ENGINE_STALE_INTERVALS` poll intervals plus one cycle timeout (default 3 x 5 s + 60 s = 75 s). The top-bar engine pill and the Settings view show the state, the reason, the last error and the breakers.
+
+### Fault-injection proof
+
+`make e2e-reliability` (`scripts/e2e_reliability.sh`) builds a separate Compose project (default `aegis-rel`, host ports `E2E_PORT_BASE` to +5, default 8140-8145, never the default project) and injects real faults: a latency fault walked through investigation, approval, a double execute, verification and auto-resolve; a dependency fault; Prometheus down mid-incident; Loki down; control restarted mid-execution and mid-verification; checkout stopped; control killed with SIGKILL under load. It exits non-zero if any check fails and removes the project afterwards (`E2E_KEEP=1` keeps it). It needs Docker Compose v2.24+, `curl` and `jq`, and takes about 25 minutes.
+
+### Database and backups
+
+Incident history lives in SQLite at `AEGIS_DB_PATH` (Compose: the `aegis-data` volume at `/data`). It runs in WAL mode with `synchronous=NORMAL` and a 10 s busy timeout, so reads do not block the engine and brief lock contention is retried instead of failing.
+
+The schema is versioned with `PRAGMA user_version`. On startup the control plane applies any missing migrations from `MIGRATIONS` in `aegis/storage.py`, each in its own transaction, so a database written by an older release upgrades in place and a failed migration leaves it untouched. A database whose version is newer than the running build is refused rather than opened. Take a `make backup` before upgrading a production volume.
+
+**Retention.** Resolved and closed incidents, together with their timeline events and remediation executions, are deleted once they finished more than `AEGIS_RETENTION_DAYS` days ago (default 30; `0` keeps everything). The engine prunes at most once an hour, in one transaction, and a failed prune is logged and retried without failing the cycle. Active incidents and the audit log are never pruned. `aegis_remediation_executions_total` is computed from the stored events, so it drops when old incidents are pruned; Prometheus reads that as a counter reset. `GET /api/incidents/{id}` returns the latest 100 events plus `events_total` (`?events_limit=` up to 1000, and `?events_before=<event id>` for the page before).
+
+Back it up while the stack is running (do not copy the `.db` file by hand: with WAL it is incomplete without its `-wal` file):
+
+```bash
+make backup    # writes ./backups/aegis-<UTC timestamp>.db, integrity-checked
+```
+
+This uses SQLite's online backup API via `python -m aegis.backup_main [DEST]` (default destination: `backups/aegis-<timestamp>.db` next to `AEGIS_DB_PATH`; an existing file is never overwritten). Outside Docker, run the same command with `AEGIS_DB_PATH` set, or use `sqlite3 aegis.db ".backup 'copy.db'"`.
+
+Restore by stopping the control plane, replacing the database, and starting it again:
+
+```bash
+docker compose stop control
+docker compose run --rm --no-deps -v "$PWD/backups:/restore:ro" control sh -c \
+  'rm -f /data/aegis.db-wal /data/aegis.db-shm && cp /restore/aegis-<timestamp>.db /data/aegis.db'
+docker compose start control
+```
+
+## Reliability
+
+The engine is built to keep running when its dependencies do not.
+
+- **Timeouts and retries.** Prometheus queries use a 1 s connect and 3 s read timeout. They are idempotent reads, so transport errors and HTTP 429/502/503/504 are retried up to 3 attempts in total, with 0.25 s then 0.5 s backoff. After a query exhausts its retries, further Prometheus queries fail fast for 10 s instead of each waiting out the full retry budget. The services' admin API (remediation) uses a 2 s connect and a configurable read timeout (`AEGIS_REMEDIATION_TIMEOUT_SECONDS`, default 5) and is retried with exponential backoff; see [Remediation safety](remediation.md#remediation-safety).
+- **Circuit breakers.** Prometheus and Loki fail fast for 10 s after a failed call (Prometheus: after a query exhausts its retries), and the LLM is skipped for 60 s after 3 consecutive failures (local investigation is used meanwhile; `fallback_reason` says "circuit open"). After the cooldown one probe call decides whether the breaker closes. Breaker states are shown in `/api/engine/status`, the Settings view and `aegis_breaker_open`.
+- **Outages do not close incidents.** If a rule's Prometheus query fails, the engine skips it: the anomaly baseline is not updated, no healthy cycle is counted, and the incident gets one `telemetry_unavailable` event. Incidents only auto-resolve after consecutive successful, below-threshold readings.
+- **No flapping.** A rule must breach for `AEGIS_DETECTION_CYCLES` consecutive cycles (default 2) before an incident opens, and an open incident resolves only after `AEGIS_RESOLUTION_CYCLES` consecutive healthy cycles, so a value oscillating around its threshold neither opens nor closes anything. A cycle where the signal cannot be read breaks the breach streak.
+- **Empty is not healthy.** An empty Prometheus result counts as healthy only while the checkout target answers scrapes (the `checkout_down` rule, which needs a scrape job named `checkout` as in `observability/prometheus.yml`); otherwise the signal is "unavailable" and, like an error, never resolves an incident. A checkout target that stops answering scrapes opens a `service:checkout` incident. If any signal stays unavailable for `AEGIS_BLIND_SECONDS` (default 300), one `telemetry:blind` incident lists the blind rules; it skips the investigator and resolves when the signals return. A stopped checkout is not blindness: when Prometheus confirms the target is down, the series that vanished with it do not count towards the blind timer (the `service:checkout` incident already says so). `IncidentEngine.signal_states` holds each rule's latest state (`ok`, `breaching`, `unavailable`).
+- **One incident per root cause.** Evaluation cycles are serialised, so concurrent or manual runs cannot open duplicates, and correlation reads the database, so restarts cannot either. Checkout symptoms stay attached to an open `dependency:inventory` incident until the dependency errors fall to half the threshold. A root cause that returns within `AEGIS_REOPEN_COOLDOWN_SECONDS` (default 300) of resolving reopens that incident (a `reopened` event) instead of opening a new one; `closed` incidents are never reopened. When a higher-severity rule fires on an incident that is already active (for example `checkout_down`, high, after `checkout_p95_latency`, medium) the incident takes the higher severity and that rule's title and records a `severity_raised` event; severity never goes back down while the incident is active.
+- **Anomaly scores stay sane.** The z-score detector needs at least 2 (default 5) samples, ignores NaN, infinite and absurdly large values, treats float noise on a flat baseline as no change, and stores an outlier at the threshold rather than its full size so one huge spike cannot mask the next real one.
+- **No fix for what a fix cannot reach.** `telemetry:blind` incidents and incidents whose latest signal is `checkout_down` get an investigation without a recommendation (the LLM is not asked) and stay `open` for an operator; approving or executing one that already had a recommendation answers HTTP 409.
+- **Verification reads like detection.** After a remediation, an empty result counts as cleared only while checkout answers scrapes; an unreadable or empty-without-liveness signal is never "cleared", so with Prometheus down (breaker open) the verification ends `unverified` and the incident is escalated instead of being reported fixed. `aegis_remediation_executions_total` counts `executed`, `failed`, `dry_run`, `verified` and `escalated`.
+- **Blind engine is degraded.** While any signal is unreadable the engine reports `degraded` (reason lists the signals) even though its loop is healthy, and `/api/engine/status` exposes every signal's state under `signals`.
+- **One failure does not stop the loop.** Each rule is evaluated independently; engine errors are logged (with traceback) and the next cycle runs after `AEGIS_POLL_SECONDS` (minimum 1 s). A crashed investigation records an `agent_error` event and returns the incident to `open`. Incidents left in `investigating` by a restart are investigated again at startup.
+- **Bounded LLM investigator.** With `OPENAI_API_KEY` set, each request times out after 20 s (one SDK retry), the whole investigation has a 60 s budget, at most 6 tool rounds with 8 tool calls each, tool results are cut to 8,000 characters and the whole prompt to 60,000. Any breach, malformed answer, or recommendation outside the remediation allowlist falls back to the local investigator, and the reason is stored as `fallback_reason`. Tool errors are returned to the model rather than aborting. Logs, metrics and runbooks are treated as untrusted input: the system prompt says so, the metrics tool takes only the names of Aegis's own queries (no PromQL), the logs tool returns just `ts`, `level`, `service`, `message`, `status`, `duration_ms`, `fault` and `dependency` (values cut to 200 characters; request ids and routes are left out), `read_runbook` accepts only the runbooks that exist, and `find_similar_incidents` takes only a limit and returns finished incidents with the same root cause. Client-supplied `X-Request-Id` values are kept only if they are 1-64 characters of letters, digits, `.`, `_` or `-`. `fallback_reason` holds the error class (and HTTP status), not library error text.
+- **No stuck incidents.** An `open` incident resolves after `AEGIS_RESOLUTION_CYCLES` quiet cycles. A `recommendation_pending` incident whose signal has also been quiet that long resolves too, with a `recommendation_expired` event, because nobody needs to approve a fix for a problem that is gone; an approval that lands first wins. `investigating`, `approved` and `executing` incidents never auto-resolve: an approved action is an operator's committed decision and an executing one is mid-flight, so they stay until executed or closed with `POST /api/incidents/{id}/resolve`. An unreadable signal never expires or resolves anything.
+- **Quiet timelines.** The engine appends evidence on every poll, but an open incident's timeline gets a "Signal still active" event only when a rule starts firing for that incident or at most once per `AEGIS_SIGNAL_EVENT_INTERVAL` seconds (default 60) per rule, so a long incident does not add two events every 5 s poll. The evidence history (bounded by `AEGIS_MAX_EVIDENCE`) is unaffected.
+- **No lost updates.** Investigation results, approvals and remediation results are merged into the incident under the store lock, so evidence appended while they run is kept, and two concurrent approvals cannot both succeed (the second gets HTTP 409).
+- **Remediation failures are explicit.** A failed Execute records a `remediation_failed` event that says whether the target may have applied the request (for example after a read timeout), then returns the incident to `approved` so an operator can check and retry.
+- **Notifications never block.** Webhook delivery runs on one bounded background queue (100 events), retries transport errors, HTTP 5xx and 429 with exponential backoff, and drops events with a warning if a receiver stops reading. The engine and request path only enqueue.
+
+These limits are constants in `aegis/telemetry.py`, `aegis/agent.py`, `aegis/remediation.py` and `aegis/notifications.py`.
+
+## Releases
+
+Aegis follows [Semantic Versioning](https://semver.org/). Release notes live in
+[`CHANGELOG.md`](../CHANGELOG.md), and a release is cut by pushing a `v<version>` tag (for example
+`v1.0.0`). The release workflow re-runs lint, type-check and the test suite, builds and checks the
+wheel and sdist, publishes the container image, and creates the GitHub release from the matching
+changelog section. The tag must equal the `version` in `pyproject.toml`.
+
+Install the package without Docker when you already have the telemetry stack and runbooks:
+
+```bash
+pip install .                 # or: pip install dist/aegis-2.0.0-py3-none-any.whl
+aegis-control                 # control plane; reads AEGIS_* settings and PORT
+PORT=8081 SERVICE_NAME=inventory aegis-service
+PORT=8080 DEPENDENCY_URL=http://localhost:8081 aegis-service
+aegis-backup                  # same as python -m aegis.backup_main
+```
+
+The console scripts are thin wrappers over the same modules, so `python -m aegis.control_main`,
+`python -m aegis.service_main` and `python -m aegis.backup_main` keep working. The runbooks are
+read from `AEGIS_RUNBOOK_DIR` (default `./runbooks`), which is not part of the wheel; point it at
+a checkout of this repository or your own runbooks directory.
+
+The release tag is also deployable as-is: see [Kubernetes deployment](#kubernetes-deployment).
+
+Release tags are immutable: the `Protect release tags` ruleset rejects updates and deletions of
+`v*` tags, so a published version cannot be moved. Every Monday at 09:00 UTC the `Weekly health
+report` workflow opens an issue labeled `weekly-health` with the last seven days of workflow runs,
+failures, open nightly smoke issues and the latest release.
+
+The published image is `ghcr.io/underratedgitter/aegis:2.0.0` (also `:2.0` and `:2`). Compose
+still builds locally, so the demo needs no registry access.
+
+## Kubernetes deployment
+
+[`deploy/k8s/base`](../deploy/k8s/base) is a Kustomize base for the control plane and the two demo
+services. It
+assumes Prometheus and Loki already exist in the cluster (defaults:
+`prometheus.monitoring.svc.cluster.local:9090` and `loki.monitoring.svc.cluster.local:3100`), stores
+SQLite on a 1 GiB `ReadWriteOnce` claim, and terminates TLS at an NGINX ingress with a cert-manager
+certificate.
+
+```bash
+kubectl create namespace aegis
+kubectl -n aegis create secret generic aegis-secrets \
+  --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
+# Set your host in both deploy/k8s/configmap.yaml and deploy/k8s/ingress.yaml first.
+kubectl apply -k deploy/k8s/base
+kubectl -n aegis rollout status deploy/control
+```
+
+The control plane must run as exactly one replica: the incident engine and the SQLite writer are in
+that process, so the Deployment uses `replicas: 1` with `strategy: Recreate`. The image tag in
+`deploy/k8s/base/kustomization.yaml` is kept equal to the package version by
+`tests/test_k8s_manifests.py`. Add `OPENAI_API_KEY`, `AEGIS_WEBHOOK_URL`/`AEGIS_WEBHOOK_SECRET`,
+Slack or PagerDuty credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
+manifests use `exec` probes that call `127.0.0.1` inside the container, because kubelet HTTP probes
+run from the node and Aegis rejects unknown `Host` headers; keep the ingress hostname in
+`AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
+drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real services otherwise.
+Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
+DaemonSet, so Loki receives the JSONL access and fault logs.
+
+### Monitoring
+
+With kube-prometheus-stack installed, `kubectl apply -k deploy/k8s/monitoring` adds a
+ServiceMonitor that scrapes the control plane and demo services on `/metrics`. It carries
+`release: kube-prometheus-stack`; change that label to match your Prometheus
+`serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it.
+
+For the staging namespace, apply `deploy/k8s/monitoring/overlays/staging` instead; it creates the
+same ServiceMonitor in `aegis-staging` so it selects the staging Services. Prometheus must watch the
+`aegis-staging` namespace for ServiceMonitors, which kube-prometheus-stack does by default.
+
+### Staging overlay
+
+[`deploy/k8s/overlays/staging`](../deploy/k8s/overlays/staging) reuses the base with a separate
+`aegis-staging` namespace, `staging.aegis.example.com` and a staging certificate, 7-day retention, a
+512 MiB claim and `AEGIS_REMEDIATION_DRY_RUN=true`:
+
+```bash
+kubectl create namespace aegis-staging
+kubectl apply -k deploy/k8s/overlays/staging
+```
+
+Use it as the template for another environment with its own host, issuer, retention and resources.
+
+### Production overlay
+
+[`deploy/k8s/overlays/production`](../deploy/k8s/overlays/production) is the production template: the
+`aegis` namespace, 90-day retention, real remediation, a 2 GiB claim, a larger control-plane
+allocation and `aegis.example.com` with the production certificate issuer. Replace the placeholder
+host, issuer, sizes and retention before applying it:
+
+```bash
+kubectl create namespace aegis
+kubectl apply -k deploy/k8s/overlays/production
+```
+
+### Manifest smoke test
+
+`.github/workflows/k8s-smoke.yml` runs a matrix of kind clusters for the base, staging and production
+manifests. Each job builds the image from the checkout, loads it into its cluster, installs a default
+storage class, applies the target manifest, waits for all three Deployments and checks `/healthz`,
+`/readyz` and `/api/overview` through the control Service. It runs on every push and pull request,
+nightly at 04:17 UTC, and on demand, so a manifest that cannot schedule or become ready fails CI.

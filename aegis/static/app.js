@@ -7,7 +7,7 @@ const EVIDENCE_LIMIT = 10;
 const INCIDENT_LIMIT = 200;
 const SPARK_POINTS = 48;
 const TOAST_LIMIT = 4;
-const DEFAULT_APPROVER = "demo-operator";
+const DEFAULT_APPROVER = "operator";
 const APPROVER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._@+-]{1,79}$/;
 const FINAL_STATUSES = new Set(["resolved", "closed"]);
 // Outcome of re-checking the signal after a fix ran (incident.data.remediation.verification.state).
@@ -43,6 +43,7 @@ const METRICS = {
 // ── State ──────────────────────────────────────────────────────────────────────
 const state = {
   route: {name: "overview", id: null},
+  catalog: null,
   overview: null,
   incidents: null,
   incidentsTotal: 0,
@@ -422,15 +423,27 @@ function sparkHtml(values) {
 }
 
 function metricHtml(metric, {spark = false} = {}) {
-  const meta = METRICS[metric.name] ?? {label: pretty(metric.name), hint: metric.query ?? "", format: fmt, alert: null};
+  // Catalog signals carry their own title and threshold; the demo's metrics have richer labels above.
+  const meta = METRICS[metric.name] ?? {
+    label: metric.title ?? pretty(metric.name),
+    hint: metric.threshold == null ? "" : `alert ${metric.direction === "lt" ? "below" : "above"} ${fmt(metric.threshold)}`,
+    format: fmt,
+    alert: metric.threshold ?? null,
+    below: metric.direction === "lt",
+  };
   const known = metric.value != null;
-  const scale = meta.alert ? meta.alert * 2 : 1;
+  const hasAlert = meta.alert != null;
+  const scale = hasAlert && meta.alert > 0 ? meta.alert * 2 : 1;
   const ratio = known ? Math.min(1, Math.max(0, metric.value / scale)) : 0;
-  const tone = known && meta.alert && metric.value > meta.alert ? " is-bad" : known && meta.alert && metric.value > meta.alert * 0.6 ? " is-warn" : "";
+  let tone = "";
+  if (known && hasAlert) {
+    if (meta.below) tone = metric.value < meta.alert ? " is-bad" : "";
+    else tone = metric.value > meta.alert ? " is-bad" : metric.value > meta.alert * 0.6 ? " is-warn" : "";
+  }
   const hint = metric.error ? `Unavailable: ${metric.error}` : meta.hint;
   return `<div class="metric">
     <span class="metric-name">${esc(meta.label)}</span>
-    <span class="metric-value${known ? "" : " is-empty"}">${known ? esc(meta.format(metric.value)) : "—"}</span>
+    <span class="metric-value${known ? tone : " is-empty"}">${known ? esc(meta.format(metric.value)) : "—"}</span>
     <span class="metric-hint">${esc(hint)}</span>
     ${spark ? `<div class="metric-spark">${sparkHtml(state.samples.get(metric.name) ?? [])}</div>` : `<div class="bar" aria-hidden="true"><i class="bar-fill${tone}" data-pct="${(ratio * 100).toFixed(1)}"></i></div>`}
   </div>`;
@@ -485,22 +498,58 @@ function renderOverview() {
   setText("kpi-mttr-sub", `${o.resolved_incidents} resolved incident${o.resolved_incidents === 1 ? "" : "s"}`);
   const telemetryUp = Object.values(o.telemetry).filter((t) => t.available).length;
   setKpi("kpi-telemetry", `${telemetryUp}/2`, telemetryUp === 2 ? "tone-good" : "tone-bad");
-  const servicesUp = o.services.filter((s) => s.available).length;
-  setKpi("kpi-services", `${servicesUp}/${o.services.length}`, servicesUp === o.services.length ? "tone-good" : "tone-bad");
-  const budget = o.slos?.[0]?.error_budget_remaining;
+  const servicesUp = o.services.filter((s) => s.available === true).length;
+  const servicesKnown = o.services.filter((s) => s.available !== null).length;
+  // Services Aegis cannot see directly do not count as healthy or as down.
+  const servicesTone = servicesUp < servicesKnown ? "tone-bad" : servicesKnown < o.services.length ? "" : "tone-good";
+  setKpi("kpi-services", `${servicesUp}/${o.services.length}`, servicesTone);
+  const slo = o.slos?.[0];
+  const budget = slo?.error_budget_remaining;
   setKpi("kpi-budget", budget == null ? "—" : `${(budget * 100).toFixed(0)}%`, budget == null ? "" : budget < 0.25 ? "tone-bad" : budget < 0.6 ? "tone-warn" : "tone-good");
+  setText("kpi-budget-sub", slo ? `${slo.name}, rolling ${slo.window}` : "no SLO in the catalog");
   setNavBadge(o.open_incidents);
 
   setHtml("ov-metrics", state.metrics ? metricsListHtml(state.metrics) : pendingHtml("overview", 5));
 
-  const services = o.services.map((s) => healthRow(s.name, s.available, s.error ?? `HTTP ${s.status_code ?? "—"}`, s.available ? "healthy" : "down"));
+  const services = o.services.map((s) => healthRow(
+    s.name,
+    s.available ?? "warn",
+    s.detail ?? s.error ?? `HTTP ${s.status_code ?? "—"}`,
+    s.available === null ? "unknown" : s.available ? "healthy" : "down",
+  ));
   const sources = Object.entries(o.telemetry).map(([name, t]) => healthRow(name, t.available, t.error ?? "reachable", t.available ? "healthy" : "down"));
   const assisted = o.agent_assisted_rate == null ? "" : `<div class="slo-head"><span>Agent-assisted incidents</span><strong>${Math.round(o.agent_assisted_rate * 100)}%</strong></div>`;
   setHtml("ov-health", `<ul class="health-list">${services.join("")}${sources.join("")}</ul>${sloHtml(o.slos?.[0])}${assisted ? `<div class="slo">${assisted}</div>` : ""}`);
 
   setHtml("ov-incidents", o.incidents.length
     ? `<div class="incident-rows">${o.incidents.slice(0, 6).map(incidentRowHtml).join("")}</div>`
-    : emptyHtml("No incidents yet", `Everything is quiet. Inject a fault from the <a href="#/chaos">Chaos lab</a> to see Aegis respond.`, "shield"));
+    : emptyHtml("No incidents yet", `Everything is quiet. ${quietHint()}`, "shield"));
+}
+
+// What Aegis watches decides the labels, the service lists and whether the demo-only Chaos lab is offered.
+const isDemo = () => !state.catalog || state.catalog.demo;
+
+const quietHint = () => (isDemo()
+  ? `Inject a fault from the <a href="#/chaos">Chaos lab</a> to see Aegis respond.`
+  : "Aegis opens one when a signal in your catalog crosses its threshold.");
+
+async function loadCatalog() {
+  if (state.catalog) return;
+  try {
+    state.catalog = await getJson("/api/catalog");
+  } catch {
+    return;
+  }
+  applyCatalog();
+}
+
+function applyCatalog() {
+  const chaosLink = document.querySelector('.nav a[data-route="chaos"]')?.closest("li");
+  if (chaosLink) chaosLink.hidden = !state.catalog.demo;
+  const names = state.catalog.services.map((service) => service.name);
+  setText("kpi-services-sub", names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", "));
+  syncLogServices(names.map((service) => ({service})));
+  if (state.route.name === "chaos") renderChaos();
 }
 
 async function loadOverview() {
@@ -557,7 +606,7 @@ function renderIncidentList() {
   } else if (state.incidents.length) {
     setHtml("incident-list", emptyHtml("No matches", "No incidents match the current search and filters.", "search"));
   } else {
-    setHtml("incident-list", emptyHtml("No incidents yet", `Nothing has fired. Inject a fault from the <a href="#/chaos">Chaos lab</a> to create one.`, "shield"));
+    setHtml("incident-list", emptyHtml("No incidents yet", `Nothing has fired. ${quietHint()}`, "shield"));
   }
 }
 
@@ -867,6 +916,10 @@ async function exportIncidents(format) {
 
 // ── Chaos lab ──────────────────────────────────────────────────────────────────
 function renderChaos() {
+  const demo = isDemo();
+  $("chaos-demo").hidden = !demo;
+  $("chaos-off").hidden = demo;
+  if (!demo) return;
   setDisabled("chaos-submit", state.busy !== null);
   setHtml("chaos-history", state.chaosLog.length
     ? `<ul class="history">${state.chaosLog.map((entry) => `<li><strong>${esc(pretty(entry.fault))} on ${esc(entry.service)}</strong><small>${esc(fmtClock(entry.at))} · ${entry.duration}s · intensity ${entry.intensity} · ${entry.ok ? "injected" : `failed: ${esc(entry.message)}`}</small></li>`).join("")}</ul>`
@@ -1557,7 +1610,7 @@ function refresh({poll = false} = {}) {
   const name = state.route.name;
   inFlight = (async () => {
     try {
-      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus()]);
+      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog()]);
       setConnection(true);
     } catch (error) {
       state.errors[name] = error;

@@ -125,6 +125,9 @@ input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding
 .metric-hint { grid-column:1; color:var(--muted); font-size:11px; }
 .metric-value { grid-row:1; grid-column:2; color:var(--accent); font-size:16px; font-weight:700; text-align:right; min-width:9ch; }
 .metric-value.is-empty { color:var(--muted); }
+/* A breaching value reads in the same colour as its bar. */
+.metric-value.is-bad { color:var(--red); }
+.metric-value.is-warn { color:var(--amber); }
 .metric .bar { grid-column:1 / -1; margin-top:6px; }
 .metric-spark { grid-column:1 / -1; margin-top:6px; }
 .bar { height:6px; background:#1b2635; border-radius:6px; overflow:hidden; }
