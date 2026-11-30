@@ -107,7 +107,7 @@ services:
       prometheus:
         condition: service_healthy
       loki:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import httpx; httpx.get('http://127.0.0.1:8000/readyz').raise_for_status()"]
       interval: 10s
@@ -207,12 +207,8 @@ services:
     command: -config.file=/etc/loki/local-config.yaml
     ports:
       - "${AEGIS_BIND_ADDR:-127.0.0.1}:3100:3100"
-    healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3100/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
+    # No health check: grafana/loki 3.7+ is distroless (no shell or wget) and cannot run one.
+    # Aegis reports Loki in /readyz and degrades instead of failing while it starts.
     deploy:
       resources:
         limits:
@@ -230,7 +226,7 @@ services:
       - promtail-data:/promtail
     depends_on:
       loki:
-        condition: service_healthy
+        condition: service_started
     deploy:
       resources:
         limits:
@@ -255,7 +251,7 @@ services:
       prometheus:
         condition: service_healthy
       loki:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
       interval: 10s
