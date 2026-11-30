@@ -190,9 +190,11 @@ class ReadyResponse(BaseModel):
 
 class ServiceStatus(BaseModel):
     name: str
-    available: bool
+    # None when Aegis has no direct way to tell (a service it only sees through its callers).
+    available: bool | None
     status_code: int | None = None
     error: str | None = None
+    detail: str | None = None
 
 
 class TelemetryStatus(BaseModel):
@@ -251,6 +253,10 @@ class ExecuteResponse(BaseModel):
 
 class MetricSnapshot(BaseModel):
     name: str
+    # From the catalog signal of the same name, when there is one.
+    title: str | None = None
+    threshold: float | None = None
+    direction: Literal["gt", "lt"] | None = None
     query: str
     value: float | None
     series: list[dict[str, Any]] = Field(default_factory=list)

@@ -1,0 +1,11 @@
+# Aegis documentation
+
+The project overview, architecture and license are in the [main README](../README.md). These pages hold the detailed reference material.
+
+- [Getting started](getting-started.md): how to start the Compose stack, run the demo workflow, set up local development and fix common problems.
+- [Service catalog](catalog.md): how to point Aegis at your own services with a TOML catalog, Loki logs and backend credentials.
+- [Configuration](configuration.md): every environment variable the control plane reads, plus HTTP hardening and startup checks.
+- [API reference](api.md): useful control-plane and demo-service API calls, with their routes and rate limits.
+- [Operations and deployment](operations.md): containers, shutdown, engine supervision, backups, reliability behavior, releases and Kubernetes deployment.
+- [Remediation](remediation.md): the layered safety checks around executing a fix and the design decisions behind them.
+- [Notifications](notifications.md): signed webhooks, Slack and PagerDuty adapters, quiet windows and the webhook receiver demo.

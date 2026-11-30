@@ -1,0 +1,81 @@
+# API reference
+
+## Useful API calls
+
+Every `/api` endpoint, reads included, requires `Authorization: Bearer $AEGIS_API_KEY` whenever a key is configured, because incidents, logs and metrics are customer data. The UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open; the control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
+
+### Control plane
+
+```bash
+# Liveness and readiness
+curl http://localhost:8000/healthz
+curl http://localhost:8000/readyz
+# Current state
+curl http://localhost:8000/api/overview
+
+# Force one engine evaluation
+curl -X POST http://localhost:8000/api/engine/run-once \
+  -H "Authorization: Bearer $AEGIS_API_KEY"
+
+# Inspect incidents (filters: status, severity, search, page, limit). The list is filtered,
+# counted and paged in SQL over the whole history and returns summaries: the evidence
+# history is only in the single-incident response.
+curl http://localhost:8000/api/incidents
+curl http://localhost:8000/api/incidents/<incident-id>   # latest 100 events; ?events_limit=&events_before= to page
+# A resolved or closed incident can be downloaded as a Markdown postmortem (409 while active)
+curl -o postmortem.md http://localhost:8000/api/incidents/<incident-id>/postmortem
+# The export streams every incident (full records for json, summary columns for csv), oldest first
+curl 'http://localhost:8000/api/incidents/export?format=csv'
+
+# Trigger investigation manually
+curl -X POST http://localhost:8000/api/incidents/<incident-id>/investigate \
+  -H "Authorization: Bearer $AEGIS_API_KEY"
+
+# The UI normally performs these two calls after investigation
+curl -X POST http://localhost:8000/api/incidents/<incident-id>/approve \
+  -H "Authorization: Bearer $AEGIS_API_KEY" \
+  -H 'content-type: application/json' -d '{"approver":"demo-operator"}'
+curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
+  -H "Authorization: Bearer $AEGIS_API_KEY" \
+  -H 'content-type: application/json' -d '{"approver":"demo-operator"}'
+```
+
+`execute` returns `status` `executed`, `already_executed` (this approval already ran; nothing was called) or `dry_run`, plus the `idempotency_key`, `attempts` and initial `verification` state. It answers HTTP 409 when refused (not approved, already executing, not permitted, target busy), 429 with `Retry-After` over the per-target limit, and 502 when the service did not accept the action.
+
+`GET /readyz` returns HTTP 503 (`status: unavailable`) when the SQLite database cannot be queried, the incident-engine thread has stopped, or the engine is stalled (no successful cycle within the heartbeat limit; see [Engine supervision](operations.md#engine-supervision)). `checks.engine` says which (`ok`, `degraded`, `stalled`, `stopped`) and `checks.engine_reason` explains a non-ok state. Prometheus and Loki being down, or the engine failing cycles while its heartbeat is still fresh, only report `status: degraded` with HTTP 200, because Aegis can still serve and record incidents without them. Compose uses `/readyz` for the control plane and `/healthz` for the demo services.
+
+Other control-plane routes:
+- `POST /api/incidents/{id}/resolve` (requires key): Close an incident by hand with `{"approver": "...", "note": "why"}` (note required, 3 to 500 characters). Allowed from `open`, `investigating`, `recommendation_pending` and `approved`; refused with 409 for `executing` (a remediation owns the incident until it finishes) and for incidents already resolved or closed. It records a `resolved` event, an `incident_resolve` audit entry and `data.resolution`. The Resolve button in the incident detail does the same after a confirmation that asks for the note. If the signal is still firing the incident reopens within `AEGIS_REOPEN_COOLDOWN_SECONDS`.
+- `POST /api/incidents/batch/approve` (requires key): Batch-approve all incidents in `recommendation_pending`.
+- `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
+- `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
+- `GET /api/engine/status`: Engine heartbeat (last success, last error, consecutive failures, cycle counts) and the state of the Prometheus, Loki and LLM circuit breakers.
+- `GET /api/notifications/status`: Per-destination delivery counts, paused/active state, last success/failure times, the next scheduled quiet-window change (`pause_next_change`, with the earliest in `next_pause_change`), queue depth and worker state. It never returns endpoint URLs or credentials.
+- `GET /api/notifications/history`: The newest delivery outcomes (`?limit=20`, max 100; optional `destination=webhook|slack|pagerduty`, `result=delivered|failed|dropped`, and `since`/`until` dates in `YYYY-MM-DD` form) for the Settings log. Payloads and endpoint details are not stored.
+- `GET /api/notifications/history/export`: Download the filtered delivery log as CSV using the same `limit`, `destination`, `result`, `since`, and `until` parameters.
+- `POST /api/notifications/history/clear` (requires key): Clear the Settings delivery log. The audit trail is not affected.
+- `POST /api/notifications/resume-all` (requires key): Resume every configured destination and persist the change.
+- `POST /api/notifications/test` (requires key): Queue a synthetic test delivery to configured, unpaused destinations (`{"destination": "all"|"webhook"|"slack"|"pagerduty"}`). The generic webhook receives `notification.test`; PagerDuty receives a resolve for an unused test dedup key, never a trigger.
+- `POST /api/notifications/{destination}/pause` and `/resume` (require key): Stop or restart new deliveries to one destination at runtime. Already-queued events still drain, and the pause is persisted in SQLite so it survives a restart.
+- `POST /api/notifications/{destination}/windows` (requires key): Save `{"windows": "22:00-07:00,12:00-12:30"}` or reset with `{"reset": true}` the daily quiet windows for one destination. An empty list means no scheduled pause; saved hours apply immediately, persist in SQLite, and override `AEGIS_*_PAUSE_WINDOWS` until reset.
+- `GET /metrics`: The control plane's own Prometheus metrics (not part of the OpenAPI schema; Compose Prometheus scrapes it as job `control`): `aegis_engine_cycle_seconds` (histogram), `aegis_engine_cycle_failures_total{reason}`, `aegis_engine_up`, `aegis_engine_consecutive_failures`, `aegis_engine_last_success_age_seconds`, `aegis_incidents_open`, `aegis_remediation_executions_total{result}`, `aegis_notification_deliveries_total{destination,result}`, `aegis_backend_errors_total{backend}` and `aegis_breaker_open{backend}`.
+- `GET /api/catalog`: What Aegis watches: whether it runs the bundled demo, each catalog service and whether it has an automated fix, and the availability SLO.
+- `GET /api/metrics`: Current Prometheus snapshot of the catalog's metrics (the demo's checkout and inventory metrics by default), each with the matching signal's title, threshold and direction.
+- `GET /api/logs`: Recent structured JSON logs (`?service=checkout|inventory&limit=40`).
+- `GET /api/runbooks`: Available incident runbooks from `runbooks/`.
+
+The control plane rate-limits each client with two separate budgets per window (`AEGIS_RATE_LIMIT_WINDOW`, default 60 seconds): reads (`GET`) allow `AEGIS_RATE_LIMIT_MAX` requests (default 100) and mutations (`POST`) allow `AEGIS_RATE_LIMIT_MUTATION_MAX` (default 30), so a few tabs polling the API cannot block Approve or Execute. `/`, `/static/*`, `/healthz`, `/readyz` and `/metrics` are not counted. The window uses the monotonic clock.
+
+### Demo services (Checkout & Inventory)
+
+Each demo service also exposes its own application and admin endpoints:
+
+- `GET /healthz` — Service liveness check (no dependencies, always cheap).
+- `GET /readyz` — Readiness: `checks.dependency` reports whether the `DEPENDENCY_URL` service answers (`ok`/`unavailable`). A down dependency yields `status: degraded` but still HTTP 200.
+- `GET /metrics` — Prometheus metrics scrape target.
+- `GET /api/checkout` (Checkout: port 8080) — Process an order and call the inventory dependency.
+- `GET /api/inventory` (Inventory: port 8081) — Check inventory availability for the demo SKU.
+- `GET /admin/faults` (requires key) — View currently active faults on the service.
+- `POST /admin/faults` (requires key) — Direct fault injection (`fault`, `duration_seconds`, `intensity`).
+- `POST /admin/faults/clear` (requires key) — Clear active faults (`{"fault": "<fault_name>"}` or empty for all).
+- `POST /admin/scale` (requires key) — Set simulated replica gauge (`{"replicas": 1..3}`).

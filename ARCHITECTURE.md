@@ -93,6 +93,7 @@ flowchart TB
 | `POST` | `/api/incidents/{incident_id}/resolve` | Close an incident manually with a note | Yes |
 | `POST` | `/api/incidents/batch/approve` | Batch approve all | Yes |
 | `POST` | `/api/chaos` | Inject chaos fault | Yes (503 while no key is set) |
+| `GET` | `/api/catalog` | Services, SLO and mode (demo or catalog) the control room adapts to | Yes |
 | `GET` | `/api/metrics` | Metric snapshot | Yes |
 | `GET` | `/api/logs` | Recent logs | Yes |
 | `GET` | `/api/runbooks` | List runbooks | Yes |

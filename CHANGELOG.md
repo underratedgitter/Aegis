@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `GET /api/catalog`: the services, SLO and mode (demo or catalog) the control
+  room adapts to.
+- Metric snapshots carry the matching signal's title, threshold and direction.
+- Documentation in `docs/`: getting started, service catalog, configuration,
+  API, operations, remediation and notifications.
+
+### Changed
+
+- The control room follows the catalog. It lists the catalog's services, and a
+  service without an admin API shows its liveness signal (or "unknown"). The
+  SLO card names the catalog's SLO, metric cards show each signal's title and
+  threshold, and breaching values are coloured like their bars. Chaos lab
+  appears only in demo mode, and the wording no longer assumes the demo.
+- The default approver name is `operator` instead of `demo-operator`.
+- The README is a short landing page with screenshots; reference material
+  moved to `docs/` unchanged.
+
 ## [2.0.0] - 2026-11-30
 
 Aegis now watches your own services, not only the bundled demo, and locks down
