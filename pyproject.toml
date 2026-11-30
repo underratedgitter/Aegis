@@ -1,6 +1,6 @@
 [project]
 name = "aegis"
-version = "1.0.1"
+version = "2.0.0"
 description = "An evidence-first AI SRE copilot with human-approved, guardrailed remediation"
 readme = "README.md"
 license = "MIT"
@@ -9,7 +9,7 @@ authors = [{ name = "underratedgitter" }]
 keywords = ["sre", "incident-response", "observability", "prometheus", "runbooks", "ai"]
 requires-python = ">=3.11"
 classifiers = [
-  "Development Status :: 5 - Production/Stable",
+  "Development Status :: 4 - Beta",
   "Environment :: Web Environment",
   "Framework :: FastAPI",
   "Intended Audience :: System Administrators",
@@ -18,6 +18,8 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: System :: Monitoring",
 ]
 dependencies = [
