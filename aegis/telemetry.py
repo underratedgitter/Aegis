@@ -199,8 +199,10 @@ class Telemetry:
         `service` is only ever looked up in the catalog; it is never put into a query.
         """
         selectors = self.settings.catalog.log_selectors
-        if service is not None and service in selectors:
-            return self._loki_logs(service, selectors[service], limit)
+        # Continue with the catalog's own copy of the name: the caller's value is request input.
+        for name, selector in selectors.items():
+            if name == service:
+                return self._loki_logs(name, selector, limit)
         logs = self._file_logs(service, limit)
         if service is None:
             for name, selector in selectors.items():
