@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Published images are labelled `org.opencontainers.image.licenses=BUSL-1.1`.
+  The 2.2.0 image carries `NOASSERTION`, because the release workflow took the
+  label from GitHub's license detection; its bundled `LICENSE` file is correct.
+
 ## [2.2.0] - 2026-11-30
 
 The first release under the Business Source License 1.1.
