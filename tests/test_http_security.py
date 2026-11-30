@@ -308,7 +308,9 @@ class TestAuthLockout:
     def test_public_routes_stay_available_during_lockout(self, client, with_api_key):
         for _ in range(4):
             self._bad(client)
-        assert client.get("/api/incidents").status_code == 200
+        # /api reads need the key once one is set; probes and the UI shell never do.
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/").status_code == 200
 
     def test_no_lockout_in_demo_mode(self, client, monkeypatch):
         monkeypatch.setattr(control_plane, "API_KEY", "")

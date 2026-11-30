@@ -236,3 +236,68 @@ def test_settings_notification_controls_in_a_browser(tmp_path):
         receiver.shutdown()
         receiver.server_close()
         receiver_thread.join(timeout=5)
+
+
+def test_control_room_asks_for_the_key_and_drops_a_rejected_one(tmp_path):
+    chrome = chrome_executable()
+    if chrome is None:
+        pytest.skip("Chrome or Chromium is not installed")
+
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env.update(
+        {
+            "PORT": str(port),
+            "AEGIS_HOST": "127.0.0.1",
+            "AEGIS_DB_PATH": str(tmp_path / "aegis.db"),
+            "AEGIS_LOG_DIR": str(tmp_path / "logs"),
+            "AEGIS_RUNBOOK_DIR": str(ROOT / "runbooks"),
+            "AEGIS_API_KEY": "browser-test-key",
+            "AEGIS_WEBHOOK_URL": "",
+            "AEGIS_SLACK_WEBHOOK_URL": "",
+            "AEGIS_PAGERDUTY_ROUTING_KEY": "",
+            "AEGIS_BLIND_SECONDS": "0",
+            "PROMETHEUS_URL": "http://127.0.0.1:1",
+            "LOKI_URL": "http://127.0.0.1:1",
+            "CHECKOUT_URL": "http://127.0.0.1:1",
+            "INVENTORY_URL": "http://127.0.0.1:1",
+        }
+    )
+    env.pop("OPENAI_API_KEY", None)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "aegis.control_main"],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_for_health(base_url, process)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=True, args=["--no-sandbox"]
+            )
+            try:
+                # A stale key from an earlier session is rejected and dropped from the tab.
+                page = browser.new_page()
+                page.add_init_script("sessionStorage.setItem('aegis-api-key', 'stale-key')")
+                page.goto(f"{base_url}/#/incidents", wait_until="domcontentloaded")
+                expect(page.locator("#key-chip-text")).to_have_text("No key", timeout=10_000)
+
+                # The protected view offers to take the key, then renders with it.
+                page.get_by_role("button", name="Enter API key").first.click()
+                page.locator("#key-dialog-input").fill("browser-test-key")
+                page.locator("#key-dialog-input").press("Enter")
+                expect(page.locator("#key-chip-text")).to_have_text("Key set")
+                expect(page.get_by_text("Select an incident")).to_be_visible(timeout=10_000)
+                expect(page.locator(".state-locked")).to_have_count(0)
+            finally:
+                browser.close()
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)

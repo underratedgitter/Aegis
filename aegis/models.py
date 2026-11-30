@@ -53,8 +53,6 @@ class InvestigationMode(StrEnum):
 # Incident vocabulary shared by detection (which raises these) and remediation (which refuses them).
 # Root cause under which prolonged telemetry blindness is recorded.
 BLIND_ROOT = "telemetry:blind"
-# The rule whose reading says whether the checkout target answers scrapes at all.
-LIVENESS_RULE = "checkout_down"
 
 
 class RemediationAction(StrEnum):
@@ -72,7 +70,8 @@ class Evidence(BaseModel):
 
 class Recommendation(BaseModel):
     action: RemediationAction
-    target: str = Field(pattern="^(checkout|inventory)$")
+    # A catalog service name; the executor checks it against the catalog before acting.
+    target: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")
     parameters: dict[str, Any] = Field(default_factory=dict)
     reason: str = ""
 

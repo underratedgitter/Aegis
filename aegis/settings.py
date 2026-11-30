@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from aegis.catalog import Catalog, CatalogError, demo_catalog, load_catalog
 from aegis.models import RemediationAction
 
 MAX_PORT = 65535
@@ -187,9 +188,11 @@ class Settings:
     # Loki
     loki_url: str = _env("LOKI_URL", "http://localhost:3100")
 
-    # Service URLs
+    # Service URLs (the bundled demo's admin APIs)
     checkout_url: str = _env("CHECKOUT_URL", "http://localhost:8080")
     inventory_url: str = _env("INVENTORY_URL", "http://localhost:8081")
+    # The services Aegis watches; empty means the bundled checkout/inventory demo.
+    catalog_path: str = _env("AEGIS_CATALOG_PATH", "")
 
     # Listener
     port: int = _env_int("PORT", 8000)
@@ -385,6 +388,7 @@ class Settings:
             problems.append(
                 f"AEGIS_REMEDIATION_DRY_RUN must be true or false, got {self.remediation_dry_run!r}"
             )
+        problems.extend(self._load_catalog())
         problems.extend(self._allowed_actions_problems())
         for origin in self.cors_origins:
             problem = _origin_problem(origin)
@@ -427,19 +431,59 @@ class Settings:
             ]
         return []
 
+    def _load_catalog(self) -> list[str]:
+        """Build the catalog; a broken catalog file is reported, never silently replaced."""
+        if self.catalog_path:
+            try:
+                catalog = load_catalog(self.catalog_path)
+            except CatalogError as exc:
+                return [f"AEGIS_CATALOG_PATH {exc}"]
+        else:
+            try:
+                catalog = demo_catalog(
+                    self.checkout_url,
+                    self.inventory_url,
+                    slo_target=self.slo_target,
+                    slo_burn_window=self.slo_burn_window,
+                    slo_burn_threshold=self.slo_burn_threshold,
+                )
+            except (ValueError, TypeError):
+                # The URL or SLO values are invalid, and their own checks already say so.
+                return []
+        # Not a dataclass field: it is derived, so replace() and equality ignore it.
+        object.__setattr__(self, "_catalog", catalog)
+        return []
+
+    @property
+    def catalog(self) -> Catalog:
+        """The services, signals and causes Aegis works with."""
+        catalog: Catalog | None = getattr(self, "_catalog", None)
+        if catalog is None:  # only reachable on an instance that failed validation
+            raise SettingsError("Settings were not validated; there is no catalog")
+        return catalog
+
+    @property
+    def _default_allowlist(self) -> bool:
+        """Whether no allowlist was configured, so every catalog service may be acted on."""
+        return self.remediation_allowed_actions_raw == DEFAULT_REMEDIATION_ALLOWED
+
     def _allowed_actions_problems(self) -> list[str]:
+        catalog: Catalog | None = getattr(self, "_catalog", None)
+        if catalog is None or self._default_allowlist:
+            return []
         entries = [item.strip() for item in self.remediation_allowed_actions_raw.split(",") if item.strip()]
         if not entries:
             return ["AEGIS_REMEDIATION_ALLOWED_ACTIONS must list at least one target:action pair"]
         actions = {action.value for action in RemediationAction}
+        targets = set(catalog.remediation_targets)
         problems = []
         for entry in entries:
             target, _, action = entry.partition(":")
-            if target not in REMEDIATION_TARGETS or action not in actions:
+            if target not in targets or action not in actions:
                 problems.append(
                     f"AEGIS_REMEDIATION_ALLOWED_ACTIONS entry {entry!r} must be "
-                    f"target:action with target in {sorted(REMEDIATION_TARGETS)} and "
-                    f"action in {sorted(actions)}"
+                    f"target:action with target in {sorted(targets)} (catalog services "
+                    f"with an admin_url) and action in {sorted(actions)}"
                 )
         return problems
 
@@ -486,6 +530,12 @@ class Settings:
     @property
     def remediation_allowed_actions(self) -> frozenset[tuple[str, str]]:
         """The (target, action) pairs the executor may run."""
+        if self._default_allowlist:
+            return frozenset(
+                (target, action.value)
+                for target in self.catalog.remediation_targets
+                for action in RemediationAction
+            )
         pairs = (
             item.strip().partition(":")
             for item in self.remediation_allowed_actions_raw.split(",")

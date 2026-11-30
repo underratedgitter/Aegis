@@ -189,19 +189,19 @@ def _warn_if_unauthenticated() -> None:
     """Make demo mode impossible to miss in the logs of a real deployment."""
     if not API_KEY:
         logger.warning(
-            "SECURITY WARNING: AEGIS_API_KEY is not set. Approve, execute, investigate, "
-            "run-once and audit endpoints are open to anyone who can reach this port, and "
+            "SECURITY WARNING: AEGIS_API_KEY is not set. Every /api endpoint (incidents, logs, "
+            "metrics, approve, execute, audit) is open to anyone who can reach this port, and "
             "fault injection is disabled. Set AEGIS_API_KEY before exposing Aegis beyond localhost."
         )
 
 
 def verify_api_key(request: Request) -> None:
     """
-    Guard state-changing endpoints with a bearer token.
+    Guard every /api endpoint with a bearer token.
 
     When AEGIS_API_KEY is unset the check is a no-op, which keeps the local demo
-    runnable with no configuration. When it is set, every route that mutates
-    incident state or injects chaos requires it. A client that keeps presenting
+    runnable with no configuration. When it is set, every /api route requires it:
+    reads expose incident history, logs and metrics, and writes change state. A client that keeps presenting
     wrong tokens is locked out with 429 for the rest of the failure window.
     """
     if not API_KEY:
@@ -224,6 +224,8 @@ def verify_api_key(request: Request) -> None:
 
 # Applied to every route that changes state or triggers an action.
 PROTECTED = [Depends(_bind_audit_origin), Depends(verify_api_key)]
+# Applied to every other /api read: incidents, logs and metrics are customer data.
+READ = [Depends(verify_api_key)]
 
 
 # ─── App Setup ────────────────────────────────────────────────────────────────
@@ -358,19 +360,19 @@ def readyz() -> ReadyResponse | JSONResponse:
     return body
 
 
-@app.get("/api/engine/status", response_model=EngineStatus)
+@app.get("/api/engine/status", response_model=EngineStatus, dependencies=READ)
 def engine_status() -> EngineStatus:
     """Engine heartbeat (last success, last error, consecutive failures) and backend breakers."""
     return engine.status()
 
 
-@app.get("/api/notifications/status")
+@app.get("/api/notifications/status", dependencies=READ)
 def notifications_status() -> dict[str, Any]:
     """Per-destination delivery health without exposing endpoint URLs or credentials."""
     return notifier.status()
 
 
-@app.get("/api/notifications/history")
+@app.get("/api/notifications/history", dependencies=READ)
 def notifications_history(
     limit: int = Query(20, ge=1, le=100),
     destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
@@ -390,7 +392,7 @@ def notifications_history(
     }
 
 
-@app.get("/api/notifications/history/export")
+@app.get("/api/notifications/history/export", dependencies=READ)
 def export_notifications_history(
     limit: int = Query(100, ge=1, le=100),
     destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
@@ -514,7 +516,7 @@ def prometheus_metrics() -> Response:
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
-@app.get("/api/overview", response_model=OverviewResponse)
+@app.get("/api/overview", response_model=OverviewResponse, dependencies=READ)
 def overview() -> OverviewResponse:
     recent, _ = store.query_incidents(limit=12)
     counts = store.incident_status_counts()
@@ -526,8 +528,8 @@ def overview() -> OverviewResponse:
         mttr_seconds=round(mean(durations), 2) if durations else None,
         resolved_incidents=len(durations),
         agent_assisted_rate=round(store.investigated_count() / total, 2) if total else None,
-        slos=[telemetry.slo_snapshot().model_dump()],
-        services=[_service_status("checkout", settings.checkout_url), _service_status("inventory", settings.inventory_url)],
+        slos=[slo.model_dump()] if (slo := telemetry.slo_snapshot()) else [],
+        services=[_service_status(name, url) for name, url in settings.catalog.remediation_targets.items()],
         telemetry={"prometheus": _prometheus_status(), "loki": telemetry.loki_status()},
     )
 
@@ -536,7 +538,7 @@ def overview() -> OverviewResponse:
 
 CSV_CHUNK_BYTES = 64 * 1024
 
-@app.get("/api/incidents")
+@app.get("/api/incidents", dependencies=READ)
 def list_incidents(page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200), status: str | None = Query(None, max_length=64), severity: str | None = Query(None, max_length=64), search: str | None = Query(None, max_length=200)) -> dict[str, Any]:
     """One page of incident summaries (no evidence history); GET /api/incidents/{id} has the rest."""
     incidents, total = store.query_incidents(
@@ -545,7 +547,7 @@ def list_incidents(page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=2
     return {"incidents": incidents, "pagination": {"page": page, "limit": limit, "total": total, "pages": (total + limit - 1) // limit}}
 
 
-@app.get("/api/incidents/export")
+@app.get("/api/incidents/export", dependencies=READ)
 def export_incidents(
     export_format: str = Query("json", alias="format", pattern="^(json|csv)$"),
 ) -> Any:
@@ -577,7 +579,7 @@ def batch_approve(request: ApprovalRequest) -> dict[str, Any]:
     return {"approved": approved, "count": len(approved)}
 
 
-@app.get("/api/incidents/{incident_id}")
+@app.get("/api/incidents/{incident_id}", dependencies=READ)
 def get_incident(
     incident_id: str,
     events_limit: int = Query(DEFAULT_EVENT_LIMIT, ge=1, le=1000),
@@ -587,7 +589,7 @@ def get_incident(
     return _incident_with_events(incident_id, events_limit, events_before)
 
 
-@app.get("/api/incidents/{incident_id}/postmortem")
+@app.get("/api/incidents/{incident_id}/postmortem", dependencies=READ)
 def postmortem(incident_id: str) -> Response:
     """Download a Markdown postmortem for a resolved or closed incident."""
     incident = store.get_incident(incident_id)
@@ -636,7 +638,7 @@ def approve(incident_id: str, request: ApprovalRequest) -> ApprovalResponse:
         raise HTTPException(status_code=404, detail="Incident not found")
     if incident["status"] != "recommendation_pending":
         raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
-    if reason := no_remediation_reason(incident):
+    if reason := no_remediation_reason(incident, settings.catalog):
         raise HTTPException(status_code=409, detail=reason)
     recommendation = incident["data"].get("recommendation") or {}
     try:
@@ -753,7 +755,9 @@ def chaos(request: ChaosRequest) -> ChaosResponse:
             status_code=503,
             detail="Fault injection disabled: set AEGIS_API_KEY.",
         )
-    target = {"checkout": settings.checkout_url, "inventory": settings.inventory_url}[request.service]
+    target = settings.catalog.remediation_targets.get(request.service)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"{request.service} is not in the service catalog")
     try:
         response = httpx.post(
             f"{target.rstrip('/')}/admin/faults",
@@ -768,17 +772,17 @@ def chaos(request: ChaosRequest) -> ChaosResponse:
         raise HTTPException(status_code=502, detail=f"Demo service unavailable: {error_summary(exc)}") from exc
 
 
-@app.get("/api/metrics")
+@app.get("/api/metrics", dependencies=READ)
 def metrics() -> list[MetricSnapshot]:
     return telemetry.metric_snapshot()
 
 
-@app.get("/api/logs")
+@app.get("/api/logs", dependencies=READ)
 def logs(service: str | None = Query(None, max_length=64), limit: int = 40) -> list[dict[str, Any]]:
     return telemetry.recent_logs(service, max(1, min(limit, 200)))
 
 
-@app.get("/api/runbooks")
+@app.get("/api/runbooks", dependencies=READ)
 def runbooks() -> list[Runbook]:
     directory = Path(settings.runbook_dir)
     return [Runbook(slug=path.stem, title=path.stem.replace("-", " ").title()) for path in sorted(directory.glob("*.md"))]

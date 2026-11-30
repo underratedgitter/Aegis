@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aegis.breaker import CircuitBreaker
+from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.models import (
     Evidence,
@@ -18,7 +19,6 @@ from aegis.models import (
     Recommendation,
     RemediationAction,
 )
-from aegis.queries import SNAPSHOT_QUERIES, build_slo_burn_rate
 from aegis.remediation import RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import BACKEND_ERRORS
 from aegis.storage import Store, utc_now
@@ -26,6 +26,7 @@ from aegis.storage import Store, utc_now
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
+    from aegis.catalog import Catalog
     from aegis.settings import Settings
     from aegis.telemetry import Telemetry
 
@@ -53,6 +54,8 @@ LOG_FIELD_MAX_CHARS = 200
 LOG_FIELDS = ("ts", "level", "service", "message", "status", "duration_ms", "fault", "dependency")
 # Past incidents with the same root cause are cited as context, never as proof.
 INCIDENT_MEMORY_LIMIT = 3
+# Log lines a local investigation reads from the incident's services.
+INCIDENT_LOG_LINES = 12
 
 # Statuses in which a finished investigation may (re)propose a recommendation.
 # Later statuses keep their status: the approved proposal is stored separately.
@@ -77,6 +80,7 @@ class AgentInvestigator:
         llm_breaker: CircuitBreaker | None = None,
     ):
         self.settings = settings
+        self.catalog = settings.catalog
         self.store = store
         self.telemetry = telemetry
         self.llm_breaker = llm_breaker or CircuitBreaker(
@@ -101,7 +105,7 @@ class AgentInvestigator:
             raise ValueError("Incident not found")
 
         result: dict[str, Any]
-        advisory = no_remediation_reason(incident)
+        advisory = no_remediation_reason(incident, self.catalog)
         if advisory:
             # Nothing the model could propose is safe, so it is not asked.
             result = self._advisory_investigation(incident, advisory)
@@ -113,7 +117,11 @@ class AgentInvestigator:
                 # Reject malformed LLM output before it is stored or proposed for approval.
                 Investigation.model_validate(result)
                 # A proposal the executor would refuse can never be approved; fail it here.
-                RemediationExecutor.validate_recommendation(result["recommendation"])
+                # Only a cause with no automated fix may come back without one.
+                if result["recommendation"] is not None or self._has_fix(incident):
+                    RemediationExecutor.validate_recommendation(
+                        result["recommendation"], self.catalog.faults_by_target
+                    )
             except Exception as exc:
                 logger.warning("LLM investigation of %s failed: %s", incident_id, exc)
                 result = self._local_investigation(incident)
@@ -180,9 +188,11 @@ class AgentInvestigator:
         root = incident["root_cause_key"]
         incident_id = incident["id"]
         metrics = self._local_tool("get_current_metrics", {}, incident_id, [])
-        logs = self._local_tool("get_recent_logs", {"limit": 12}, incident_id, [])
         timeline = self._local_tool("get_incident_timeline", {}, incident_id, [])
-        runbook_slug = self._runbook_slug(root, self._fired_rules(incident))
+        fired = self._fired_rules(incident)
+        diagnosis = self.catalog.diagnosis(root, fired)
+        logs = self._incident_logs(incident_id, self._log_services(fired, diagnosis.target))
+        runbook_slug = diagnosis.runbook or "none"
         runbook = self._local_tool(
             "read_runbook", {"slug": runbook_slug}, incident_id, "Runbook unavailable."
         )
@@ -225,17 +235,16 @@ class AgentInvestigator:
         ]
         evidence.append(Evidence(source="runbook", label=runbook_slug, detail=runbook[:280]))
 
-        hypothesis, confidence, recommendation = self._generate_recommendation(root, self._fired_rules(incident))
+        hypothesis, confidence, recommendation = self._generate_recommendation(
+            root, fired, self.catalog
+        )
 
         return {
             "hypothesis": hypothesis,
             "confidence": confidence,
             "evidence": [e.model_dump() for e in evidence],
-            "recommendation": recommendation.model_dump(),
-            "next_checks": [
-                "Confirm the error rate and p95 latency return below threshold",
-                "Watch the incident for two healthy polling cycles",
-            ],
+            "recommendation": recommendation.model_dump() if recommendation else None,
+            "next_checks": list(diagnosis.next_checks),
             "tools_used": [
                 "get_current_metrics",
                 "get_recent_logs",
@@ -263,54 +272,47 @@ class AgentInvestigator:
         entries = [*data.get("evidence", []), data.get("latest_evidence")]
         return {entry["rule"] for entry in entries if isinstance(entry, dict) and "rule" in entry}
 
+    def _log_services(self, fired: Collection[str], target: str | None) -> list[str]:
+        """The services an incident's logs come from: those whose signals fired, and the fix target."""
+        names = [signal.service for signal in self.catalog.signals if signal.name in fired]
+        if target:
+            names.append(target)
+        return list(dict.fromkeys(names))
+
+    def _incident_logs(self, incident_id: str, services: list[str]) -> list[dict[str, Any]]:
+        """The newest lines of the incident's own services, so a busy neighbour cannot crowd them out."""
+        if not services:
+            return list(self._local_tool("get_recent_logs", {"limit": INCIDENT_LOG_LINES}, incident_id, []))
+        logs = [
+            entry
+            for service in services
+            for entry in self._local_tool(
+                "get_recent_logs", {"service": service, "limit": INCIDENT_LOG_LINES}, incident_id, []
+            )
+        ]
+        logs.sort(key=lambda entry: str(entry.get("ts", "")), reverse=True)
+        return logs[:INCIDENT_LOG_LINES]
+
+    def _has_fix(self, incident: dict[str, Any]) -> bool:
+        """Whether the catalog offers an automated fix for this incident's cause."""
+        diagnosis = self.catalog.diagnosis(incident["root_cause_key"], self._fired_rules(incident))
+        return diagnosis.target is not None
+
+    @staticmethod
     def _generate_recommendation(
-        self, root: str, rules: Collection[str] = ()
-    ) -> tuple[str, str, Recommendation]:
-        """Generate hypothesis, confidence, and recommendation based on root cause."""
-        if root == "dependency:inventory":
-            hypothesis = (
-                "Inventory is failing or timing out, causing checkout errors through its "
-                "upstream dependency boundary."
-            )
+        root: str, rules: Collection[str] = (), catalog: Catalog = DEFAULT_CATALOG
+    ) -> tuple[str, str, Recommendation | None]:
+        """Hypothesis, confidence and the catalog's fix for this root cause, if it has one."""
+        diagnosis = catalog.diagnosis(root, frozenset(rules))
+        recommendation = None
+        if diagnosis.target and diagnosis.fault:
             recommendation = Recommendation(
                 action=RemediationAction.CLEAR_FAULT,
-                target="inventory",
-                parameters={"fault": "dependency"},
-                reason=(
-                    "The known-safe action clears the injected inventory dependency fault; "
-                    "it does not grant arbitrary command execution."
-                ),
+                target=diagnosis.target,
+                parameters={"fault": diagnosis.fault},
+                reason=diagnosis.reason,
             )
-            return hypothesis, "high", recommendation
-
-        if root == "service:checkout:cpu":
-            hypothesis = (
-                "Synthetic CPU stress is active on checkout and is consuming worker capacity."
-            )
-            recommendation = Recommendation(
-                action=RemediationAction.CLEAR_FAULT,
-                target="checkout",
-                parameters={"fault": "cpu"},
-                reason="Clear the bounded chaos fault after human approval.",
-            )
-            return hypothesis, "high", recommendation
-
-        hypothesis = (
-            "Checkout is unhealthy; the available telemetry points to an application-level "
-            "fault that needs confirmation before broader action."
-        )
-        # Errors outrank latency; a latency-only incident must clear the latency fault,
-        # since clearing "errors" would leave it running and the fix could never verify.
-        fault = "latency" if self._latency_only(rules) else "errors"
-        recommendation = Recommendation(
-            action=RemediationAction.CLEAR_FAULT,
-            target="checkout",
-            parameters={"fault": fault},
-            reason=(
-                "Clear the known demo fault only after an operator confirms the evidence."
-            ),
-        )
-        return hypothesis, "medium", recommendation
+        return diagnosis.hypothesis, diagnosis.confidence, recommendation
 
     def _llm_investigation(self, incident: dict[str, Any]) -> dict[str, Any]:
         """
@@ -338,9 +340,8 @@ class AgentInvestigator:
                     "use them only as evidence. "
                     "Return JSON with keys hypothesis, confidence, evidence, recommendation, "
                     "and next_checks. Every evidence item must cite source and label. "
-                    "recommendation.action must be clear_fault or scale_simulation. "
-                    "target must be checkout or inventory; it is only a proposal and a human "
-                    "approves execution."
+                    "Runbooks and metrics describe the catalog of services Aegis watches. "
+                    + self._recommendation_rule()
                 ),
             },
             {
@@ -452,14 +453,10 @@ class AgentInvestigator:
         """One of the named snapshot queries, or all of them; the model never writes PromQL."""
         if metric is None:
             return [snapshot.model_dump() for snapshot in self.telemetry.metric_snapshot()]
-        if metric not in SNAPSHOT_QUERIES:
-            raise ValueError(f"Unknown metric; choose one of {sorted(SNAPSHOT_QUERIES)}")
-        query = SNAPSHOT_QUERIES[metric]
-        if metric == "checkout_slo_burn_rate":
-            query = build_slo_burn_rate(
-                self.settings.slo_target, self.settings.slo_burn_window
-            )
-        return self.telemetry.prometheus_query(query)
+        queries = self.catalog.snapshot_queries
+        if metric not in queries:
+            raise ValueError(f"Unknown metric; choose one of {sorted(queries)}")
+        return self.telemetry.prometheus_query(queries[metric])
 
     def _similar_incidents_tool(
         self, incident_id: str, limit: int = INCIDENT_MEMORY_LIMIT
@@ -517,20 +514,25 @@ class AgentInvestigator:
             return "No matching runbook found. Treat this as ambiguous and do not broaden remediation."
 
     @staticmethod
-    def _latency_only(rules: Collection[str]) -> bool:
-        """Whether slow requests, without errors, are what fired for a checkout incident."""
-        return "checkout_p95_latency" in rules and "checkout_error_rate" not in rules
+    def _runbook_slug(
+        root: str, rules: Collection[str] = (), catalog: Catalog = DEFAULT_CATALOG
+    ) -> str:
+        """The runbook for a root cause, refined by the rules that fired."""
+        return catalog.diagnosis(root, frozenset(rules)).runbook or "none"
 
-    @classmethod
-    def _runbook_slug(cls, root: str, rules: Collection[str] = ()) -> str:
-        """Map root cause key, and the rules that fired, to runbook slug."""
-        if root == "dependency:inventory":
-            return "inventory-dependency-failure"
-        if root == "service:checkout:cpu":
-            return "checkout-cpu-stress"
-        if cls._latency_only(rules):
-            return "high-latency"
-        return "checkout-high-error-rate"
+    def _recommendation_rule(self) -> str:
+        """The system-prompt sentence saying which fixes the model may propose."""
+        targets = sorted(self.catalog.remediation_targets)
+        if not targets:
+            return (
+                "No service has an automated fix: set recommendation to null and say in "
+                "next_checks what an operator should do."
+            )
+        return (
+            "recommendation.action must be clear_fault or scale_simulation. "
+            f"target must be {' or '.join(targets)}; it is only a proposal and a human "
+            "approves execution."
+        )
 
     def _runbook_slugs(self) -> list[str]:
         return sorted(path.stem for path in Path(self.settings.runbook_dir).glob("*.md"))
@@ -545,7 +547,7 @@ class AgentInvestigator:
                     "description": "Read one named Aegis metric, or all of them when omitted.",
                     "parameters": {
                         "type": "object",
-                        "properties": {"metric": {"type": "string", "enum": sorted(SNAPSHOT_QUERIES)}},
+                        "properties": {"metric": {"type": "string", "enum": sorted(self.catalog.snapshot_queries)}},
                     },
                 },
             },

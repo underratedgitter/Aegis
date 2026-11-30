@@ -27,6 +27,7 @@ It is deliberately runnable without an API key. Local fallback mode performs the
 
 - [What Aegis demonstrates](#what-aegis-demonstrates)
 - [Run Aegis](#run-aegis)
+- [Watch your own services](#watch-your-own-services)
 - [Demo workflow](#demo-workflow-at-a-glance)
 - [Architecture](#architecture)
 - [Useful API calls](#useful-api-calls)
@@ -138,6 +139,35 @@ OPENAI_MODEL=gpt-4.1-mini
 
 The key is only used by the control-plane investigator. The agent still has the same narrow read tools and the same remediation approval gate.
 
+## Watch your own services
+
+By default Aegis watches its bundled checkout/inventory demo. To point it at your own services, describe them in a TOML **service catalog** and set `AEGIS_CATALOG_PATH`. [`examples/payments-catalog.toml`](examples/payments-catalog.toml) is a complete, commented example.
+
+```bash
+AEGIS_CATALOG_PATH=examples/payments-catalog.toml \
+PROMETHEUS_URL=http://prometheus.internal:9090 \
+AEGIS_RUNBOOK_DIR=./my-runbooks \
+.venv/bin/python -m aegis.control_main
+```
+
+A catalog has three tables:
+
+| Table | Purpose |
+|---|---|
+| `[[services]]` | A service Aegis watches. `logs` is a LogQL stream selector such as `{job="payments"}`: investigations and the Telemetry view read that service's recent lines (last hour) from Loki at `LOKI_URL`; JSON lines keep their fields, other lines become the message. Without `logs`, Aegis reads `<name>.jsonl` from `AEGIS_LOG_DIR`, as the demo does. `liveness` (required for a service that owns signals) names the signal saying it answers scrapes; while that signal says it is up, an empty query result means "no traffic" and is healthy, otherwise it is missing data and counts towards the telemetry-blind incident. `admin_url` and `faults` are optional: set them only for a service that implements the Aegis admin API (`GET /healthz`, `POST /admin/faults/clear`, `POST /admin/scale`). |
+| `[[signals]]` | A PromQL query with a `threshold`, `severity` and `direction` (`gt` or `lt`). When it breaches for `AEGIS_DETECTION_CYCLES` cycles it opens an incident under its `cause`. Optional `runbook` and `fault` refine the investigation when this signal fired. |
+| `[[causes]]` | A root-cause key that incidents correlate on, with the `hypothesis`, `confidence` and `runbook` the investigator starts from. `absorbs` and `via` file a service's symptoms under a dependency while the dependency's signal breaches, so one fault opens one incident. `target` and `fault` name the automated fix; without them the cause is advisory. |
+
+Optional `[metrics]` (named queries for the metric panel and the investigator; defaults to every non-liveness signal) and `[slo]` (`name`, `requests_query`, `errors_query`) complete it.
+
+The catalog is validated at startup: an unknown service, cause or signal, a duplicate name, a fault the target does not list, or a non-HTTP `admin_url` stops Aegis with a message naming the problem. With a catalog, `AEGIS_REMEDIATION_ALLOWED_ACTIONS` left at its default allows every catalog service that has an `admin_url`; an explicit value may only name those services.
+
+An investigation reads the newest lines of the incident's own services (those whose signals fired, plus the fix target), so a busy neighbour cannot crowd them out. Aegis sends no credentials to Prometheus or Loki, so for now both must accept unauthenticated queries from Aegis. A multi-tenant Loki that needs `X-Scope-OrgID`, or a hosted backend with basic auth, will refuse them, and the Telemetry view then shows no log lines (a warning is logged).
+
+In Docker Compose or Kubernetes, mount the catalog file and your runbooks into the control-plane container (for example at `/config/catalog.toml` and `/config/runbooks`) and set `AEGIS_CATALOG_PATH` and `AEGIS_RUNBOOK_DIR` to those paths. Compose passes `AEGIS_CATALOG_PATH` through from your environment.
+
+Services without an `admin_url` get detection, correlation, investigation, runbooks, notifications and postmortems, and no automated fix: their incidents stay `open` for an operator. When a service does have an `admin_url`, Aegis sends it `AEGIS_API_KEY` as a bearer token, just as it does to the demo services. Only configure admin URLs you control.
+
 ## Architecture
 
 ```text
@@ -174,7 +204,7 @@ The dashboard is the best place to watch the workflow, while Grafana provides th
 
 ## Useful API calls
 
-Read endpoints are open. State-changing endpoints (`POST` routes and `GET /api/audit`) require `Authorization: Bearer $AEGIS_API_KEY` whenever a key is configured; the examples below assume the key is exported as in [Run Aegis](#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
+Every `/api` endpoint, reads included, requires `Authorization: Bearer $AEGIS_API_KEY` whenever a key is configured, because incidents, logs and metrics are customer data. The UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open; the control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
 
 ### Control plane
 
@@ -244,7 +274,7 @@ The control plane rate-limits each client with two separate budgets per window (
 - **Security headers:** every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a restrictive `Permissions-Policy`, and a `Content-Security-Policy` (`default-src 'self'`, no external origins, inline handlers only via `script-src-attr`; `/docs` and `/redoc` get a relaxed policy so Swagger UI can load from jsDelivr; the demo services send `default-src 'none'`). `Strict-Transport-Security` is added when the request arrived over HTTPS, so terminate TLS in front of Aegis for anything beyond localhost.
 - **Host header:** requests whose `Host` is not allowed get `400`, which stops a DNS-rebinding page from reading the API under its own hostname. Allowed by default: `localhost`, `127.0.0.1` and the Compose service names `control`, `checkout` and `inventory` (any port). Set `AEGIS_ALLOWED_HOSTS` to a comma-separated list of extra bare hostnames (`ops.example.com`, or `*.example.com`) when you reach Aegis by another name or bind it with `AEGIS_BIND_ADDR` to a LAN address; a bare `*`, a scheme, a port or a path is rejected at startup. IPv6 literals are not supported. Compose passes the variable to all three Aegis containers.
 - **CORS:** disabled by default, so browsers only allow same-origin use (the bundled control room needs nothing). To let another web origin call the API, set `AEGIS_CORS_ORIGINS` to a comma-separated list of origins such as `https://ops.example.com,http://localhost:3000`. Wildcards and paths are rejected, credentials are never allowed, and only `GET`/`POST` with the `Authorization`, `Content-Type` and `X-Request-Id` headers are permitted.
-- **Startup checks:** invalid configuration (a non-integer or out-of-range number, a malformed URL or port, a bad CORS origin) stops the process at startup with a message listing every problem, instead of silently falling back to a default. When `AEGIS_API_KEY` is unset the demo still runs, but a `SECURITY WARNING` is logged on every start: approve, execute, investigate and audit routes are then open to anyone who can reach the port. Always set a key for a shared or production deployment.
+- **Startup checks:** invalid configuration (a non-integer or out-of-range number, a malformed URL or port, a bad CORS origin) stops the process at startup with a message listing every problem, instead of silently falling back to a default. When `AEGIS_API_KEY` is unset the demo still runs, but a `SECURITY WARNING` is logged on every start: every `/api` route, reads and writes, is then open to anyone who can reach the port. Always set a key for a shared or production deployment.
 
 ### Demo services (Checkout & Inventory)
 
@@ -428,7 +458,7 @@ Executing a fix is the one place Aegis changes state, so it is guarded in layers
 - **Retries and timeouts.** The admin call is retried up to `AEGIS_REMEDIATION_MAX_ATTEMPTS` times (default 3, at most 10) with exponential backoff starting at `AEGIS_REMEDIATION_BACKOFF_MS` (default 500, capped at 10 s) for connection errors, timeouts and HTTP 5xx. A 4xx rejection is never retried. This is safe because both actions are declarative on the service (clear this fault, scale to N). The read timeout is `AEGIS_REMEDIATION_TIMEOUT_SECONDS` (default 5).
 - **Two different failures.** If the service never accepted the action the response is HTTP 502, the incident returns to `approved`, and the audit entry (`execute_failed`) lists every attempt and whether the action may have been applied. If the action succeeded but the problem persists, the response was HTTP 200 and the verification below escalates it.
 - **Verification.** After a successful action Aegis re-reads the alert rules that fired for the incident every `AEGIS_REMEDIATION_VERIFY_INTERVAL` seconds (default 5) for up to `AEGIS_REMEDIATION_VERIFY_SECONDS` (default 180, longer than the 2 m rate windows in the alert queries; `0` turns verification off). When every signal has been below its threshold for `AEGIS_RESOLUTION_CYCLES` consecutive checks the remediation is `verified` (`remediation_verified` event). If the window ends with the signal still firing (`failed`) or unreadable (`unverified`), the incident is raised to `critical` and gets a `remediation_escalated` event. The incident status stays `open` throughout, so it auto-resolves as usual when the signal clears and can be re-investigated; the outcome lives in `data.remediation.verification` and is shown as a badge in the UI. A restart resumes verifications that were still running.
-- **Guardrails.** `AEGIS_REMEDIATION_ALLOWED_ACTIONS` (default all four of `checkout:clear_fault,checkout:scale_simulation,inventory:clear_fault,inventory:scale_simulation`) is a per-target action allowlist, enforced at approval and again at execution; faults are additionally limited per target and scale is an integer from 1 to 3 (booleans and fractions are rejected). At most one execution may be in flight per target, and at most `AEGIS_REMEDIATION_MAX_PER_WINDOW` (default 5) executions per target per `AEGIS_REMEDIATION_WINDOW_SECONDS` (default 300) are allowed; beyond that Execute returns HTTP 429 with `Retry-After`. Attempts known not to have been applied do not count towards the limit.
+- **Guardrails.** `AEGIS_REMEDIATION_ALLOWED_ACTIONS` (default all four of `checkout:clear_fault,checkout:scale_simulation,inventory:clear_fault,inventory:scale_simulation`, or with a [service catalog](#watch-your-own-services) every catalog service that has an `admin_url`) is a per-target action allowlist, enforced at approval and again at execution; faults are additionally limited per target and scale is an integer from 1 to 3 (booleans and fractions are rejected). At most one execution may be in flight per target, and at most `AEGIS_REMEDIATION_MAX_PER_WINDOW` (default 5) executions per target per `AEGIS_REMEDIATION_WINDOW_SECONDS` (default 300) are allowed; beyond that Execute returns HTTP 429 with `Retry-After`. Attempts known not to have been applied do not count towards the limit.
 - **Dry run.** With `AEGIS_REMEDIATION_DRY_RUN=true` Execute runs every check, records a `remediation_dry_run` event and returns `status: dry_run` with the endpoint and payload it would have called; nothing is sent and the incident stays `approved`.
 - **Audit trail.** Every Execute outcome is an entry in `GET /api/audit` with the incident, approver, action, target, idempotency key and attempts: `execute`, `execute_replayed`, `execute_failed`, `execute_refused` (with a `reason`), `execute_dry_run`, plus `remediation_verified` and `remediation_escalated`. Manual `investigate`, `engine_run_once`, `approve`, `batch_approve` and `chaos_inject` calls are audited too. The audit log is the `audit_log` table in the database: entries survive restarts, are never pruned by retention and are never capped, and each one carries the caller's `client_ip` and `request_id` (the `X-Request-Id` header, or the one Aegis generated) when the entry was written while handling a request; entries written by background verification have neither. If the database refuses an audit write the error is logged and the request still completes, because the action has already happened.
 
@@ -542,7 +572,7 @@ docker compose start control
 ## Safety model and design decisions
 
 1. The agent is a copilot, not a captain. Recommendations are auditable proposals; execution requires a named approver and a second API call.
-2. Correlation is explicit. Alert rules provide a root-cause key, and dependency evidence can rewrite checkout symptoms to `dependency:inventory`.
+2. Correlation is explicit. Each signal names a root-cause key in the service catalog, and dependency evidence can rewrite a service's symptoms to its dependency (checkout symptoms to `dependency:inventory` in the demo).
 3. Evidence is first-class. Every investigation stores the metrics query/value, log observations, runbook excerpt, and tool names used.
 4. The fallback investigator is intentional. A demo should work in a clean environment, while the LLM path is a replaceable reasoning layer rather than a hidden dependency.
 5. The chaos surface is bounded. It can stress only this demo's own process and service state; there is no arbitrary command or infrastructure mutation API.

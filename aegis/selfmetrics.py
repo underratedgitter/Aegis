@@ -9,12 +9,11 @@ from prometheus_client import Counter, Histogram
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
     from prometheus_client.core import Metric
 
     from aegis.storage import Store
-    from aegis.supervisor import EngineStatus
 
 CYCLE_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120)
 
@@ -44,8 +43,42 @@ EXECUTION_EVENTS = {
 CLOSED_STATUSES = ("resolved", "closed")
 
 
+# Structural views of supervisor.EngineStatus: importing it here, even for type checking
+# only, would close an import cycle (supervisor -> incidents -> agent -> remediation ->
+# notifications -> selfmetrics).
+class _BreakerView(Protocol):
+    @property
+    def state(self) -> str:
+        """closed, open or half_open."""
+        raise NotImplementedError
+
+
+class _StatusView(Protocol):
+    @property
+    def state(self) -> str:
+        """The engine state: ok, degraded, stalled or stopped."""
+        raise NotImplementedError
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Cycle failures since the last success."""
+        raise NotImplementedError
+
+    @property
+    def last_success_age_seconds(self) -> float | None:
+        """Seconds since the last successful cycle, if there was one."""
+        raise NotImplementedError
+
+    @property
+    def breakers(self) -> Mapping[str, _BreakerView]:
+        """Backend circuit breakers by name."""
+        raise NotImplementedError
+
+
 class EngineView(Protocol):
-    def status(self) -> EngineStatus: ...
+    def status(self) -> _StatusView:
+        """The engine's current heartbeat."""
+        raise NotImplementedError
 
 
 class ControlPlaneCollector:

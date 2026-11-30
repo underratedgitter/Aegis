@@ -145,7 +145,7 @@ api() { # METHOD PATH [JSON]  ->  API_BODY, API_CODE
   API_CODE="${out##*$'\n'}"
   API_BODY="${out%$'\n'*}"
 }
-get() { curl -sS -m 10 "$CONTROL$1" 2>/dev/null; }
+get() { curl -sS -m 10 -H "Authorization: Bearer $KEY" "$CONTROL$1" 2>/dev/null; }
 inc() { get "/api/incidents/$1"; }
 incf() { inc "$1" | jq -r "$2" 2>/dev/null; }
 service_admin() { # URL PATH JSON
@@ -440,7 +440,7 @@ s7_kill() {
   ids_before="$(get "/api/incidents?limit=200" | jq -c '[.incidents[].id] | sort')"
   for path in /api/incidents /api/overview /readyz /metrics /api/engine/status "/api/incidents/$inc"; do
     for _ in 1 2; do
-      (while true; do curl -s -m 5 -o /dev/null "$CONTROL$path"; done) &
+      (while true; do curl -s -m 5 -o /dev/null -H "Authorization: Bearer $KEY" "$CONTROL$path"; done) &
       POLLERS+=($!)
     done
   done

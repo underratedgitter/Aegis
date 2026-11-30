@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import httpx
 
 from aegis.auth import bearer_header
+from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.models import (
     BLIND_ROOT,
-    LIVENESS_RULE,
     ExecutionState,
     RemediationAction,
     VerificationState,
@@ -26,8 +26,9 @@ from aegis.notifications import EVENT_ESCALATED
 from aegis.storage import Store, utc_now
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
+    from aegis.catalog import Catalog
     from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.telemetry import Telemetry
@@ -41,18 +42,23 @@ SHUTDOWN_JOIN_SECONDS = 15.0
 MAY_HAVE_APPLIED = "may have been applied"
 
 
-def no_remediation_reason(incident: dict[str, Any]) -> str | None:
+def no_remediation_reason(incident: dict[str, Any], catalog: Catalog = DEFAULT_CATALOG) -> str | None:
     """Why no automated fix may be offered or run for this incident, or None when one may.
 
     Clearing a fault or scaling a service cannot help when Aegis itself is blind, or when
-    the checkout target is not answering at all: the admin call would fail or, worse, look
-    like it fixed something. Those incidents are for an operator.
+    the service is not answering at all: the admin call would fail or, worse, look like it
+    fixed something. Those incidents are for an operator.
     """
     if incident["root_cause_key"] == BLIND_ROOT:
         return "Aegis cannot read its telemetry; there is no remediation to run, restore the telemetry first"
     latest = incident["data"].get("latest_evidence")
-    if isinstance(latest, dict) and latest.get("rule") == LIVENESS_RULE:
-        return "Checkout is not answering metric scrapes; its admin API cannot be relied on, an operator must restore it"
+    rule = latest.get("rule") if isinstance(latest, dict) else None
+    service = catalog.liveness.get(rule) if isinstance(rule, str) else None
+    if service:
+        return (
+            f"{service.capitalize()} is not answering metric scrapes; its admin API cannot be "
+            "relied on, an operator must restore it"
+        )
     return None
 
 
@@ -96,19 +102,16 @@ class _Send:
 class RemediationExecutor:
     """Small, explicit action surface: no shell, Docker socket, or arbitrary URLs.
 
+    Targets, their admin URLs and the faults each may clear come from the service
+    catalog; the class-level allowlists describe the bundled demo.
+
     Both actions are declarative on the service ("clear this fault", "scale to N"), so
     repeating one is harmless. Even so each approval executes at most once: it has an
     idempotency key, recorded before the call, and an attempt whose outcome is unknown
     is only repeated after the triggering signal shows that it did not take effect.
     """
 
-    ALLOWED_FAULTS: ClassVar[frozenset[str]] = frozenset(
-        {"latency", "errors", "dependency", "cpu"}
-    )
-    ALLOWED_FAULTS_BY_TARGET: ClassVar[dict[str, frozenset[str]]] = {
-        "checkout": frozenset({"latency", "errors", "cpu"}),
-        "inventory": frozenset({"latency", "errors", "dependency"}),
-    }
+    ALLOWED_FAULTS_BY_TARGET: ClassVar[dict[str, frozenset[str]]] = DEFAULT_CATALOG.faults_by_target
 
     def __init__(
         self,
@@ -124,10 +127,9 @@ class RemediationExecutor:
         self.telemetry = telemetry
         self._audit = audit
         self.notifier = notifier
-        self.targets = {
-            "checkout": settings.checkout_url,
-            "inventory": settings.inventory_url,
-        }
+        self.catalog = settings.catalog
+        self.targets = self.catalog.remediation_targets
+        self.faults_by_target = self.catalog.faults_by_target
         self._stop = threading.Event()
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
@@ -210,7 +212,7 @@ class RemediationExecutor:
                 raise RemediationError("Remediation is already executing")
             raise RemediationError("Remediation requires an approved recommendation")
 
-        if reason := no_remediation_reason(incident):
+        if reason := no_remediation_reason(incident, self.catalog):
             raise RemediationError(reason)
         action, target = self.ensure_permitted(recommendation)
 
@@ -639,11 +641,8 @@ class RemediationExecutor:
 
     def _signal_readings(self, incident: dict[str, Any]) -> list[dict[str, Any]]:
         """Re-read every alert rule that fired for the incident."""
-        # Deferred: aegis.incidents imports aegis.agent, which imports this module.
-        from aegis.incidents import rules_for
-
         assert self.telemetry is not None
-        rules = {rule.name: rule for rule in rules_for(self.settings)}
+        rules = {rule.name: rule for rule in self.catalog.rules()}
         data = incident["data"]
         entries = [*data.get("evidence", []), data.get("latest_evidence")]
         names = dict.fromkeys(
@@ -652,7 +651,8 @@ class RemediationExecutor:
             if isinstance(entry, dict) and entry.get("rule") in rules
         )
         readings: list[dict[str, Any]] = []
-        quiet: bool | None = None
+        # Per liveness signal: whether its service answers scrapes, read at most once.
+        quiet: dict[str, bool] = {}
         for name in names:
             rule = rules[name]
             result = self.telemetry.prometheus_query(rule.query)
@@ -661,17 +661,19 @@ class RemediationExecutor:
             if result.get("error"):
                 clear = None
             elif value is None:
-                # Same meaning as in detection: an empty result is quiet only while checkout
-                # still answers scrapes; otherwise it is missing data, which proves nothing.
-                if quiet is None:
-                    quiet = self._checkout_answers_scrapes(rules[LIVENESS_RULE])
-                clear = True if quiet and name != LIVENESS_RULE else None
+                # Same meaning as in detection: an empty result is quiet only while the
+                # service still answers scrapes; otherwise it is missing data, which proves
+                # nothing.
+                liveness = self.catalog.liveness_for(name)
+                if liveness not in quiet:
+                    quiet[liveness] = self._answers_scrapes(rules[liveness])
+                clear = True if quiet[liveness] and name != liveness else None
             else:
                 clear = not rule.fires(value)
             readings.append({"rule": name, "value": value, "threshold": rule.threshold, "clear": clear})
         return readings
 
-    def _checkout_answers_scrapes(self, rule: Any) -> bool:
+    def _answers_scrapes(self, rule: Any) -> bool:
         assert self.telemetry is not None
         result = self.telemetry.prometheus_query(rule.query)
         value = result.get("value")
@@ -715,7 +717,7 @@ class RemediationExecutor:
         Raises:
             RemediationError: If it is invalid or not permitted by AEGIS_REMEDIATION_ALLOWED_ACTIONS.
         """
-        action, target = self.validate_recommendation(recommendation)
+        action, target = self.validate_recommendation(recommendation, self.faults_by_target)
         if (target, action) not in self.settings.remediation_allowed_actions:
             raise RemediationError(
                 f"{action} on {target} is not permitted by AEGIS_REMEDIATION_ALLOWED_ACTIONS"
@@ -740,12 +742,16 @@ class RemediationExecutor:
         return replicas
 
     @classmethod
-    def validate_recommendation(cls, recommendation: Any) -> tuple[str, str]:
+    def validate_recommendation(
+        cls, recommendation: Any, faults_by_target: Mapping[str, frozenset[str]] | None = None
+    ) -> tuple[str, str]:
         """
         Validate a recommendation against the allowlist.
 
         Args:
             recommendation: The recommendation to validate.
+            faults_by_target: The catalog's targets and the faults each may clear;
+                defaults to the bundled demo's.
 
         Returns:
             Tuple of (action, target).
@@ -756,13 +762,15 @@ class RemediationExecutor:
         if not isinstance(recommendation, dict):
             raise RemediationError("Recommendation must be an object")
 
+        allowed = cls.ALLOWED_FAULTS_BY_TARGET if faults_by_target is None else faults_by_target
+        known_faults = frozenset().union(*allowed.values())
         action = recommendation.get("action")
         target = recommendation.get("target")
 
         # An LLM can return a list or dict here, which is unhashable for the set/dict lookups.
         if not isinstance(action, str) or action not in {a.value for a in RemediationAction}:
             raise RemediationError("Action is outside the Aegis allowlist")
-        if not isinstance(target, str) or target not in cls.ALLOWED_FAULTS_BY_TARGET:
+        if not isinstance(target, str) or target not in allowed:
             raise RemediationError("Target is outside the Aegis allowlist")
 
         parameters = recommendation.get("parameters")
@@ -771,9 +779,9 @@ class RemediationExecutor:
 
         if action == RemediationAction.CLEAR_FAULT.value:
             fault = parameters.get("fault")
-            if not isinstance(fault, str) or fault not in cls.ALLOWED_FAULTS:
+            if not isinstance(fault, str) or fault not in known_faults:
                 raise RemediationError("Fault is outside the Aegis allowlist")
-            if fault not in cls.ALLOWED_FAULTS_BY_TARGET.get(target, frozenset()):
+            if fault not in allowed.get(target, frozenset()):
                 raise RemediationError("Fault is not valid for the selected target")
         else:
             cls._replicas(parameters)
