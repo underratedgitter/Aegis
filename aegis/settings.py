@@ -28,6 +28,9 @@ DEFAULT_REMEDIATION_ALLOWED = ",".join(
 # Host headers always accepted: local access, and the Compose service names that Prometheus,
 # the health checks and the services themselves use to reach each other.
 DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "control", "checkout", "inventory")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+# Loki tenant IDs; | joins several tenants for a federated query.
+_TENANT_PATTERN = re.compile(r"[A-Za-z0-9!_.*'()|-]{1,150}")
 _HOST_PATTERN = re.compile(r"(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
 _DURATION_PATTERN = re.compile(r"^[1-9]\d*[smhd]$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -100,6 +103,11 @@ class SettingsError(ValueError):
 def _env(name: str, default: str) -> Any:
     """Read an environment variable when a Settings instance is built, not at import time."""
     return field(default_factory=lambda: os.getenv(name, default), metadata={"env": name})
+
+
+def _secret_env(name: str) -> Any:
+    """A credential: read like _env (empty by default) but kept out of repr()."""
+    return field(default_factory=lambda: os.getenv(name, ""), metadata={"env": name}, repr=False)
 
 
 def _env_int(name: str, default: int) -> Any:
@@ -182,11 +190,18 @@ class Settings:
     at startup instead of misbehaving later.
     """
 
-    # Prometheus
+    # Prometheus, and its credentials: a bearer token, or a username and password.
     prometheus_url: str = _env("PROMETHEUS_URL", "http://localhost:9090")
+    prometheus_bearer_token: str = _secret_env("PROMETHEUS_BEARER_TOKEN")
+    prometheus_username: str = _env("PROMETHEUS_USERNAME", "")
+    prometheus_password: str = _secret_env("PROMETHEUS_PASSWORD")
 
-    # Loki
+    # Loki, its credentials, and the tenant sent as X-Scope-OrgID to a multi-tenant Loki.
     loki_url: str = _env("LOKI_URL", "http://localhost:3100")
+    loki_bearer_token: str = _secret_env("LOKI_BEARER_TOKEN")
+    loki_username: str = _env("LOKI_USERNAME", "")
+    loki_password: str = _secret_env("LOKI_PASSWORD")
+    loki_tenant_id: str = _env("LOKI_TENANT_ID", "")
 
     # Service URLs (the bundled demo's admin APIs)
     checkout_url: str = _env("CHECKOUT_URL", "http://localhost:8080")
@@ -220,7 +235,7 @@ class Settings:
     openai_model: str = _env("OPENAI_MODEL", "gpt-4.1-mini")
 
     # Security
-    api_key: str = _env("AEGIS_API_KEY", "")
+    api_key: str = _secret_env("AEGIS_API_KEY")
     rate_limit_window: int = _env_int("AEGIS_RATE_LIMIT_WINDOW", 60)
     rate_limit_max: int = _env_int("AEGIS_RATE_LIMIT_MAX", 100)
     rate_limit_mutation_max: int = _env_int("AEGIS_RATE_LIMIT_MUTATION_MAX", 30)
@@ -254,13 +269,13 @@ class Settings:
 
     # Outbound notifications
     webhook_url: str = _env("AEGIS_WEBHOOK_URL", "")
-    webhook_secret: str = _env("AEGIS_WEBHOOK_SECRET", "")
+    webhook_secret: str = _secret_env("AEGIS_WEBHOOK_SECRET")
     webhook_timeout_seconds: int = _env_int("AEGIS_WEBHOOK_TIMEOUT_SECONDS", 3)
     webhook_max_attempts: int = _env_int("AEGIS_WEBHOOK_MAX_ATTEMPTS", 3)
     webhook_backoff_ms: int = _env_int("AEGIS_WEBHOOK_BACKOFF_MS", 250)
     # Chat adapters use the same incident events but their own endpoint credentials.
-    slack_webhook_url: str = _env("AEGIS_SLACK_WEBHOOK_URL", "")
-    pagerduty_routing_key: str = _env("AEGIS_PAGERDUTY_ROUTING_KEY", "")
+    slack_webhook_url: str = _secret_env("AEGIS_SLACK_WEBHOOK_URL")
+    pagerduty_routing_key: str = _secret_env("AEGIS_PAGERDUTY_ROUTING_KEY")
     pagerduty_events_url: str = _env(
         "AEGIS_PAGERDUTY_EVENTS_URL", "https://events.pagerduty.com/v2/enqueue"
     )
@@ -299,6 +314,7 @@ class Settings:
                     f"AEGIS_PAGERDUTY_ROUTING_KEY must be at most "
                     f"{MAX_PAGERDUTY_ROUTING_KEY_CHARS} characters"
                 )
+        problems.extend(self._backend_credential_problems())
         problems.extend(self._pause_window_problems())
         problems.extend(self._notification_timezone_problems())
         if not isinstance(self.slo_target, (int, float)) or isinstance(self.slo_target, bool):
@@ -404,6 +420,37 @@ class Settings:
             raise SettingsError(
                 "Invalid configuration:\n" + "\n".join(f"  - {item}" for item in problems)
             )
+
+    def _backend_credential_problems(self) -> list[str]:
+        """Credentials become HTTP headers, so they must be well-formed and unambiguous."""
+        problems: list[str] = []
+        for prefix, token, user, password in (
+            ("PROMETHEUS", self.prometheus_bearer_token, self.prometheus_username, self.prometheus_password),
+            ("LOKI", self.loki_bearer_token, self.loki_username, self.loki_password),
+        ):
+            values = {"BEARER_TOKEN": token, "USERNAME": user, "PASSWORD": password}
+            for suffix, value in values.items():
+                if not isinstance(value, str):
+                    problems.append(f"{prefix}_{suffix} must be text")
+                elif _CONTROL_CHARS.search(value):
+                    problems.append(f"{prefix}_{suffix} must not contain control characters")
+            if not all(isinstance(value, str) for value in values.values()):
+                continue
+            if ":" in user:
+                problems.append(f"{prefix}_USERNAME must not contain ':'")
+            if bool(user) != bool(password):
+                problems.append(f"{prefix}_USERNAME and {prefix}_PASSWORD must be set together")
+            if token and (user or password):
+                problems.append(
+                    f"Set {prefix}_BEARER_TOKEN or {prefix}_USERNAME and {prefix}_PASSWORD, not both"
+                )
+        tenant = self.loki_tenant_id
+        if not isinstance(tenant, str) or (tenant and not _TENANT_PATTERN.fullmatch(tenant)):
+            problems.append(
+                "LOKI_TENANT_ID must be up to 150 letters, digits or !-_.*'()| characters, "
+                f"got {tenant!r}"
+            )
+        return problems
 
     def _pause_window_problems(self) -> list[str]:
         problems = []

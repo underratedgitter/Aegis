@@ -6,8 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-30
+
+Aegis now watches your own services, not only the bundled demo, and locks down
+its API reads. The API change is breaking: see Changed.
+
 ### Added
 
+- Credentials for Prometheus and Loki: a bearer token or a username and
+  password for each, and `LOKI_TENANT_ID` (sent as `X-Scope-OrgID`) for a
+  multi-tenant Loki. Each backend receives only its own credentials, and they
+  are validated at startup.
+- Python 3.14 and 3.15 in the test matrix; the container image runs 3.15.
 - A service catalog (`AEGIS_CATALOG_PATH`, TOML) so Aegis can watch any
   services, not only the bundled demo. Signals, liveness checks, dependency
   correlation, runbooks, fixes, the metric panel and the SLO all come from it,
@@ -22,6 +32,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Development status is now Beta: the product is ready for pilots.
+- Secrets (the API key, webhook and notification credentials, backend
+  credentials) are left out of the settings object's `repr`.
 - **Breaking:** with `AEGIS_API_KEY` set, every `/api` read (incidents,
   exports, postmortems, logs, metrics, runbooks, overview, engine and
   notification status) now needs the key too. The control room sends it on
@@ -136,6 +149,7 @@ proposes a bounded remediation that a human must approve.
 - README, architecture and API reference, runbooks, a webhook receiver demo,
   and this changelog.
 
-[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/underratedgitter/Aegis/compare/v1.0.1...v2.0.0
 [1.0.1]: https://github.com/underratedgitter/Aegis/releases/tag/v1.0.1
 [1.0.0]: https://github.com/underratedgitter/Aegis/releases/tag/v1.0.0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -42,6 +43,16 @@ BREAKER_FAILURES = 1
 BREAKER_COOLDOWN_SECONDS = 10.0
 
 
+def _auth_headers(token: str, username: str, password: str) -> dict[str, str]:
+    """The Authorization header for a bearer token or a username and password, if either is set."""
+    if token:
+        return {"Authorization": f"Bearer {token}"}
+    if username:
+        basic = base64.b64encode(f"{username}:{password}".encode()).decode()
+        return {"Authorization": f"Basic {basic}"}
+    return {}
+
+
 class Telemetry:
     """Collects and queries telemetry data from various sources."""
 
@@ -59,9 +70,18 @@ class Telemetry:
             "prometheus", BREAKER_FAILURES, BREAKER_COOLDOWN_SECONDS
         )
         self.loki_breaker = CircuitBreaker("loki", BREAKER_FAILURES, BREAKER_COOLDOWN_SECONDS)
+        # Each backend gets only its own credentials.
+        self._prometheus_headers = _auth_headers(
+            settings.prometheus_bearer_token, settings.prometheus_username, settings.prometheus_password
+        )
+        self._loki_headers = _auth_headers(
+            settings.loki_bearer_token, settings.loki_username, settings.loki_password
+        )
+        if settings.loki_tenant_id:
+            self._loki_headers["X-Scope-OrgID"] = settings.loki_tenant_id
 
     def _get_once(self, url: str, params: dict[str, str]) -> httpx.Response:
-        response = self._client.get(url, params=params)
+        response = self._client.get(url, params=params, headers=self._prometheus_headers)
         response.raise_for_status()
         return response
 
@@ -224,7 +244,9 @@ class Telemetry:
         }
         try:
             response = self._client.get(
-                f"{self.settings.loki_url.rstrip('/')}/loki/api/v1/query_range", params=params
+                f"{self.settings.loki_url.rstrip('/')}/loki/api/v1/query_range",
+                params=params,
+                headers=self._loki_headers,
             )
             response.raise_for_status()
             streams = response.json()["data"]["result"]
@@ -299,6 +321,7 @@ class Telemetry:
         try:
             response = self._client.get(
                 f"{self.settings.loki_url.rstrip('/')}/ready",
+                headers=self._loki_headers,
                 timeout=httpx.Timeout(LOKI_TIMEOUT_SECONDS),
             )
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
