@@ -52,6 +52,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `principal_enable` also name the affected principal and its role, and the
   audit log's action filter offers all four.
 
+### Fixed
+
+- The control plane no longer looks up a named principal's token on the event loop.
+  The lookup takes the store lock, so one slow or busy database call used to hold
+  up every request, `/healthz` included. It now runs in the thread pool.
+
 ## [2.3.0] - 2026-12-08
 
 ### Added

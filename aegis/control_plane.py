@@ -21,6 +21,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
+from starlette.concurrency import run_in_threadpool
 
 from aegis import __version__
 from aegis.agent import LLM_BREAKER_COOLDOWN_SECONDS, LLM_BREAKER_FAILURES, AgentInvestigator
@@ -241,7 +242,9 @@ async def verify_api_key(request: Request) -> None:
             headers={"Retry-After": str(retry_after)},
         )
     token = presented_token(request.headers.get("Authorization", ""))
-    principal = _principal_for_token(token) if token is not None else None
+    # The lookup takes the store lock, so it runs off the event loop: a slow or busy
+    # database must delay this request, not every request.
+    principal = await run_in_threadpool(_principal_for_token, token) if token is not None else None
     if principal is not None:
         request.state.principal = principal
         _audit_principal.set(principal.name)
