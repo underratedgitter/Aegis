@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Named principals with hashed bearer tokens and four roles (`viewer`,
+  `responder`, `approver` and `admin`). A request authenticated with a principal
+  token records that principal on approvals, executions, resolutions and audit
+  entries; the shared `AEGIS_API_KEY` remains the bootstrap admin credential.
+- `GET/POST /api/principals` plus `disable`, `enable` and `rotate` actions, so
+  tokens can be issued and revoked without restarting Aegis.
+- `docs/releasing.md`, the checklist used to cut and verify a release.
+
+### Security
+
+- Principal tokens are stored only as SHA-256 hashes and are returned once,
+  when created or rotated.
+
 ## [2.2.1] - 2026-12-08
 
 ### Fixed

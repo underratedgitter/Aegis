@@ -2,7 +2,33 @@
 
 ## Useful API calls
 
-Every `/api` endpoint, reads included, requires `Authorization: Bearer $AEGIS_API_KEY` whenever a key is configured, because incidents, logs and metrics are customer data. The UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open; the control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
+Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_API_KEY` is configured, because incidents, logs and metrics are customer data. The token is the shared `AEGIS_API_KEY` (an admin credential) or a named principal's token; the UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open. The control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
+
+### Principals and roles
+
+`AEGIS_API_KEY` is the shared bootstrap **admin** credential. For named operators, create a principal: its bearer token is returned once and stored only as a SHA-256 hash. A request authenticated with a principal token records that principal's name on approvals, executions and resolutions, whatever the request body's `approver` field says; with the shared key the body's approver is recorded as before. A disabled or rotated token stops authenticating immediately.
+
+| Role | Allowed |
+|------|---------|
+| `viewer` | Read incidents, logs, metrics, catalog, engine status and notification health. |
+| `responder` | Viewer plus investigate and resolve incidents, and force an engine cycle. |
+| `approver` | Responder plus approve and execute remediations, and read the audit log. |
+| `admin` | Everything, including principals, chaos injection and notification settings. |
+
+```bash
+# Create a principal (admin key). Copy the token now: it is shown once.
+curl -X POST http://localhost:8000/api/principals \
+  -H "Authorization: Bearer $AEGIS_API_KEY" -H 'content-type: application/json' \
+  -d '{"name":"ada","role":"approver"}'
+
+# List, rotate, disable and enable them (all require the admin key)
+curl http://localhost:8000/api/principals
+curl -X POST http://localhost:8000/api/principals/2/rotate -H "Authorization: Bearer $AEGIS_API_KEY"
+curl -X POST http://localhost:8000/api/principals/2/disable -H "Authorization: Bearer $AEGIS_API_KEY"
+curl -X POST http://localhost:8000/api/principals/2/enable -H "Authorization: Bearer $AEGIS_API_KEY"
+```
+
+Principal management needs `AEGIS_API_KEY` set and answers 503 without it, because an unauthenticated demo must not mint credentials. Named principals are also checked only while `AEGIS_API_KEY` is set; unsetting it returns to the open demo mode described above. Treat tokens like any bearer credential: keep them out of URLs and logs.
 
 ### Control plane
 

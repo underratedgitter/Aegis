@@ -98,9 +98,14 @@ flowchart TB
 | `GET` | `/api/logs` | Recent logs | Yes |
 | `GET` | `/api/runbooks` | List runbooks | Yes |
 | `GET` | `/api/audit` | Audit log | Yes |
+| `GET` | `/api/principals` | Named principals and roles (never tokens) | Yes |
+| `POST` | `/api/principals` | Create a principal; returns its token once | Yes |
+| `POST` | `/api/principals/{principal_id}/disable` | Stop a principal's token from authenticating | Yes |
+| `POST` | `/api/principals/{principal_id}/enable` | Re-enable a disabled principal | Yes |
+| `POST` | `/api/principals/{principal_id}/rotate` | Replace a principal's token | Yes |
 | `POST` | `/api/engine/run-once` | Force engine cycle | Yes |
 
-"Yes" means `Authorization: Bearer $AEGIS_API_KEY` is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
+"Yes" means a bearer token is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The token is either the shared `AEGIS_API_KEY`, which authenticates as an admin, or a named principal's token, which grants only its role (`viewer`, `responder`, `approver` or `admin`). The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
 
 ## 🔄 Incident Lifecycle
 
@@ -136,6 +141,7 @@ stateDiagram-v2
 | **Path Traversal** | `Path(slug).name` in `_read_runbook()` |
 | **Timing Attacks** | `hmac.compare_digest()` for API key comparison |
 | **Auth on state changes** | `AEGIS_API_KEY` guards every mutating control-plane route; demo `/admin/*` routes require the same key and fail closed when it is unset |
+| **Role separation** | Principal tokens are checked against a deny-by-default permission matrix: viewers cannot respond, responders cannot approve or execute, and principals, chaos and notification settings are admin-only |
 | **Bounded memory** | Audit buffer and rate-limit buckets are capped and evicted |
 | **Input Validation** | Pydantic models with regex patterns for fault types |
 | **Remediation Safety** | Allowlist-based actions, no shell/Docker access |
