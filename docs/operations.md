@@ -150,7 +150,7 @@ The engine is built to keep running when its dependencies do not.
 - **Quiet timelines.** The engine appends evidence on every poll, but an open incident's timeline gets a "Signal still active" event only when a rule starts firing for that incident or at most once per `AEGIS_SIGNAL_EVENT_INTERVAL` seconds (default 60) per rule, so a long incident does not add two events every 5 s poll. The evidence history (bounded by `AEGIS_MAX_EVIDENCE`) is unaffected.
 - **No lost updates.** Investigation results, approvals and remediation results are merged into the incident under the store lock, so evidence appended while they run is kept, and two concurrent approvals cannot both succeed (the second gets HTTP 409).
 - **Remediation failures are explicit.** A failed Execute records a `remediation_failed` event that says whether the target may have applied the request (for example after a read timeout), then returns the incident to `approved` so an operator can check and retry.
-- **Notifications never block.** Webhook delivery runs on one bounded background queue (100 events), retries transport errors, HTTP 5xx and 429 with exponential backoff, and drops events with a warning if a receiver stops reading. The engine and request path only enqueue.
+- **Notifications never block.** Delivery runs on one bounded background queue (100 events) and thread per destination, so a hung receiver cannot delay the others; it retries transport errors, HTTP 5xx and 429 with exponential backoff, and drops events with a warning if a receiver stops reading. The engine and request path only enqueue.
 
 These limits are constants in `aegis/telemetry.py`, `aegis/agent.py`, `aegis/remediation.py` and `aegis/notifications.py`.
 

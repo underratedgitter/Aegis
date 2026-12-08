@@ -3,13 +3,15 @@
 import hashlib
 import hmac
 import json
+import threading
+import time
 from datetime import UTC, datetime
 
 import httpx
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
-from aegis import control_plane
+from aegis import control_plane, notifications
 from aegis.incidents import IncidentEngine
 from aegis.models import VerificationState
 from aegis.notifications import (
@@ -115,8 +117,6 @@ def test_transient_failures_are_retried_and_client_errors_are_not():
 
 
 def test_the_background_worker_delivers_queued_events():
-    import threading
-
     received = threading.Event()
 
     def handler(request):
@@ -131,12 +131,96 @@ def test_the_background_worker_delivers_queued_events():
     notifier.stop()
 
 
+class HangingWebhookClient:
+    """Blocks every post to the generic webhook until released; answers anything else at once."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.posted: list[str] = []
+
+    def post(self, url, content=None, headers=None):
+        if "hooks.example.test" in url:
+            self.release.wait(10)
+            return httpx.Response(204)
+        self.posted.append(url)
+        return httpx.Response(200)
+
+    def close(self):
+        self.release.set()
+
+
+def two_destination_settings(**overrides):
+    return webhook_settings(slack_webhook_url="https://hooks.slack.test/services/example", **overrides)
+
+
+def wait_for(condition, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
+def test_a_hung_destination_does_not_block_the_others():
+    client = HangingWebhookClient()
+    notifier = WebhookNotifier(two_destination_settings(), client=client)
+    notifier.start()
+    try:
+        notifier.notify(EVENT_OPENED, {"id": "inc-1", "title": "Checkout is failing"})
+
+        assert wait_for(lambda: notifier.status()["destinations"]["slack"]["delivered"] == 1)
+        destinations = notifier.status()["destinations"]
+        assert destinations["webhook"]["delivered"] == 0
+        assert destinations["webhook"]["failed"] == 0
+    finally:
+        client.release.set()
+        notifier.stop()
+
+
+def test_a_full_destination_queue_drops_only_that_destinations_jobs(monkeypatch):
+    monkeypatch.setattr(notifications, "QUEUE_SIZE", 2)
+    client = HangingWebhookClient()
+    notifier = WebhookNotifier(two_destination_settings(), client=client)
+    notifier.start()
+    try:
+        for index in range(8):
+            notifier.notify(EVENT_OPENED, {"id": f"inc-{index}", "title": "Checkout is failing"})
+            # Pace the burst so Slack's worker keeps up: only the hung webhook may overflow.
+            assert wait_for(
+                lambda expected=index + 1: notifier.status()["destinations"]["slack"]["delivered"] == expected
+            )
+
+        destinations = notifier.status()["destinations"]
+        assert destinations["webhook"]["dropped"] >= 4
+        assert destinations["slack"]["dropped"] == 0
+        assert destinations["slack"]["delivered"] == 8
+    finally:
+        client.release.set()
+        notifier.stop()
+
+
+def test_stopping_with_a_hung_destination_waits_once_for_all_workers():
+    client = HangingWebhookClient()
+    notifier = WebhookNotifier(two_destination_settings(), client=client)
+    notifier.start()
+    notifier.notify(EVENT_OPENED, {"id": "inc-1", "title": "Checkout is failing"})
+    assert wait_for(lambda: notifier.status()["destinations"]["slack"]["delivered"] == 1)
+
+    started = time.monotonic()
+    notifier.stop(timeout=0.5)
+
+    # One shared deadline, not one per worker.
+    assert time.monotonic() - started < 1.5
+    client.release.set()
+
+
 def test_a_notifier_without_a_url_does_not_queue_or_send():
     notifier = WebhookNotifier(Settings(webhook_url="", webhook_secret=""))
 
     assert notifier.enabled is False
     notifier.notify(EVENT_OPENED, {"id": "inc-1"})
-    assert notifier._queue.empty()
+    assert notifier.status()["queue_depth"] == 0
     notifier.close()
 
 
@@ -250,7 +334,8 @@ def test_every_configured_destination_gets_a_job():
 
     notifier.notify(EVENT_OPENED, {"id": "inc-1", "title": "Checkout is failing"})
 
-    assert notifier._queue.qsize() == 3
+    assert notifier.status()["queue_depth"] == 3
+    assert [d["queue_depth"] for d in notifier.status()["destinations"].values()] == [1, 1, 1]
     notifier.close()
 
 
@@ -298,14 +383,14 @@ def test_paused_destinations_are_skipped_until_resumed():
 
     notifier.set_paused("webhook", True)
     notifier.notify(EVENT_OPENED, {"id": "inc-1", "title": "Checkout is failing"})
-    assert notifier._queue.empty()
+    assert notifier.status()["queue_depth"] == 0
     status = notifier.status()
     assert status["destinations"]["webhook"]["paused"] is True
     assert status["destinations"]["webhook"]["active"] is False
 
     notifier.set_paused("webhook", False)
     notifier.notify(EVENT_OPENED, {"id": "inc-1", "title": "Checkout is failing"})
-    assert notifier._queue.qsize() == 1
+    assert notifier.status()["queue_depth"] == 1
     notifier.close()
 
 
@@ -338,7 +423,7 @@ def test_scheduled_pause_windows_are_per_destination(monkeypatch):
         notifier, "_scheduled_pause", lambda destination, now=None: destination == "webhook"
     )
     notifier.notify(EVENT_OPENED, {"id": "inc-1", "title": "Checkout is failing"})
-    assert notifier._queue.qsize() == 2
+    assert notifier.status()["queue_depth"] == 2
     assert notifier.test("all") == ["slack", "pagerduty"]
     status = notifier.status()
     assert status["scheduled_pause"] is True
@@ -484,8 +569,8 @@ def test_a_test_send_queues_only_active_destinations():
 
     assert notifier.test("all") == ["webhook", "pagerduty"]
 
-    webhook = notifier._queue.get_nowait()
-    pagerduty = notifier._queue.get_nowait()
+    webhook = notifier._queues["webhook"].get_nowait()
+    pagerduty = notifier._queues["pagerduty"].get_nowait()
     assert webhook["payload"]["event"] == EVENT_TEST
     assert webhook["payload"]["incident"]["id"].startswith("test-")
     assert pagerduty["payload"]["event_action"] == "resolve"

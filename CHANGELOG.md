@@ -93,6 +93,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+
+- Notification delivery runs one queue and worker per destination. A hung webhook no
+  longer delays Slack or PagerDuty, and a full queue drops only its own destination's
+  events (it used to drop the rest of that event's destinations too). `GET
+  /api/notifications/status` reports `queue_depth` per destination.
 - The control plane no longer looks up a named principal's token on the event loop.
   The lookup takes the store lock, so one slow or busy database call used to hold
   up every request, `/healthz` included. It now runs in the thread pool.
