@@ -18,7 +18,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   code flow with PKCE and issuer discovery; ID tokens are checked for signature, issuer,
   audience, expiry and nonce; IdP groups map to roles (a user in no mapped group is refused unless `AEGIS_OIDC_DEFAULT_ROLE` is set); the session cookie
   is `HttpOnly`, `Secure`, `SameSite=Lax`, writes need an `X-CSRF-Token`, and approvals
-  made through it are recorded with `actor_verified: true`. API tokens keep working. Adds the
+  made through it are recorded with `actor_verified: true`. The token and JWKS endpoints must be on
+  the issuer's host unless `AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS` is set (Google needs it).
+  API tokens keep working. Adds the
   `pyjwt[crypto]` dependency. See `docs/sso.md`.
 
 - `POST /api/v1/alertmanager`: an Alertmanager webhook receiver. Firing alerts open or
