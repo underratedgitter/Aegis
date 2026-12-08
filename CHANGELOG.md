@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   client address see the real client behind an ingress instead of one shared
   proxy address. Unset keeps the previous behaviour (only loopback is trusted).
   The Kubernetes ConfigMap carries a commented example.
+- `requirements.lock` pins every runtime dependency and the build backend with
+  SHA-256 hashes (`make lock`). The image installs it with
+  `pip install --require-hashes` and then installs Aegis itself with
+  `--no-deps --no-build-isolation`, so a build downloads nothing unpinned, and
+  CI fails when the lock no longer matches `pyproject.toml`.
 
 - A `browser smoke` CI job that installs Playwright's own Chromium and runs
   `tests/test_browser_smoke.py`; a runner without a browser now fails that job

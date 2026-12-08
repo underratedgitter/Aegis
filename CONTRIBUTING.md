@@ -81,6 +81,11 @@ changes that cannot schedule or become ready.
   the app.
 - **No new runtime dependency without a reason.** Prefer the standard library
   and the existing stack. Test-only dependencies go in the `dev` extra.
+- **Keep the lock current.** The image installs `requirements.lock` with
+  `pip --require-hashes`. After changing `dependencies` or `build-system` in
+  `pyproject.toml` (a Dependabot bump included), run `make lock` (needs
+  [uv](https://docs.astral.sh/uv/)) and commit the result; CI fails while the
+  lock is stale. `make lock UV_FLAGS=--upgrade` refreshes every pin.
 - **Never log secrets or payloads.** Incident summaries only, as in
   `aegis/notifications.py`.
 - **Commit style.** Short imperative subjects, for example

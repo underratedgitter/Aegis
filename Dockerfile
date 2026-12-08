@@ -15,14 +15,18 @@ LABEL org.opencontainers.image.title="Aegis" \
       org.opencontainers.image.documentation="https://github.com/underratedgitter/Aegis#readme"
 
 WORKDIR /app
-COPY pyproject.toml .
+COPY requirements.lock pyproject.toml ./
 COPY README.md LICENSE ./
 COPY aegis ./aegis
 COPY runbooks ./runbooks
 
-# Runtime dependencies only (no dev extras). The service runs as an unprivileged user
-# that owns just the two writable locations: the database and the log directory.
-RUN pip install . \
+# Runtime dependencies only (no dev extras), each checked against the hashes pinned in
+# requirements.lock (make lock), including the build backend; the project itself then adds
+# no dependency and no unhashed download. The service runs as an unprivileged user that
+# owns just the two writable locations: the database and the log directory.
+RUN pip install --require-hashes -r requirements.lock \
+    && pip install --no-deps --no-build-isolation . \
+    && pip check \
     && rm -rf build ./*.egg-info \
     && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin aegis \
     && mkdir -p /data /var/log/aegis \
