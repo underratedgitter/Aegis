@@ -34,8 +34,9 @@ direct exposure to the public internet. Before running it anywhere shared:
   who can reach the port. Startup logs a `SECURITY WARNING` when it is unset.
 - **Keep `AEGIS_BIND_ADDR=127.0.0.1`** unless a reverse proxy sits in front.
   That proxy should terminate TLS, enforce its own authentication and apply
-  per-client rate limits, because Aegis's failed-key lockout is keyed on the
-  TCP peer address and sees every proxied client as the proxy.
+  per-client rate limits. Set `AEGIS_FORWARDED_ALLOW_IPS` to the proxy's
+  addresses: without it, Aegis's failed-key lockout and rate limits are keyed
+  on the TCP peer and see every proxied client as the proxy.
 - **Set `AEGIS_ALLOWED_HOSTS`** to the hostnames clients use, and
   `AEGIS_CORS_ORIGINS` only if a separate web origin must call the API.
 - **Protect the backup.** `make backup` copies the whole incident database,

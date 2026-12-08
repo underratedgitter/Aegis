@@ -29,6 +29,8 @@ os.environ.setdefault("AEGIS_REMEDIATION_BACKOFF_MS", "0")
 # The suite must never authenticate by accident against a developer's real key.
 os.environ.pop("AEGIS_API_KEY", None)
 os.environ.pop("AEGIS_SERVICE_KEY", None)
+# Nor trust a developer's proxy setting.
+os.environ.pop("AEGIS_FORWARDED_ALLOW_IPS", None)
 
 
 @pytest.fixture(autouse=True)

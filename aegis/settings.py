@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from dataclasses import dataclass, field
@@ -247,6 +248,10 @@ class Settings:
     max_body_bytes: int = _env_int("AEGIS_MAX_BODY_BYTES", 65536)
     cors_origins_raw: str = _env("AEGIS_CORS_ORIGINS", "")
     allowed_hosts_raw: str = _env("AEGIS_ALLOWED_HOSTS", "")
+    # Reverse proxies (addresses or CIDR networks, or *) whose X-Forwarded-For is believed,
+    # so lockout, rate limits and audit see the real client. Empty keeps uvicorn's
+    # loopback-only default.
+    forwarded_allow_ips: str = _env("AEGIS_FORWARDED_ALLOW_IPS", "")
 
     # Detection
     detection_cycles: int = _env_int("AEGIS_DETECTION_CYCLES", 2)
@@ -324,6 +329,7 @@ class Settings:
             )
         problems.extend(self._backend_credential_problems())
         problems.extend(self._pause_window_problems())
+        problems.extend(self._forwarded_allow_ips_problems())
         problems.extend(self._notification_timezone_problems())
         if not isinstance(self.slo_target, (int, float)) or isinstance(self.slo_target, bool):
             problems.append(
@@ -572,6 +578,28 @@ class Settings:
     def cors_origins(self) -> tuple[str, ...]:
         """Browser origins allowed to call the API cross-origin; empty means same-origin only."""
         return tuple(item.strip().rstrip("/") for item in self.cors_origins_raw.split(",") if item.strip())
+
+    @property
+    def trusted_proxies(self) -> str:
+        """AEGIS_FORWARDED_ALLOW_IPS as uvicorn's comma-separated list; empty when unset."""
+        return ",".join(item.strip() for item in self.forwarded_allow_ips.split(","))
+
+    def _forwarded_allow_ips_problems(self) -> list[str]:
+        if not self.forwarded_allow_ips.strip():
+            return []
+        entries = [item.strip() for item in self.forwarded_allow_ips.split(",")]
+        if entries == ["*"]:
+            return []
+        problems = []
+        for entry in entries:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                problems.append(
+                    f"AEGIS_FORWARDED_ALLOW_IPS entry {entry!r} is not an IP address or "
+                    "CIDR network (use * alone to trust every peer)"
+                )
+        return problems
 
     @property
     def _extra_allowed_hosts(self) -> tuple[str, ...]:

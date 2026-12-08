@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `AEGIS_FORWARDED_ALLOW_IPS` names the reverse proxies whose `X-Forwarded-For`
+  the control plane believes, so the failed-key lockout, rate limits and audit
+  client address see the real client behind an ingress instead of one shared
+  proxy address. Unset keeps the previous behaviour (only loopback is trusted).
+  The Kubernetes ConfigMap carries a commented example.
+
 - A `browser smoke` CI job that installs Playwright's own Chromium and runs
   `tests/test_browser_smoke.py`; a runner without a browser now fails that job
   instead of letting the smoke test skip.

@@ -161,7 +161,11 @@ demo services import only `aegis-service-secrets`, so they never hold the admin 
 for any service you point `admin_url` at. The
 manifests use `exec` probes that call `127.0.0.1` inside the container, because kubelet HTTP probes
 run from the node and Aegis rejects unknown `Host` headers; keep the ingress hostname in
-`AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
+`AEGIS_ALLOWED_HOSTS`. Behind the ingress every request comes from an ingress controller pod, so set
+`AEGIS_FORWARDED_ALLOW_IPS` in the ConfigMap to the network those pods run in (the commented example
+in `configmap.yaml`); otherwise one client's failed keys lock every user out and the audit log
+records the ingress address. Do not use `*` while anything other than the ingress can reach the
+`control` Service. The demo services are included for a self-contained demo;
 drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real services otherwise.
 Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
 DaemonSet, so Loki receives the JSONL access and fault logs.
