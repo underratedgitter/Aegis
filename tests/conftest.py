@@ -56,6 +56,16 @@ def _close_stores(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_overview_cache():
+    """The overview is cached for a poll interval; a test must not read an earlier test's answer."""
+    from aegis import control_plane
+
+    control_plane._overview_cache.clear()
+    yield
+    control_plane._overview_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_rate_limits():
     """Start every test with empty rate-limit buckets; requests from earlier tests must not leak in."""
     from aegis import control_plane

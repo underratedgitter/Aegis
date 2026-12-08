@@ -715,8 +715,35 @@ def prometheus_metrics() -> Response:
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
+# The overview polls Prometheus, Loki and every service's admin API as well as the
+# database, and every open dashboard asks for it each poll interval. One answer is
+# shared for a poll interval, and dropped as soon as anything is written to the store.
+_overview_cache: dict[str, tuple[float, int, OverviewResponse]] = {}
+_overview_lock = threading.Lock()
+
+
 @app.get("/api/overview", response_model=OverviewResponse, dependencies=READ)
 def overview() -> OverviewResponse:
+    # One caller computes while the rest wait for its answer, instead of all of them
+    # querying the backends at once.
+    with _overview_lock:
+        # Read before building, so a write that lands during the build invalidates the answer.
+        changes = store.change_count
+        cached = _overview_cache.get("overview")
+        if (
+            cached
+            and cached[1] == changes
+            and time.monotonic() - cached[0] < settings.poll_seconds
+        ):
+            return cached[2]
+        fresh = _build_overview()
+        # Stamped after the build: a slow backend must not hand back an answer that is
+        # already a poll interval old, which would make every waiting caller rebuild it.
+        _overview_cache["overview"] = (time.monotonic(), changes, fresh)
+        return fresh
+
+
+def _build_overview() -> OverviewResponse:
     recent, _ = store.query_incidents(limit=12)
     counts = store.incident_status_counts()
     total = sum(counts.values())

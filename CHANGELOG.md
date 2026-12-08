@@ -92,6 +92,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   10.8 s against the probe's 5 s timeout. It reports the engine heartbeat and the
   circuit breakers' last verdict, with no outbound calls (about 20 ms with the same
   hung backends).
+- The dashboard overview no longer parses every incident's JSON under the global store
+  lock. `investigated_count` read the whole `data_json` column (165 ms at 20,000
+  incidents on the benchmark database; `/api/overview` about 260 ms) and
+  `find_active_by_root`, which the engine runs per signal, was a full table scan (17 ms).
+  Migration 8 adds an index on `(root_cause_key, last_seen)` and a partial index over
+  investigated incidents that SQLite maintains on every write; both lookups now take
+  about 0.3 ms. The overview itself is cached for one poll interval and dropped on any
+  write to the database (about 3 ms for a cached poll). The migration builds the indexes
+  at first start, which takes a moment on a large database.
 
 ## [2.3.0] - 2026-12-08
 
