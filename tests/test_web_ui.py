@@ -54,6 +54,17 @@ class TestNoInlineCode:
         assert not re.search(r"\.on(click|change|input|submit)\s*=", APP_JS)
 
 
+class TestRoleAwareViews:
+    def test_audit_view_is_gated_on_the_audit_permission(self):
+        assert 'id="audit-filters"' in INDEX
+        assert 'can("audit:read")' in APP_JS
+        assert "function auditBlockedHtml" in APP_JS
+
+    def test_audit_is_not_requested_without_the_permission(self):
+        load_audit = APP_JS.split("async function loadAudit() {")[1].split("async function", 1)[0]
+        assert 'if (!can("audit:read"))' in load_audit
+
+
 class TestNoJitter:
     def test_polling_patches_the_dom_in_place(self):
         assert "function patchChildren" in APP_JS

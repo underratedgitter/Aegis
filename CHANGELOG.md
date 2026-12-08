@@ -19,6 +19,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   execute, investigate, resolve, principals, engine cycles, chaos, notification
   settings) and names the role that is missing instead of showing a button that
   would be refused.
+- The audit log tells a role without `audit:read` why the trail is hidden instead
+  of showing a refused request, and no longer asks the API for it.
+- `docs/operations.md` documents running principals in production: one per
+  operator, which role to grant, rotation, revocation and backups.
 - `docs/releasing.md`, the checklist used to cut and verify a release.
 
 ### Security
