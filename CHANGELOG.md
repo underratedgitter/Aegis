@@ -52,6 +52,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when the shared `AEGIS_API_KEY` (or the open demo) recorded a typed name. The
   shared key could previously record any name, including a real principal's, with
   nothing to tell it apart from a token-backed approval.
+- **Breaking:** the control plane refuses to start on a non-loopback `AEGIS_HOST` (the
+  default is `0.0.0.0`) while `AEGIS_API_KEY` is unset. It used to start with every
+  `/api` route open and only log a warning, so a bare `docker compose up` or an image
+  run without a Secret exposed incident data and Approve/Execute to the network.
+  **Upgrading:** set `AEGIS_API_KEY` (`make start` generates one; the Kubernetes
+  `aegis-secrets` Secret already carries it), bind `AEGIS_HOST=127.0.0.1`, or set
+  `AEGIS_ALLOW_UNAUTHENTICATED=1` to keep an open demo on purpose. Compose passes the new
+  variable through; the e2e and Kubernetes smoke runs already set a key.
 
 ### Changed
 

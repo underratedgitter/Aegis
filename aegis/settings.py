@@ -237,6 +237,8 @@ class Settings:
 
     # Security
     api_key: str = _secret_env("AEGIS_API_KEY")
+    # Lets control_main serve an open API (no AEGIS_API_KEY) on a non-loopback host.
+    allow_unauthenticated: bool = _env_bool("AEGIS_ALLOW_UNAUTHENTICATED", False)
     # Sent to services' admin APIs (remediation, fault injection). Never AEGIS_API_KEY:
     # a service that held the admin key could act as an admin on the control plane.
     service_key: str = _secret_env("AEGIS_SERVICE_KEY")
@@ -417,6 +419,11 @@ class Settings:
         if not isinstance(self.remediation_dry_run, bool):
             problems.append(
                 f"AEGIS_REMEDIATION_DRY_RUN must be true or false, got {self.remediation_dry_run!r}"
+            )
+        if not isinstance(self.allow_unauthenticated, bool):
+            problems.append(
+                "AEGIS_ALLOW_UNAUTHENTICATED must be true or false, "
+                f"got {self.allow_unauthenticated!r}"
             )
         problems.extend(self._load_catalog())
         problems.extend(self._allowed_actions_problems())
