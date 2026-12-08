@@ -9,6 +9,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 
+- `AEGIS_AUDIT_RETENTION_DAYS` prunes audit entries older than that many days in the
+  engine's hourly retention pass (default `0`: keep everything, as before). Admins can
+  also `POST /api/principals/{id}/audit-identity/erase` to remove a principal's client
+  addresses from the audit log for an erasure request; the entries stay and the erasure is
+  itself audited.
+
 - `AEGIS_METRICS_TOKEN` optionally protects `/metrics` with its own bearer token (which
   opens that endpoint only, and `AEGIS_API_KEY` then no longer does). Unset keeps
   `/metrics` open as before.

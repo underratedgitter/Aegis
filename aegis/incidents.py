@@ -552,22 +552,35 @@ class IncidentEngine:
             self._misses.pop(incident_id, None)
 
     def _prune_history(self) -> None:
-        """Delete resolved history older than AEGIS_RETENTION_DAYS, at most hourly.
+        """Delete resolved history older than AEGIS_RETENTION_DAYS and audit entries older than
+        AEGIS_AUDIT_RETENTION_DAYS, at most hourly.
 
         Never raises: a failed prune is retried next hour and must not fail a cycle.
         """
         days = self.settings.retention_days
+        audit_days = self.settings.audit_retention_days
         now = self._clock()
-        if days <= 0 or (self._last_prune is not None and now - self._last_prune < PRUNE_INTERVAL_SECONDS):
+        if (days <= 0 and audit_days <= 0) or (
+            self._last_prune is not None and now - self._last_prune < PRUNE_INTERVAL_SECONDS
+        ):
             return
         self._last_prune = now
-        try:
-            removed = self.store.prune(older_than_days=days)
-        except Exception:
-            logger.exception("Pruning history older than %d days failed", days)
-            return
-        if removed["incidents"]:
-            logger.info("Pruned history older than %d days: %s", days, removed)
+        if days > 0:
+            try:
+                removed = self.store.prune(older_than_days=days)
+            except Exception:
+                logger.exception("Pruning history older than %d days failed", days)
+            else:
+                if removed["incidents"]:
+                    logger.info("Pruned history older than %d days: %s", days, removed)
+        if audit_days > 0:
+            try:
+                audit_removed = self.store.prune_audit(older_than_days=audit_days)
+            except Exception:
+                logger.exception("Pruning audit entries older than %d days failed", audit_days)
+            else:
+                if audit_removed:
+                    logger.info("Pruned %d audit entries older than %d days", audit_removed, audit_days)
 
     def _note_degraded(self, degraded: set[str]) -> None:
         """Record once per outage that an incident's signal cannot be read."""

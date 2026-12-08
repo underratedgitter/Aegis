@@ -76,12 +76,18 @@ class TestNoJitter:
         assert "scrollbar-gutter" in CSS
 
 
+# Routes for scripts and other systems, which the control room has no screen for.
+API_ONLY_ROUTES = frozenset({"/api/principals/{principal_id}/audit-identity/erase"})
+
+
 class TestEveryEndpointIsReachable:
     def test_app_js_references_every_api_route(self):
         missing = []
         for route in control_plane.app.routes:
-            if not isinstance(route, APIRoute) or not route.path.startswith(
-                ("/api", "/healthz", "/readyz")
+            if (
+                not isinstance(route, APIRoute)
+                or not route.path.startswith(("/api", "/healthz", "/readyz"))
+                or route.path in API_ONLY_ROUTES
             ):
                 continue
             before, _, rest = route.path.partition("{")

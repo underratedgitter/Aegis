@@ -350,3 +350,37 @@ def test_shared_key_resolution_and_execution_are_marked_unverified(client):
     [execute] = _audit_entries(client, "inc-rbac-res", "execute_refused")
     assert execute["approver"] == "ada"
     assert execute["actor_verified"] is False
+
+
+def test_an_admin_erases_a_principals_audit_identity_and_the_erasure_is_audited(client):
+    token, principal = _create(client, "ada", "approver")
+    _pending("inc-erase-1")
+    approved = client.post(
+        "/api/incidents/inc-erase-1/approve",
+        json={"approver": "ada"},
+        headers=_auth(token),
+    )
+    assert approved.status_code == 200, approved.text
+    with store.lock:
+        store.db.execute("UPDATE audit_log SET client_ip = '203.0.113.9'")
+        store.db.commit()
+
+    response = client.post(f"/api/principals/{principal['id']}/audit-identity/erase", headers=ADMIN)
+
+    assert response.status_code == 200
+    assert response.json()["erased"] >= 1
+    entries = client.get("/api/audit", params={"limit": 200}, headers=ADMIN).json()["entries"]
+    approvals = [e for e in entries if e["action"] == "approve" and e.get("principal") == "ada"]
+    assert approvals and all("client_ip" not in e for e in approvals)
+    erasure = next(e for e in entries if e["action"] == "principal_audit_identity_erase")
+    assert erasure["name"] == "ada"
+    assert "203.0.113.9" not in str(erasure)  # the audit of the erasure does not re-record it
+
+
+def test_erasing_audit_identity_is_admin_only_and_needs_a_known_principal(client):
+    approver_token, approver = _create(client, "approver-one", "approver")
+    url = f"/api/principals/{approver['id']}/audit-identity/erase"
+
+    assert client.post(url, headers=_auth(approver_token)).status_code == 403
+    assert client.post(url).status_code == 401
+    assert client.post("/api/principals/99999/audit-identity/erase", headers=ADMIN).status_code == 404

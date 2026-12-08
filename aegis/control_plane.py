@@ -1131,6 +1131,25 @@ def rotate_principal(principal_id: int) -> dict[str, Any]:
     return {"principal": principal, "token": token}
 
 
+@app.post("/api/principals/{principal_id}/audit-identity/erase", dependencies=PRINCIPALS)
+def erase_principal_audit_identity(principal_id: int) -> dict[str, Any]:
+    """Remove a principal's client addresses from the audit log, keeping the entries.
+
+    For a data-subject erasure request: the audit trail of what was approved stays intact,
+    but the addresses the principal acted from are deleted.
+    """
+    _principals_configured()
+    principal = next((p for p in store.list_principals() if p["id"] == principal_id), None)
+    if principal is None:
+        raise HTTPException(status_code=404, detail="Principal not found")
+    erased = store.erase_audit_identity(principal["name"])
+    _audit(
+        "principal_audit_identity_erase",
+        {"principal_id": principal_id, "name": principal["name"], "entries": erased},
+    )
+    return {"principal": principal, "erased": erased}
+
+
 # ─── Chaos & Telemetry ────────────────────────────────────────────────────────
 
 @app.post("/api/chaos", response_model=ChaosResponse, dependencies=CHAOS)

@@ -31,6 +31,8 @@ curl http://localhost:8000/api/principals
 curl -X POST http://localhost:8000/api/principals/2/rotate -H "Authorization: Bearer $AEGIS_API_KEY"
 curl -X POST http://localhost:8000/api/principals/2/disable -H "Authorization: Bearer $AEGIS_API_KEY"
 curl -X POST http://localhost:8000/api/principals/2/enable -H "Authorization: Bearer $AEGIS_API_KEY"
+# Erasure request: drop the client addresses recorded for principal 2 in the audit log (entries stay)
+curl -X POST http://localhost:8000/api/principals/2/audit-identity/erase -H "Authorization: Bearer $AEGIS_API_KEY"
 ```
 
 Principal management needs `AEGIS_API_KEY` set and answers 503 without it, because an unauthenticated demo must not mint credentials. Named principals are also checked only while `AEGIS_API_KEY` is set; unsetting it returns to the open demo mode described above. Treat tokens like any bearer credential: keep them out of URLs and logs.
