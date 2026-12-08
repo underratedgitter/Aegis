@@ -69,6 +69,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 
+- The engine reads a cycle's signals in parallel (at most 8 at a time, evaluated in catalog
+  order so results are unchanged) and runs investigations on a pool of 4 threads instead of
+  one thread per incident. Queued investigations are dropped at shutdown and resume on the
+  next start.
+
 - The release workflow is split into `verify`, `image` and `release` jobs with
   per-job token scopes (nothing by default). The changelog section is required before
   the image is built, the image is scanned with Trivy before any registry login, and the

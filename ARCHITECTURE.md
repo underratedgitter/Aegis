@@ -194,7 +194,7 @@ Engine rule fires (checkout error rate > 15%, or SLO burn above its configured t
         ↓
 Incident Engine detects → Creates incident in SQLite
         ↓
-Agent Investigator runs in background thread
+Agent Investigator runs on a capped background pool (4 at once)
         ↓
   ┌─ Queries Prometheus (metrics)
   ├─ Reads JSONL logs

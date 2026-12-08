@@ -7,6 +7,7 @@ import math
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SHUTDOWN_JOIN_SECONDS = 15.0
+
+# Signals are read in parallel, so a slow Prometheus costs one round trip per cycle instead of
+# one per rule; the bound keeps a large catalog from opening a flood of connections.
+READ_WORKERS = 8
+
+# Investigations (an LLM call can take a minute) run on this many threads; the rest queue, so a
+# burst of incidents cannot start a thread each.
+MAX_INVESTIGATIONS = 4
 
 # How many incidents to scan for a recently resolved one to reopen.
 RECENT_INCIDENT_LOOKBACK = 1000
@@ -92,7 +101,8 @@ class IncidentEngine:
         self.agent = AgentInvestigator(settings, store, telemetry)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._investigations: set[threading.Thread] = set()
+        self._investigation_pool: ThreadPoolExecutor | None = None
+        self._investigations: set[Future[None]] = set()
         self._investigations_lock = threading.Lock()
         self._misses: dict[str, int] = {}
         self._degraded: set[str] = set()
@@ -127,13 +137,19 @@ class IncidentEngine:
         """
         self._stop.set()
         deadline = time.monotonic() + timeout
-        with self._investigations_lock:
-            workers = [*self._investigations]
+        # The loop goes first: it is the only thing that starts investigations.
         if self._thread:
-            workers.append(self._thread)
-        for worker in workers:
-            worker.join(timeout=max(0.0, deadline - time.monotonic()))
-        if any(worker.is_alive() for worker in workers):
+            self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._investigations_lock:
+            pool, self._investigation_pool = self._investigation_pool, None
+        if pool:
+            # Queued investigations are dropped: their incidents are still "investigating", so
+            # the next start resumes them. Cancelling discards them from the set below.
+            pool.shutdown(wait=False, cancel_futures=True)
+        with self._investigations_lock:
+            running = [*self._investigations]
+        not_done = wait(running, timeout=max(0.0, deadline - time.monotonic())).not_done
+        if not_done or (self._thread and self._thread.is_alive()):
             logger.warning("incident engine still busy after %.0fs; shutting down anyway", timeout)
 
     def _resume_interrupted_investigations(self) -> None:
@@ -247,7 +263,14 @@ class IncidentEngine:
         which is healthy. When that cannot be confirmed it is missing data, which says
         nothing about health.
         """
-        readings = {rule.name: self._read(rule) for rule in self.rules}
+        # map() yields in rule order, so the result does not depend on which read finishes first.
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(READ_WORKERS, len(self.rules))), thread_name_prefix="aegis-read"
+        ) as pool:
+            readings = {
+                rule.name: reading
+                for rule, reading in zip(self.rules, pool.map(self._read, self.rules), strict=True)
+            }
         resolved: dict[str, Reading] = {}
         for name, reading in readings.items():
             empty = reading.available and reading.value is None
@@ -420,19 +443,20 @@ class IncidentEngine:
         )
 
     def _spawn_investigation(self, incident_id: str) -> None:
-        """Investigate in a background thread that `stop()` can wait for."""
-
-        def work() -> None:
-            try:
-                self._investigate(incident_id)
-            finally:
-                with self._investigations_lock:
-                    self._investigations.discard(threading.current_thread())
-
-        worker = threading.Thread(target=work, name=f"investigate-{incident_id}", daemon=True)
+        """Queue an investigation on the capped pool; `stop()` waits for the running ones."""
         with self._investigations_lock:
-            self._investigations.add(worker)
-        worker.start()
+            if self._investigation_pool is None:
+                self._investigation_pool = ThreadPoolExecutor(
+                    max_workers=MAX_INVESTIGATIONS, thread_name_prefix="aegis-investigate"
+                )
+            future = self._investigation_pool.submit(self._investigate, incident_id)
+            self._investigations.add(future)
+        # Outside the lock: a finished future runs its callback at once.
+        future.add_done_callback(self._investigation_done)
+
+    def _investigation_done(self, future: Future[None]) -> None:
+        with self._investigations_lock:
+            self._investigations.discard(future)
 
     def _investigate(self, incident_id: str) -> None:
         """Run agent investigation in a background thread; it never dies with the incident stuck."""
