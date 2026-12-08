@@ -13,15 +13,17 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from aegis.agent import AgentInvestigator
+from aegis.alertmanager import map_alert
 from aegis.anomaly import RollingZScoreDetector
 from aegis.catalog import DEFAULT_CATALOG
-from aegis.models import BLIND_ROOT, AlertRule, Severity
+from aegis.models import ALERTMANAGER_ROOT_PREFIX, BLIND_ROOT, AlertRule, Severity
 from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
 from aegis.storage import Store, utc_now
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Sequence
 
+    from aegis.models import AlertmanagerAlert
     from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.telemetry import Telemetry
@@ -394,6 +396,43 @@ class IncidentEngine:
             self._spawn_investigation(incident["id"])
         return incident
 
+    def ingest_alerts(self, alerts: Sequence[AlertmanagerAlert]) -> dict[str, int]:
+        """File Alertmanager alerts as incidents, and resolve the ones it says have resolved.
+
+        Each distinct alertname and service is one incident, opened or refreshed like a polled
+        signal (so notifications and reopening behave the same). The polling engine never reads
+        these signals, so Alertmanager's `resolved` is the only thing that closes them.
+        """
+        counts = {"received": len(alerts), "opened": 0, "updated": 0, "resolved": 0, "ignored": 0}
+        for alert in alerts:
+            mapped = map_alert(alert)
+            if mapped is None:
+                counts["ignored"] += 1
+            elif alert.status == "resolved":
+                counts["resolved" if self._resolve_external(mapped.root) else "ignored"] += 1
+            else:
+                existed = self.store.find_active_by_root(mapped.root) is not None
+                self._record(mapped.root, mapped.title, mapped.severity, mapped.evidence)
+                counts["updated" if existed else "opened"] += 1
+        return counts
+
+    def _resolve_external(self, root: str) -> bool:
+        """Resolve the active incident for an alert Alertmanager reports resolved."""
+        incident = self.store.find_active_by_root(root)
+        if incident is None:
+            return False
+        resolved = self.store.merge_incident(
+            incident["id"],
+            status="resolved",
+            resolved_at=utc_now(),
+            only_if_status=AUTO_RESOLVABLE | {"investigating"},
+        )
+        if not resolved:
+            return False
+        self.store.add_event(incident["id"], "resolved", "Alertmanager reports the alert resolved")
+        self._notify(EVENT_RESOLVED, resolved, resolution="alertmanager")
+        return True
+
     def _reopen_recent(self, root: str) -> bool:
         """Reopen the incident for this root cause if it resolved within the cooldown."""
         cooldown = self.settings.reopen_cooldown_seconds
@@ -487,7 +526,12 @@ class IncidentEngine:
         accumulates misses nor resolves, so a Prometheus outage cannot close it.
         """
         active = self.store.active_incidents()
-        active_ids = {incident["id"] for incident in active}
+        # Alertmanager incidents are closed by Alertmanager, not by this engine's silence.
+        active_ids = {
+            incident["id"]
+            for incident in active
+            if not incident["root_cause_key"].startswith(ALERTMANAGER_ROOT_PREFIX)
+        }
 
         degraded = {
             incident["id"]

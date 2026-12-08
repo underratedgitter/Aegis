@@ -56,6 +56,9 @@ class InvestigationMode(StrEnum):
 # Incident vocabulary shared by detection (which raises these) and remediation (which refuses them).
 # Root cause under which prolonged telemetry blindness is recorded.
 BLIND_ROOT = "telemetry:blind"
+# Root causes of incidents filed from Alertmanager notifications start with this. The polling
+# engine never sees their signal, so it must not auto-resolve them, and Aegis has no fix for them.
+ALERTMANAGER_ROOT_PREFIX = "alertmanager:"
 
 
 class RemediationAction(StrEnum):
@@ -143,6 +146,22 @@ class ApprovalRequest(BaseModel):
     approver: str = Field(
         default="human-operator", min_length=2, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._@+-]*$"
     )
+
+
+class AlertmanagerAlert(BaseModel):
+    """One alert of an Alertmanager webhook (payload version 4); fields Aegis does not use are ignored."""
+
+    status: Literal["firing", "resolved"] = "firing"
+    labels: dict[str, str] = Field(default_factory=dict)
+    annotations: dict[str, str] = Field(default_factory=dict)
+    startsAt: str | None = None  # noqa: N815  (Alertmanager's field name)
+    fingerprint: str | None = None
+
+
+class AlertmanagerWebhook(BaseModel):
+    """The body Alertmanager POSTs to a webhook receiver."""
+
+    alerts: list[AlertmanagerAlert] = Field(max_length=500)
 
 
 class ResolveRequest(ApprovalRequest):

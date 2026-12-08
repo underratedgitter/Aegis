@@ -9,6 +9,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 
+- `POST /api/v1/alertmanager`: an Alertmanager webhook receiver. Firing alerts open or
+  refresh one incident per `alertname` and service, resolved alerts close it, and
+  notifications work as for polled incidents. It needs the new `ingest` permission (held by
+  `responder` and above), caps untrusted label and annotation text, is audited, and the
+  incidents are findings-only (no automated fix, never auto-resolved by polling). See
+  `docs/api.md`.
+
 - `AEGIS_AUDIT_RETENTION_DAYS` prunes audit entries older than that many days in the
   engine's hourly retention pass (default `0`: keep everything, as before). Admins can
   also `POST /api/principals/{id}/audit-identity/erase` to remove a principal's client

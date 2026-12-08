@@ -38,6 +38,7 @@ from aegis.http_security import (
 )
 from aegis.logging_utils import configure_logging
 from aegis.models import (
+    AlertmanagerWebhook,
     ApprovalRequest,
     ApprovalResponse,
     ChaosRequest,
@@ -369,6 +370,11 @@ RESOLVE = [
     Depends(_bind_audit_origin),
     Depends(verify_api_key),
     Depends(require(Permission.RESOLVE)),
+]
+INGEST = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.INGEST)),
 ]
 ENGINE_RUN = [
     Depends(_bind_audit_origin),
@@ -1207,6 +1213,14 @@ def logs(service: str | None = Query(None, max_length=64), limit: int = 40) -> l
 def runbooks() -> list[Runbook]:
     directory = Path(settings.runbook_dir)
     return [Runbook(slug=path.stem, title=path.stem.replace("-", " ").title()) for path in sorted(directory.glob("*.md"))]
+
+
+@app.post("/api/v1/alertmanager", dependencies=INGEST)
+def alertmanager_webhook(body: AlertmanagerWebhook) -> dict[str, int]:
+    """Receive an Alertmanager webhook: firing alerts open or refresh incidents, resolved ones close them."""
+    counts = engine.ingest_alerts(body.alerts)
+    _audit("alertmanager_ingest", dict(counts))
+    return counts
 
 
 @app.post("/api/engine/run-once", dependencies=ENGINE_RUN)

@@ -77,7 +77,9 @@ class TestNoJitter:
 
 
 # Routes for scripts and other systems, which the control room has no screen for.
-API_ONLY_ROUTES = frozenset({"/api/principals/{principal_id}/audit-identity/erase"})
+API_ONLY_ROUTES = frozenset(
+    {"/api/principals/{principal_id}/audit-identity/erase", "/api/v1/alertmanager"}
+)
 
 
 class TestEveryEndpointIsReachable:
