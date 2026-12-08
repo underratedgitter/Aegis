@@ -57,6 +57,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+
+- Everything sent to the LLM investigator (the incident summary and every tool result) is
+  scrubbed first: email addresses, IP addresses, bearer and `Authorization` credentials, JWTs,
+  common API key formats, `password=`/`token=`-style values and long hex strings are replaced
+  with `[redacted:<kind>]`. Stored evidence is unchanged.
 - `SECURITY.md` lists 2.x as the supported release line; it still named 1.x.
 - **Breaking:** the control plane no longer sends `AEGIS_API_KEY` to services'
   admin APIs. It sends the new `AEGIS_SERVICE_KEY`, the demo services accept only
