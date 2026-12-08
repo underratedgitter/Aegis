@@ -17,6 +17,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- **Breaking:** the control plane no longer sends `AEGIS_API_KEY` to services'
+  admin APIs. It sends the new `AEGIS_SERVICE_KEY`, the demo services accept only
+  that key, and Aegis refuses to start when the two keys are equal. A compromised
+  service used to hold a credential that was admin on the control plane.
+  **Upgrading:** generate a second key and set `AEGIS_SERVICE_KEY` on the control
+  plane and on every service with an `admin_url`; remove `AEGIS_API_KEY` from the
+  services. Compose passes it to all three containers (`make start` generates it).
+  In Kubernetes create the `aegis-service-secrets` Secret holding
+  `AEGIS_SERVICE_KEY`: the control plane imports it next to `aegis-secrets`, and
+  the demo services import only it. Until it is set, Execute and fault injection
+  are refused with a message naming `AEGIS_SERVICE_KEY`.
 - Approvals, resolutions, their events and every audit entry that names an approver
   carry `actor_verified`: `true` when a principal's token proved the name, `false`
   when the shared `AEGIS_API_KEY` (or the open demo) recorded a typed name. The

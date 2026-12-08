@@ -39,7 +39,7 @@ def build(tmp_path, telemetry, *, audit=None, window=10, interval=1, cycles=2):
         db_path=str(tmp_path / "db.sqlite"),
         checkout_url="http://checkout",
         inventory_url="http://inventory",
-        api_key="test-key",
+        service_key="test-key",
         remediation_backoff_ms=0,
         remediation_verify_seconds=window,
         remediation_verify_interval=interval,

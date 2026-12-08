@@ -203,6 +203,8 @@ def _check_rate_limit(client_ip: str, mutation: bool = False) -> None:
 # ─── Authentication ───────────────────────────────────────────────────────────
 
 API_KEY = settings.api_key
+# What the control plane presents to services' admin APIs; services never see API_KEY.
+SERVICE_KEY = settings.service_key
 _auth_failures = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_window)
 # The shared key authenticates as this admin principal; named principals live in SQLite.
 SHARED_KEY_PRINCIPAL = "operator"
@@ -1020,6 +1022,11 @@ def chaos(request: ChaosRequest) -> ChaosResponse:
             status_code=503,
             detail="Fault injection disabled: set AEGIS_API_KEY.",
         )
+    if not SERVICE_KEY.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Fault injection disabled: set AEGIS_SERVICE_KEY for the services' admin API.",
+        )
     target = settings.catalog.remediation_targets.get(request.service)
     if target is None:
         raise HTTPException(status_code=404, detail=f"{request.service} is not in the service catalog")
@@ -1027,7 +1034,7 @@ def chaos(request: ChaosRequest) -> ChaosResponse:
         response = httpx.post(
             f"{target.rstrip('/')}/admin/faults",
             json=request.model_dump(exclude={"service"}),
-            headers=bearer_header(API_KEY),
+            headers=bearer_header(SERVICE_KEY),
             timeout=5,
         )
         response.raise_for_status()

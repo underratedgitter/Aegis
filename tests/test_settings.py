@@ -24,6 +24,19 @@ class TestEnvironmentResolution:
         monkeypatch.setenv("AEGIS_DB_PATH", "/from/env.db")
         assert Settings(db_path="/explicit.db").db_path == "/explicit.db"
 
+    def test_the_service_key_must_differ_from_the_admin_key(self):
+        """A service that holds the admin key could act as an admin on the control plane."""
+        with pytest.raises(SettingsError, match="AEGIS_SERVICE_KEY must differ from AEGIS_API_KEY"):
+            Settings(api_key="same-key", service_key="same-key")
+        # Header whitespace is stripped, so padding does not make a different credential.
+        with pytest.raises(SettingsError, match="AEGIS_SERVICE_KEY must differ from AEGIS_API_KEY"):
+            Settings(api_key="same-key", service_key=" same-key\n")
+
+    def test_distinct_keys_are_accepted(self):
+        settings = Settings(api_key="admin-key", service_key="service-key")
+        assert settings.service_key == "service-key"
+        assert "service-key" not in repr(settings)
+
     def test_integer_env_is_parsed(self, monkeypatch):
         monkeypatch.setenv("AEGIS_POLL_SECONDS", "17")
         assert Settings().poll_seconds == 17

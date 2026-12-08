@@ -35,6 +35,8 @@ SHARED = frozenset(
         "AEGIS_AUTH_FAIL_MAX",
         "AEGIS_AUTH_FAIL_WINDOW",
         "AEGIS_MAX_BODY_BYTES",
+        # The control plane sends it; the demo services check it.
+        "AEGIS_SERVICE_KEY",
     }
 )
 
@@ -76,6 +78,12 @@ def test_variable_is_passed_with_the_settings_default(name, attribute, service):
     assert match, f"{service} must pass {name} as ${{{name}:-default}}, got {value!r}"
     default = getattr(Settings(), attribute)
     assert match.group(1) == (str(default).lower() if isinstance(default, bool) else str(default))
+
+
+@pytest.mark.parametrize("service", ["checkout", "inventory"])
+def test_demo_services_never_receive_the_admin_key(service):
+    # A compromised service must not hold a credential that is admin on the control plane.
+    assert "AEGIS_API_KEY" not in COMPOSE["services"][service]["environment"]
 
 
 def test_prometheus_does_not_expose_unauthenticated_lifecycle_endpoints():

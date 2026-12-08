@@ -141,7 +141,7 @@ stateDiagram-v2
 | **SQL Injection** | Parameterized queries throughout `storage.py` |
 | **Path Traversal** | `Path(slug).name` in `_read_runbook()` |
 | **Timing Attacks** | `hmac.compare_digest()` for API key comparison |
-| **Auth on state changes** | `AEGIS_API_KEY` guards every mutating control-plane route; demo `/admin/*` routes require the same key and fail closed when it is unset |
+| **Auth on state changes** | `AEGIS_API_KEY` guards every mutating control-plane route; demo `/admin/*` routes require the separate `AEGIS_SERVICE_KEY` (never the admin key) and fail closed when it is unset |
 | **Role separation** | Principal tokens are checked against a deny-by-default permission matrix: viewers cannot respond, responders cannot approve or execute, and principals, chaos and notification settings are admin-only |
 | **Bounded memory** | Audit buffer and rate-limit buckets are capped and evicted |
 | **Input Validation** | Pydantic models with regex patterns for fault types |
@@ -158,7 +158,7 @@ stateDiagram-v2
 
 | Risk | Severity | Mitigation |
 |------|----------|------------|
-| **Demo services' `/admin/*` require an API key** | Mitigated | `AEGIS_API_KEY` is required; Compose publishes all ports on `127.0.0.1` by default |
+| **Demo services' `/admin/*` require an API key** | Mitigated | `AEGIS_SERVICE_KEY` is required, and the services never receive `AEGIS_API_KEY`, so a compromised service holds no control-plane credential; Compose publishes all ports on `127.0.0.1` by default |
 | **Grafana anonymous admin** | Fixed | Anonymous access is disabled and Grafana binds to loopback by default |
 | **CORS** | Mitigated | Off by default (same-origin only); `AEGIS_CORS_ORIGINS` lists explicit origins, wildcards are rejected and credentials are never allowed |
 | **In-memory rate limiting** | Low (single instance) | Separate read and mutation budgets per client address; use a shared store for multi-instance deployments |

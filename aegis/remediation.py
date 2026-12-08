@@ -216,9 +216,9 @@ class RemediationExecutor:
             raise RemediationError(reason)
         action, target = self.ensure_permitted(recommendation)
 
-        if not self.settings.api_key.strip():
+        if not self.settings.service_key.strip():
             raise RemediationError(
-                "AEGIS_API_KEY is required before remediation can call the service admin API"
+                "AEGIS_SERVICE_KEY is required before remediation can call the service admin API"
             )
 
         payload: dict[str, Any]
@@ -355,7 +355,7 @@ class RemediationExecutor:
             sent.attempts = attempt
             try:
                 response = self._client.post(
-                    url, json=payload, headers=bearer_header(self.settings.api_key)
+                    url, json=payload, headers=bearer_header(self.settings.service_key)
                 )
                 response.raise_for_status()
             except (httpx.HTTPError, httpx.InvalidURL) as exc:

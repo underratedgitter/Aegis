@@ -8,20 +8,24 @@ cd "$project_dir"
 # shellcheck source=scripts/ports.sh
 source "$project_dir/scripts/ports.sh"
 
-# Fault injection and remediation are disabled without a shared admin key.
-# Generate a local key once so `make start` keeps the demo usable.
-if [[ -z "${AEGIS_API_KEY:-}" ]]; then
-  if [[ -f .env ]] && grep -q '^AEGIS_API_KEY=.' .env; then
-    AEGIS_API_KEY="$(grep '^AEGIS_API_KEY=' .env | tail -1 | cut -d= -f2-)"
-    export AEGIS_API_KEY
+# Fault injection and remediation are disabled without the admin key and the separate
+# key the control plane sends to the services. Generate each once, independently, so
+# `make start` keeps the demo usable and the services never hold the admin key.
+ensure_key() {
+  local name="$1"
+  if [[ -n "${!name:-}" ]]; then
+    export "${name?}"
+  elif [[ -f .env ]] && grep -q "^${name}=." .env; then
+    export "${name}=$(grep "^${name}=" .env | tail -1 | cut -d= -f2-)"
   else
-    AEGIS_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-    export AEGIS_API_KEY
+    export "${name}=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
     touch .env
-    printf '\nAEGIS_API_KEY=%s\n' "$AEGIS_API_KEY" >> .env
-    echo "Generated AEGIS_API_KEY in .env; admin/fault endpoints are key-protected."
+    printf '\n%s=%s\n' "$name" "${!name}" >> .env
+    echo "Generated ${name} in .env."
   fi
-fi
+}
+ensure_key AEGIS_API_KEY
+ensure_key AEGIS_SERVICE_KEY
 
 grafana_port="${GRAFANA_PORT:-3001}"
 checkout_port="${CHECKOUT_PORT:-8080}"

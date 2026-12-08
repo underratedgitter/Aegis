@@ -57,14 +57,18 @@ jobs:
           kubectl patch storageclass local-path \
             -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
 
-      - name: Create the namespace and API key
+      - name: Create the namespace, API key and service key
         run: |
           key="$(openssl rand -hex 32)"
+          service_key="$(openssl rand -hex 32)"
           echo "::add-mask::$key"
+          echo "::add-mask::$service_key"
           echo "AEGIS_API_KEY=$key" >> "$GITHUB_ENV"
           kubectl create namespace "${{ matrix.namespace }}"
           kubectl -n "${{ matrix.namespace }}" create secret generic aegis-secrets \
             --from-literal=AEGIS_API_KEY="$key"
+          kubectl -n "${{ matrix.namespace }}" create secret generic aegis-service-secrets \
+            --from-literal=AEGIS_SERVICE_KEY="$service_key"
 
       - name: Apply the manifests and wait for readiness
         run: |

@@ -122,7 +122,7 @@ def test_remediation_failure_events_carry_no_url(tmp_path, monkeypatch):
     settings = Settings(
         db_path=str(tmp_path / "db.sqlite"),
         inventory_url="http://admin:hunter2@inventory.internal",
-        api_key="test-key",
+        service_key="test-key",
     )
     store = Store(settings.db_path)
     store.upsert_incident("inc-1", "t", "high", "dependency:inventory", {"n": 0})

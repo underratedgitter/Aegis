@@ -58,7 +58,7 @@ def build(tmp_path, *, telemetry=None, audit=None, **overrides):
         db_path=str(tmp_path / "db.sqlite"),
         checkout_url="http://checkout",
         inventory_url="http://inventory",
-        api_key="test-key",
+        service_key="test-key",
         **{**defaults, **overrides},
     )
     store = Store(settings.db_path)

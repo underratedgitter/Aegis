@@ -236,6 +236,9 @@ class Settings:
 
     # Security
     api_key: str = _secret_env("AEGIS_API_KEY")
+    # Sent to services' admin APIs (remediation, fault injection). Never AEGIS_API_KEY:
+    # a service that held the admin key could act as an admin on the control plane.
+    service_key: str = _secret_env("AEGIS_SERVICE_KEY")
     rate_limit_window: int = _env_int("AEGIS_RATE_LIMIT_WINDOW", 60)
     rate_limit_max: int = _env_int("AEGIS_RATE_LIMIT_MAX", 100)
     rate_limit_mutation_max: int = _env_int("AEGIS_RATE_LIMIT_MUTATION_MAX", 30)
@@ -314,6 +317,11 @@ class Settings:
                     f"AEGIS_PAGERDUTY_ROUTING_KEY must be at most "
                     f"{MAX_PAGERDUTY_ROUTING_KEY_CHARS} characters"
                 )
+        if self.service_key.strip() and self.service_key.strip() == self.api_key.strip():
+            problems.append(
+                "AEGIS_SERVICE_KEY must differ from AEGIS_API_KEY: services must not hold "
+                "the control plane's admin key"
+            )
         problems.extend(self._backend_credential_problems())
         problems.extend(self._pause_window_problems())
         problems.extend(self._notification_timezone_problems())

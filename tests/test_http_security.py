@@ -376,7 +376,7 @@ class TestStartupWarning:
 class TestDemoServiceHardening:
     @pytest.fixture
     def svc(self, monkeypatch):
-        monkeypatch.setenv("AEGIS_API_KEY", "svc-key")
+        monkeypatch.setenv("AEGIS_SERVICE_KEY", "svc-key")
         monkeypatch.setattr(service, "_auth_failures", AuthFailureLimiter(2, 60))
         return TestClient(service.app, raise_server_exceptions=False)
 
