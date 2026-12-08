@@ -14,4 +14,4 @@ resources:
 # tests/test_k8s_manifests.py keeps this tag equal to the package version.
 images:
   - name: ghcr.io/underratedgitter/aegis
-    newTag: 2.2.1
+    newTag: 2.3.0
