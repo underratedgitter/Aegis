@@ -136,6 +136,20 @@ def test_investigation_threads_are_capped_and_the_rest_wait(tmp_path, monkeypatc
     assert work.peak == 2
 
 
+def test_investigation_workers_are_daemon_threads(tmp_path):
+    # A non-daemon worker would hold the process open through a slow LLM call at shutdown.
+    engine, _ = make_engine(tmp_path, SlowTelemetry(delay=0))
+    work = engine._investigate = BlockingInvestigations()  # type: ignore[method-assign]
+    engine._spawn_investigation("inc-1")
+    assert wait_until(lambda: work.running == 1)
+
+    workers = [t for t in threading.enumerate() if t.name.startswith("aegis-investigate")]
+
+    assert workers and all(t.daemon for t in workers)
+    work.release.set()
+    engine.stop()
+
+
 def test_stopping_cancels_queued_investigations_and_waits_for_running_ones(tmp_path, monkeypatch):
     monkeypatch.setattr(incidents, "MAX_INVESTIGATIONS", 1)
     engine, _ = make_engine(tmp_path, SlowTelemetry(delay=0))
