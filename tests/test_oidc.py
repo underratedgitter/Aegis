@@ -23,7 +23,15 @@ from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app, store
-from aegis.oidc import OidcClient, role_for_groups
+from aegis.oidc import (
+    MAX_PENDING_PER_ADDRESS,
+    MAX_SESSIONS_PER_SUBJECT,
+    TRANSACTION_TTL_SECONDS,
+    OidcBusyError,
+    OidcClient,
+    OidcError,
+    role_for_groups,
+)
 from aegis.rbac import Role
 from aegis.settings import Settings, SettingsError
 
@@ -301,6 +309,65 @@ class TestLogin:
         assert request["redirect_uri"] == REDIRECT_URI
         assert request["client_id"] == CLIENT_ID
         assert request["client_secret"] == "client-secret"
+
+
+def _login(oidc, idp, address: str = "10.0.0.1", **claims):
+    url, state = oidc.begin(address)
+    idp.id_token = idp.sign(nonce=parse_qs(urlsplit(url).query)["nonce"][0], **claims)
+    return oidc.complete("auth-code", state, state), state
+
+
+class TestFloodLimits:
+    @pytest.fixture
+    def oidc(self, idp) -> OidcClient:
+        return OidcClient(_settings(), http=httpx.Client(transport=httpx.MockTransport(idp.handler)))
+
+    def test_one_address_cannot_evict_another_addresss_pending_login(self, oidc, idp):
+        victim_url, victim_state = oidc.begin("10.0.0.1")
+        first_attacker = oidc.begin("10.0.0.2")[1]
+        for _ in range(MAX_PENDING_PER_ADDRESS):
+            oidc.begin("10.0.0.2")
+
+        with pytest.raises(OidcError, match="expired or already used"):
+            oidc.complete("auth-code", first_attacker, first_attacker)
+        idp.id_token = idp.sign(nonce=parse_qs(urlsplit(victim_url).query)["nonce"][0])
+        assert oidc.complete("auth-code", victim_state, victim_state).subject == "user-1"
+
+    def test_a_full_table_refuses_new_logins_instead_of_evicting(self, oidc, idp, monkeypatch):
+        monkeypatch.setattr("aegis.oidc.MAX_PENDING_LOGINS", 2)
+        waiting = [oidc.begin(f"10.0.0.{n}") for n in (1, 2)]
+
+        with pytest.raises(OidcBusyError):
+            oidc.begin("10.0.0.3")
+        url, state = waiting[0]
+        idp.id_token = idp.sign(nonce=parse_qs(urlsplit(url).query)["nonce"][0])
+        assert oidc.complete("auth-code", state, state).subject == "user-1"
+
+    def test_an_expired_pending_login_frees_room(self, idp, monkeypatch):
+        monkeypatch.setattr("aegis.oidc.MAX_PENDING_LOGINS", 1)
+        now = [0.0]
+        oidc = OidcClient(
+            _settings(), http=httpx.Client(transport=httpx.MockTransport(idp.handler)), clock=lambda: now[0]
+        )
+        oidc.begin("10.0.0.1")
+        now[0] = TRANSACTION_TTL_SECONDS + 1
+
+        assert oidc.begin("10.0.0.2")
+
+    def test_the_login_route_answers_503_when_the_table_is_full(self, client, monkeypatch):
+        monkeypatch.setattr("aegis.oidc.MAX_PENDING_LOGINS", 1)
+        other = TestClient(app, base_url="https://testserver", client=("203.0.113.9", 5000), follow_redirects=False)
+        assert other.get("/auth/login").status_code == 302
+
+        assert client.get("/auth/login").status_code == 503
+
+    def test_one_subject_cannot_evict_another_subjects_session(self, oidc, idp):
+        bystander, _ = _login(oidc, idp, sub="user-2")
+        sessions = [_login(oidc, idp, sub="user-1")[0] for _ in range(MAX_SESSIONS_PER_SUBJECT + 1)]
+
+        assert oidc.session(sessions[0].id) is None
+        assert all(oidc.session(s.id) is not None for s in sessions[1:])
+        assert oidc.session(bystander.id) is not None
 
 
 class TestCallback:

@@ -50,7 +50,11 @@ JWKS_TTL_SECONDS = 3600
 JWKS_REFRESH_MINIMUM_SECONDS = 60
 TRANSACTION_TTL_SECONDS = 600
 MAX_PENDING_LOGINS = 1024
+# A client address that starts more logins than this loses its own oldest, never anyone else's.
+MAX_PENDING_PER_ADDRESS = 8
 MAX_SESSIONS = 4096
+# Signing in again (another browser, another tab) ends a person's oldest session past this many.
+MAX_SESSIONS_PER_SUBJECT = 5
 _UNSAFE_NAME_CHARACTERS = re.compile(r"[^A-Za-z0-9 ._@+-]")
 MAX_NAME_CHARS = 80 - len(NAME_PREFIX)
 NAME_TAG_CHARS = 8
@@ -58,6 +62,10 @@ NAME_TAG_CHARS = 8
 
 class OidcError(Exception):
     """A sign-in or IdP failure. The message is safe to log and audit: it never holds a token."""
+
+
+class OidcBusyError(OidcError):
+    """Too many sign-ins are waiting on the IdP; try again shortly."""
 
 
 class OidcAccessDeniedError(OidcError):
@@ -81,6 +89,7 @@ class OidcSession:
 
 @dataclass(frozen=True)
 class _Pending:
+    address: str
     nonce: str
     verifier: str
     expires_at: float
@@ -140,8 +149,13 @@ class OidcClient:
 
     # ─── Login ────────────────────────────────────────────────────────────────
 
-    def begin(self) -> tuple[str, str]:
-        """The IdP URL to send the browser to, and the state it must present on the way back."""
+    def begin(self, address: str) -> tuple[str, str]:
+        """
+        The IdP URL to send the browser to, and the state it must present on the way back.
+
+        Raises OidcBusyError when the table of waiting logins is full, rather than evicting one
+        that belongs to someone else.
+        """
         provider = self._discover()
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
@@ -150,9 +164,12 @@ class OidcClient:
         with self._lock:
             for key in [k for k, v in self._pending.items() if v.expires_at <= now]:
                 del self._pending[key]
-            while len(self._pending) >= MAX_PENDING_LOGINS:
-                del self._pending[next(iter(self._pending))]
-            self._pending[state] = _Pending(nonce, verifier, now + TRANSACTION_TTL_SECONDS)
+            own = [k for k, v in self._pending.items() if v.address == address]
+            for key in own[: max(0, len(own) - MAX_PENDING_PER_ADDRESS + 1)]:
+                del self._pending[key]
+            if len(self._pending) >= MAX_PENDING_LOGINS:
+                raise OidcBusyError("too many sign-ins in progress")
+            self._pending[state] = _Pending(address, nonce, verifier, now + TRANSACTION_TTL_SECONDS)
         query = urlencode(
             {
                 "response_type": "code",
@@ -311,6 +328,9 @@ class OidcClient:
         )
         with self._lock:
             for key in [k for k, v in self._sessions.items() if v.expires_at <= now]:
+                del self._sessions[key]
+            own = [k for k, v in self._sessions.items() if v.subject == session.subject]
+            for key in own[: max(0, len(own) - MAX_SESSIONS_PER_SUBJECT + 1)]:
                 del self._sessions[key]
             while len(self._sessions) >= MAX_SESSIONS:
                 del self._sessions[next(iter(self._sessions))]

@@ -73,6 +73,7 @@ from aegis.oidc import (
     TRANSACTION_COOKIE,
     TRANSACTION_TTL_SECONDS,
     OidcAccessDeniedError,
+    OidcBusyError,
     OidcClient,
     OidcError,
     OidcSession,
@@ -1171,14 +1172,15 @@ def _audit_login_failure(request: Request, reason: str) -> None:
 
 
 @app.get("/auth/login", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
-def oidc_login() -> RedirectResponse:
+def oidc_login(request: Request) -> RedirectResponse:
     """Send the browser to the IdP; the state is also pinned to this browser in a cookie."""
     client = _sso()
     try:
-        url, state = client.begin()
+        url, state = client.begin(_client_address(request))
     except OidcError as exc:
         logger.warning("oidc login could not start: %s", exc)
-        raise HTTPException(status_code=502, detail=SSO_UNAVAILABLE) from None
+        status = 503 if isinstance(exc, OidcBusyError) else 502
+        raise HTTPException(status_code=status, detail=SSO_UNAVAILABLE) from None
     response = RedirectResponse(url, status_code=302)
     _set_cookie(response, TRANSACTION_COOKIE, state, "/auth", TRANSACTION_TTL_SECONDS)
     return response
