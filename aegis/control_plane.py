@@ -1210,7 +1210,7 @@ def _start_sign_in(request: Request) -> Response:
         status = 503 if isinstance(exc, OidcBusyError) else 502
         raise HTTPException(status_code=status, detail=SSO_UNAVAILABLE) from None
     response = RedirectResponse(url, status_code=302)
-    _set_cookie(response, TRANSACTION_COOKIE, state, "/auth", TRANSACTION_TTL_SECONDS)
+    _set_cookie(response, TRANSACTION_COOKIE, state, "/", TRANSACTION_TTL_SECONDS)
     return response
 
 
@@ -1232,7 +1232,7 @@ def _finish_sign_in(request: Request, code: str, state: str, error: str) -> Resp
         logger.warning("oidc sign-in refused: %s (sub %s)", exc, exc.subject)
         _audit("oidc_login_failed", {"reason": str(exc), "sub": exc.subject})
         denied = HTMLResponse(ACCESS_DENIED_PAGE, status_code=403)
-        _clear_cookie(denied, TRANSACTION_COOKIE, "/auth")
+        _clear_cookie(denied, TRANSACTION_COOKIE, "/")
         return denied
     except OidcError as exc:
         logger.warning("oidc sign-in refused: %s", exc)
@@ -1247,7 +1247,7 @@ def _finish_sign_in(request: Request, code: str, state: str, error: str) -> Resp
         },
     )
     response = RedirectResponse("/", status_code=303)
-    _clear_cookie(response, TRANSACTION_COOKIE, "/auth")
+    _clear_cookie(response, TRANSACTION_COOKIE, "/")
     _set_cookie(response, SESSION_COOKIE, session.id, "/", client.session_ttl)
     return response
 

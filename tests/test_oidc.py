@@ -44,7 +44,7 @@ CLIENT_ID = "aegis-ui"
 REDIRECT_URI = "https://aegis.example.com/auth/callback"
 MAPPING = "aegis-admins=admin,sre=approver,oncall=responder"
 ADMIN = {"Authorization": "Bearer admin-key"}
-SESSION_COOKIE = "aegis_session"
+SESSION_COOKIE = "__Host-aegis_session"
 RECOMMENDATION = {
     "action": "clear_fault",
     "target": "checkout",
@@ -291,10 +291,27 @@ class TestLogin:
         response = client.get("/auth/login")
         cookie = response.headers["set-cookie"].lower()
 
-        assert "aegis_oidc_tx=" in cookie
+        assert "__host-aegis_oidc_tx=" in cookie
         assert "httponly" in cookie
         assert "secure" in cookie
         assert "samesite=lax" in cookie
+
+    def test_every_cookie_carries_the_host_prefix_requirements(self, client, idp):
+        responses = [
+            client.get("/auth/login"),
+            _sign_in(client, idp),
+            client.post("/auth/logout", headers=_csrf(client)),
+        ]
+
+        cookies = [value for response in responses for value in response.headers.get_list("set-cookie")]
+
+        assert len(cookies) == 4  # set and clear the transaction, set the session, clear it on logout
+        for cookie in cookies:
+            attributes = [part.strip().lower() for part in cookie.split(";")]
+            assert cookie.startswith("__Host-"), cookie
+            assert "secure" in attributes
+            assert "path=/" in attributes
+            assert not [a for a in attributes if a.startswith("domain")]
 
     def test_every_login_gets_fresh_state_nonce_and_challenge(self, client):
         first, second = _begin(client), _begin(client)
@@ -534,7 +551,7 @@ class TestCallback:
         assert response.status_code == 303
         assert response.headers["location"] == "/"
         cookies = [value.lower() for value in response.headers.get_list("set-cookie")]
-        [session] = [value for value in cookies if value.startswith(f"{SESSION_COOKIE}=")]
+        [session] = [value for value in cookies if value.startswith(f"{SESSION_COOKIE.lower()}=")]
         assert "httponly" in session
         assert "secure" in session
         assert "samesite=lax" in session

@@ -28,8 +28,10 @@ from aegis.settings import Settings, oidc_url_problem
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-SESSION_COOKIE = "aegis_session"
-TRANSACTION_COOKIE = "aegis_oidc_tx"
+# The __Host- prefix makes a browser refuse these cookies unless they are Secure, set from this
+# host with Path=/ and no Domain, so a sibling subdomain cannot plant or overwrite them.
+SESSION_COOKIE = "__Host-aegis_session"
+TRANSACTION_COOKIE = "__Host-aegis_oidc_tx"
 # The browser must send this header, copied from /api/me, on every state-changing request
 # made with a session cookie; a bearer token is not ambient, so it needs none.
 CSRF_HEADER = "X-CSRF-Token"

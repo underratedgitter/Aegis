@@ -7,7 +7,7 @@ What you get:
 - The authorization code flow with PKCE (`S256`), a per-login `state` pinned to the browser and a `nonce`. The issuer is discovered from `/.well-known/openid-configuration`.
 - The ID token is accepted only when its signature (against the IdP's JWKS, asymmetric algorithms only), `iss`, `aud` (and `azp` when there are several audiences), `exp`, `iat`, `sub` and `nonce` all check out.
 - The user's IdP groups map to an Aegis [role](../aegis/rbac.py). **Default deny:** a user in no mapped group is refused a session (a `403` page, audited as `oidc_login_failed`) unless you set `AEGIS_OIDC_DEFAULT_ROLE`.
-- A session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) maps to a named principal `oidc:<name>`. Approvals, executions and resolutions made through it record that name with `actor_verified: true`, and the name typed in the UI is ignored, exactly as for a principal's API token.
+- A session cookie (`__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, no `Domain`) maps to a named principal `oidc:<name>`. Approvals, executions and resolutions made through it record that name with `actor_verified: true`, and the name typed in the UI is ignored, exactly as for a principal's API token.
 - Bearer tokens keep working for automation: the shared `AEGIS_API_KEY` and named principal tokens are unchanged, and a request that sends a bearer token is never authenticated by a cookie.
 
 ## Settings
