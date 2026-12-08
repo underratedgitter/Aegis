@@ -82,10 +82,10 @@ spec:
             description: SQLite fails writes when the volume is full. Lower AEGIS_RETENTION_DAYS or grow the claim.
 
         - alert: AegisBackupStale
-          expr: (time() - kube_cronjob_status_last_successful_time{cronjob="backup"} > 129600) or absent(kube_cronjob_status_last_successful_time{cronjob="backup"})
+          expr: time() - kube_cronjob_status_last_successful_time{cronjob="backup"} > 129600
           for: 15m
           labels:
             severity: warning
           annotations:
             summary: No successful Aegis backup in the last 36 hours
-            description: The nightly backup CronJob has not succeeded (or has never run). See docs/operations.md, "Restore on Kubernetes".
+            description: The nightly backup CronJob last succeeded more than 36 hours ago. See docs/operations.md, "Restore on Kubernetes".

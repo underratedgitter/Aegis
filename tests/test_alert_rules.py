@@ -58,6 +58,13 @@ def test_the_rules_cover_the_ways_aegis_itself_fails():
     assert "kube_cronjob_status_last_successful_time" in exprs  # backup age
 
 
+def test_kubernetes_alerts_stay_silent_where_their_metrics_do_not_exist():
+    # absent() fires precisely when the series is missing, which is every Compose install.
+    group = next(group for group in RULES["groups"] if group["name"] == "aegis-kubernetes")
+
+    assert not [rule["alert"] for rule in group["rules"] if "absent(" in rule["expr"]]
+
+
 def test_aegis_metrics_in_the_rules_are_really_exported():
     scraped = TestClient(control_plane.app).get("/metrics").text
     # A counter with no sample yet still declares its name in a TYPE line.

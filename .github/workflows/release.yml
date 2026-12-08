@@ -112,7 +112,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # A multi-architecture image cannot be loaded into the local daemon, so the scan runs
-      # on the amd64 build. Its layers are cached, which makes the push below a re-tag.
+      # on the amd64 build. Its amd64 layers are cached, so the push below only builds arm64 fresh.
       - name: Build the image for scanning
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

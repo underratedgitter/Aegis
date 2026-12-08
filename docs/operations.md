@@ -250,7 +250,7 @@ which Compose's Prometheus also loads (a copy of its groups is in
 | `AegisDatabaseLarge` | `aegis_database_size_bytes` is above 500 MB (the default claim is 1 GiB). |
 | `AegisNotReady` | Kubernetes only: the `control` container has failed readiness for 5 minutes. |
 | `AegisDataVolumeFilling` | Kubernetes only: the `aegis-data` claim is over 85% full. |
-| `AegisBackupStale` | Kubernetes only: the `backup` CronJob has not succeeded in 36 hours, or never has. |
+| `AegisBackupStale` | Kubernetes only: the `backup` CronJob's last success is more than 36 hours old (a CronJob that has never succeeded has no such series and is not caught). |
 
 The Kubernetes-only alerts read kube-state-metrics and kubelet volume metrics, which kube-prometheus-stack
 provides and Compose does not; without those series they never fire. Adjust the thresholds in the rules
