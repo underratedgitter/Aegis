@@ -53,6 +53,27 @@ docker compose run --rm --no-deps -v "$PWD/backups:/restore:ro" control sh -c \
 docker compose start control
 ```
 
+### Principals in production
+
+Give every operator their own principal instead of sharing `AEGIS_API_KEY`: the audit trail then names a person rather than a typed approver, and one credential can be revoked without disturbing anyone else. The shared key stays the bootstrap **admin** credential: keep it in your secret store, use it to create, rotate and disable principals, and for break-glass access when nobody can sign in. With `AEGIS_API_KEY` unset the control plane is an open demo (and refuses principal management with 503), so production always sets it.
+
+Pick the smallest role that does the job (matrix in [Principals and roles](api.md#principals-and-roles)): `viewer` for people who only look, `responder` for whoever investigates and resolves, `approver` for whoever may approve and execute fixes, `admin` for principals, chaos and notification settings. Remember that a `viewer` cannot read the audit log either, because reading it needs `audit:read`.
+
+```bash
+# Mint a principal; the token is printed once and cannot be recovered.
+curl -sS -X POST "$AEGIS_URL/api/principals" \
+  -H "Authorization: Bearer $AEGIS_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"name": "ada", "role": "approver"}'
+
+# Rotate or revoke without restarting Aegis.
+curl -sS -X POST "$AEGIS_URL/api/principals/2/rotate" -H "Authorization: Bearer $AEGIS_API_KEY"
+curl -sS -X POST "$AEGIS_URL/api/principals/2/disable" -H "Authorization: Bearer $AEGIS_API_KEY"
+```
+
+Hand the token over out of band, store it in the same vault as other credentials, and never put it in a URL, a ticket or a shell history. The database holds only SHA-256 hashes, so a lost token is rotated rather than recovered, and a leaked one is rotated immediately: the old value stops authenticating on the next request. Rotate on a schedule you can defend (90 days is a common choice), whenever someone changes role, and on offboarding. Prefer `disable` over deletion — there is no delete endpoint — so the principal stays visible in `GET /api/principals` and its past actions stay attributed.
+
+Principals live in the SQLite database, so they travel with it: `make backup` captures them, a restored volume restores them, and the tokens keep working because the hashes come back with the rows. Treat those backups as credentials. A principal created in a restored copy is just as valid, so rotate after restoring a database you do not fully trust. The control room's Settings view lists principals, mints tokens and offers rotate, enable and disable; it never shows a token after the moment it is created.
+
 ## Reliability
 
 The engine is built to keep running when its dependencies do not.

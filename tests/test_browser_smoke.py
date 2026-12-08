@@ -337,6 +337,21 @@ def test_principal_panel_mints_a_token_and_hides_actions_the_role_lacks(tmp_path
                 # Batch approval needs the approver role, which a responder does not have.
                 responder.goto(f"{base_url}/#/incidents", wait_until="domcontentloaded")
                 expect(responder.locator("#batch-approve")).to_be_hidden(timeout=10_000)
+
+                # The audit trail needs audit:read, which a responder lacks: say so
+                # instead of showing an empty table or a raw 403 banner.
+                responder.goto(f"{base_url}/#/audit", wait_until="domcontentloaded")
+                expect(responder.locator("#audit")).to_contain_text(
+                    "Audit log restricted", timeout=10_000
+                )
+                expect(responder.locator("#audit-filters")).to_be_hidden()
+                expect(responder.locator("#audit table")).to_have_count(0)
+
+                # Runbooks only need the read permission, so every role still sees them.
+                responder.goto(f"{base_url}/#/runbooks", wait_until="domcontentloaded")
+                expect(responder.locator("#runbooks article.runbook")).to_have_count(
+                    4, timeout=10_000
+                )
             finally:
                 browser.close()
     finally:

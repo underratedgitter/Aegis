@@ -1315,7 +1315,18 @@ function auditRowHtml(entry) {
   return `<tr><td class="nowrap"><time datetime="${esc(at)}">${esc(fmtStamp(at))}</time></td><td><span class="badge">${esc(pretty(action))}</span></td><td>${esc(approver ?? "—")}</td><td>${target}</td><td><span class="kv">${details}</span></td></tr>`;
 }
 
+function auditBlockedHtml() {
+  return `<div class="state state-locked">${iconSvg("lock")}<h3>Audit log restricted</h3><p>Your role cannot read the audit trail. An approver or an admin can.</p></div>`;
+}
+
 function renderAudit() {
+  // Reading the trail needs audit:read, which only approvers and admins hold.
+  $("audit-filters").hidden = !can("audit:read");
+  if (!can("audit:read")) {
+    setText("audit-count", "—");
+    setHtml("audit", auditBlockedHtml());
+    return;
+  }
   if (!state.audit) {
     setHtml("audit", pendingHtml("audit", 4));
     return;
@@ -1329,6 +1340,11 @@ function renderAudit() {
 }
 
 async function loadAudit() {
+  // Without the permission the request would only be refused, so do not ask.
+  if (!can("audit:read")) {
+    delete state.errors.audit;
+    return;
+  }
   const action = $("audit-action").value;
   const filter = action ? `&action=${encodeURIComponent(action)}` : "";
   const audit = await getJson(`/api/audit?limit=${encodeURIComponent($("audit-limit").value)}${filter}`, {headers: authHeaders()});
