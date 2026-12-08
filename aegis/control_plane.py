@@ -7,6 +7,7 @@ import contextvars
 import csv
 import io
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -46,7 +47,7 @@ from aegis.http_security import (
     internal_error_response,
     request_id,
 )
-from aegis.logging_utils import configure_logging
+from aegis.logging_utils import QueryRedactingFilter, configure_logging
 from aegis.models import (
     AlertmanagerWebhook,
     ApprovalRequest,
@@ -103,6 +104,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
 logger = configure_logging("aegis-control-plane")
+# The access log would otherwise record the OIDC authorization code and state in /auth/callback?....
+logging.getLogger("uvicorn.access").addFilter(QueryRedactingFilter({"/auth/callback"}))
 settings = Settings()
 settings.ensure_dirs()
 store = Store(

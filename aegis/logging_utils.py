@@ -40,6 +40,28 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, separators=(",", ":"))
 
 
+class QueryRedactingFilter(logging.Filter):
+    """
+    Hide the query string of chosen paths in uvicorn's access log.
+
+    The access log records the whole request line, and the OIDC callback's query holds the
+    authorization code and state. Attach it to the "uvicorn.access" logger.
+    """
+
+    def __init__(self, paths: frozenset[str] | set[str]) -> None:
+        super().__init__()
+        self.paths = frozenset(paths)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn logs (client, method, path with query, HTTP version, status).
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path, _, query = args[2].partition("?")
+            if query and path.rstrip("/") in self.paths:
+                record.args = (*args[:2], f"{path}?[redacted]", *args[3:])
+        return True
+
+
 def configure_logging(service: str, log_path: str | None = None) -> logging.Logger:
     """
     Log JSON to stdout, and to a rotating file when a path is given.

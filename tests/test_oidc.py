@@ -950,6 +950,43 @@ class TestLogout:
         assert client.post("/auth/logout").status_code == 401
 
 
+class TestAccessLog:
+    def test_a_real_uvicorn_never_logs_the_callback_query(self, tmp_path):
+        import logging
+
+        import uvicorn
+
+        lines: list[str] = []
+
+        class Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                lines.append(record.getMessage())
+
+        config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="off")
+        server = uvicorn.Server(config)
+        access = logging.getLogger("uvicorn.access")
+        capture = Capture()
+        access.addHandler(capture)
+        access.setLevel(logging.INFO)
+        thread = threading.Thread(target=server.run)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started
+            port = server.servers[0].sockets[0].getsockname()[1]
+            httpx.get(f"http://127.0.0.1:{port}/auth/callback?code=AUTHCODE&state=STATEVALUE", follow_redirects=False)
+        finally:
+            server.should_exit = True
+            thread.join(10)
+            access.removeHandler(capture)
+
+        [line] = [line for line in lines if "/auth/callback" in line]
+        assert "AUTHCODE" not in line
+        assert "STATEVALUE" not in line
+
+
 class TestControlRoom:
     def test_the_control_room_echoes_the_csrf_token_and_can_sign_out(self):
         script = (control_plane.static_dir / "app.js").read_text()

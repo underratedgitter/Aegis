@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from aegis.logging_utils import JsonFormatter, configure_logging
+from aegis.logging_utils import JsonFormatter, QueryRedactingFilter, configure_logging
 
 
 @pytest.fixture
@@ -208,3 +208,38 @@ class TestConfigureLogging:
         first_handler_count = len(logger.handlers)
         logger = configure_logging("aegis-test-reconfigure")
         assert len(logger.handlers) == first_handler_count
+
+
+def _access_record(path: str) -> logging.LogRecord:
+    """The record uvicorn's access log writes: client, method, path with query, HTTP version, status."""
+    return logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+        ("10.0.0.1:5000", "GET", path, "1.1", 302), None,
+    )
+
+
+class TestQueryRedactingFilter:
+    @pytest.mark.parametrize("path", ["/auth/callback?code=SECRET&state=S2", "/auth/callback/?code=SECRET"])
+    def test_the_query_of_a_listed_path_is_redacted(self, path):
+        record = _access_record(path)
+
+        assert QueryRedactingFilter({"/auth/callback"}).filter(record) is True
+
+        message = record.getMessage()
+        assert "SECRET" not in message
+        assert "/auth/callback" in message
+        assert message.endswith("HTTP/1.1\" 302")
+
+    @pytest.mark.parametrize("path", ["/api/incidents?limit=5", "/auth/callback", "/auth/login?x=1"])
+    def test_everything_else_is_logged_as_it_was(self, path):
+        record = _access_record(path)
+
+        QueryRedactingFilter({"/auth/callback"}).filter(record)
+
+        assert path in record.getMessage()
+
+    def test_a_record_with_other_arguments_passes_untouched(self):
+        record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, "started %s", ("x",), None)
+
+        assert QueryRedactingFilter({"/auth/callback"}).filter(record) is True
+        assert record.getMessage() == "started x"
