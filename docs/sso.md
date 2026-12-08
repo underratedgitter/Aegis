@@ -24,6 +24,7 @@ What you get:
 | `AEGIS_OIDC_ROLE_MAPPING` | empty | `group=role,group=role` with roles `viewer`, `responder`, `approver`, `admin`. Empty maps nobody, so nobody can sign in unless a default role is set |
 | `AEGIS_OIDC_DEFAULT_ROLE` | empty (deny) | Role for a user in no mapped group. Leave it empty so only mapped groups get in; set it (for example `viewer`) only when every account your IdP lets through should have that access |
 | `AEGIS_OIDC_SESSION_TTL_SECONDS` | `28800` | Session lifetime (8 hours); sign in again afterwards |
+| `AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS` | `false` | By default the `token_endpoint` (which receives the client secret) and `jwks_uri` from discovery must use the issuer's scheme (https) and sit on the issuer's host or a subdomain of it, so a tampered discovery document cannot point Aegis at another server. Set `true` for an IdP that serves them from other hosts, such as Google |
 
 `AEGIS_API_KEY` must also be set: single sign-on sits beside it, never instead of it. A malformed value stops startup with an error naming the variable.
 
@@ -51,7 +52,7 @@ Create an OIDC web application (a confidential client is best) with:
 | Microsoft Entra ID (Azure AD) | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Token configuration, **Add groups claim**. Groups arrive as object IDs, so map those: `<object-id>=approver`. Beyond about 200 groups Entra sends an overage marker instead of a list, and the user is refused (or gets the default role); assign app roles and set `AEGIS_OIDC_GROUPS_CLAIM=roles` for large directories |
 | Keycloak | `https://<host>/realms/<realm>` | Add a **Group Membership** mapper to the client scope, claim name `groups`, token claim added to the ID token. Turn off *Full group path* to map plain names |
 
-**Google** (`https://accounts.google.com`) sends no groups claim, so with no default role every user is refused; setting `AEGIS_OIDC_DEFAULT_ROLE` then lets **any Google account** in, so restrict who can reach the client first: make the OAuth consent screen *Internal* to your Workspace organisation, or check the `hd` (hosted domain) claim at your gateway. Do not pair a default role with an unrestricted Google client.
+**Google** (`https://accounts.google.com`) sends no groups claim, so with no default role every user is refused; setting `AEGIS_OIDC_DEFAULT_ROLE` then lets **any Google account** in, so restrict who can reach the client first: make the OAuth consent screen *Internal* to your Workspace organisation, or check the `hd` (hosted domain) claim at your gateway. Do not pair a default role with an unrestricted Google client. Google's token and key endpoints are on `googleapis.com`, not `accounts.google.com`, so it also needs `AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS=true`.
 
 Other providers work the same way: use their issuer URL (the one in their discovery document) and make sure the ID token carries the groups claim.
 

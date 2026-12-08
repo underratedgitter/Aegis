@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -318,11 +318,24 @@ class OidcClient:
         for name, endpoint in endpoints.items():
             if not isinstance(endpoint, str) or oidc_url_problem(endpoint):
                 raise OidcError(f"discovery {name} is not an https URL")
+        for name in ("token_endpoint", "jwks_uri"):
+            if not self._trusts_endpoint(endpoints[name]):
+                raise OidcError(f"discovery {name} is not on the issuer's host or uses another scheme")
         advertised = document.get("id_token_signing_alg_values_supported")
         algorithms = ALGORITHMS & set(advertised) if isinstance(advertised, list) else {"RS256"}
         if not algorithms:
             raise OidcError("the IdP signs ID tokens with no supported algorithm")
         return _Provider(algorithms=frozenset(algorithms), **endpoints)
+
+    def _trusts_endpoint(self, endpoint: str) -> bool:
+        """The issuer's scheme (so https never drops to http) and, unless opted out, its host or a subdomain."""
+        issuer, target = urlsplit(self.issuer), urlsplit(endpoint)
+        if target.scheme != issuer.scheme:
+            return False
+        if self.settings.oidc_allow_cross_host_endpoints:
+            return True
+        host, parent = (target.hostname or "").lower(), (issuer.hostname or "").lower()
+        return host == parent or host.endswith(f".{parent}")
 
     # ─── Sessions ─────────────────────────────────────────────────────────────
 

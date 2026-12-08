@@ -62,6 +62,8 @@ class FakeIdp:
         self.token_requests: list[dict[str, str]] = []
         self.jwks_fetches = 0
         self.discovery_issuer = ISSUER
+        self.token_endpoint = f"{ISSUER}/protocol/openid-connect/token"
+        self.jwks_uri = f"{ISSUER}/protocol/openid-connect/certs"
 
     def jwks(self) -> dict:
         jwk = jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key(), as_dict=True)
@@ -90,8 +92,8 @@ class FakeIdp:
                 json={
                     "issuer": self.discovery_issuer,
                     "authorization_endpoint": f"{ISSUER}/protocol/openid-connect/auth",
-                    "token_endpoint": f"{ISSUER}/protocol/openid-connect/token",
-                    "jwks_uri": f"{ISSUER}/protocol/openid-connect/certs",
+                    "token_endpoint": self.token_endpoint,
+                    "jwks_uri": self.jwks_uri,
                     "id_token_signing_alg_values_supported": ["RS256"],
                 },
             )
@@ -318,6 +320,62 @@ def _login(oidc, idp, address: str = "10.0.0.1", **claims):
     url, state = oidc.begin(address)
     idp.id_token = idp.sign(nonce=parse_qs(urlsplit(url).query)["nonce"][0], **claims)
     return oidc.complete("auth-code", state, state), state
+
+
+class TestEndpointPinning:
+    @staticmethod
+    def _discover(idp, **settings):
+        oidc = OidcClient(_settings(**settings), http=httpx.Client(transport=httpx.MockTransport(idp.handler)))
+        return oidc.begin("10.0.0.1")
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("token_endpoint", "https://evil.example.net/token"),
+            ("jwks_uri", "https://evil.example.net/certs"),
+            ("token_endpoint", "https://idp.example.com.evil.net/token"),
+            ("token_endpoint", "https://evilidp.example.com/token"),
+            ("token_endpoint", "http://idp.example.com/token"),
+            ("jwks_uri", "http://localhost:9/certs"),
+        ],
+    )
+    def test_an_endpoint_off_the_issuers_host_or_without_https_is_refused(self, idp, field, value):
+        setattr(idp, field, value)
+
+        with pytest.raises(OidcError, match=field):
+            self._discover(idp)
+
+    def test_the_issuers_host_and_its_subdomains_are_accepted(self, idp):
+        idp.token_endpoint = "https://IDP.example.com:8443/token"
+        idp.jwks_uri = "https://keys.idp.example.com/certs"
+
+        assert self._discover(idp)
+
+    def test_cross_host_endpoints_need_the_explicit_opt_out(self, idp):
+        idp.token_endpoint = "https://oauth2.googleapis.com/token"
+        idp.jwks_uri = "https://www.googleapis.com/oauth2/v3/certs"
+
+        assert self._discover(idp, oidc_allow_cross_host_endpoints=True)
+
+    def test_the_opt_out_never_allows_plain_http_to_an_https_issuer(self, idp):
+        idp.token_endpoint = "http://localhost:9/token"
+
+        with pytest.raises(OidcError, match="token_endpoint"):
+            self._discover(idp, oidc_allow_cross_host_endpoints=True)
+
+    def test_a_local_http_issuer_may_use_its_own_http_endpoints(self, idp):
+        idp.discovery_issuer = "http://localhost:8080/realms/aegis"
+        idp.token_endpoint = "http://localhost:8080/realms/aegis/token"
+        idp.jwks_uri = "http://localhost:8080/realms/aegis/certs"
+        settings = _settings(oidc_issuer="http://localhost:8080/realms/aegis", oidc_redirect_uri="http://localhost:8000/auth/callback")
+        oidc = OidcClient(settings, http=httpx.Client(transport=httpx.MockTransport(idp.handler)))
+
+        assert oidc.begin("10.0.0.1")
+
+    def test_the_opt_out_is_off_by_default_and_must_be_a_boolean(self):
+        assert _settings().oidc_allow_cross_host_endpoints is False
+        with pytest.raises(SettingsError, match="AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS"):
+            _settings(oidc_allow_cross_host_endpoints="maybe")
 
 
 class TestIdpOutage:

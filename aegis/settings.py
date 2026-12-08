@@ -292,6 +292,9 @@ class Settings:
     oidc_role_mapping_raw: str = _env("AEGIS_OIDC_ROLE_MAPPING", "")
     oidc_default_role_raw: str = _env("AEGIS_OIDC_DEFAULT_ROLE", "")
     oidc_session_ttl_seconds: int = _env_int("AEGIS_OIDC_SESSION_TTL_SECONDS", 28800)
+    # The token endpoint (which receives the client secret) and the JWKS URI must sit on the
+    # issuer's host or a subdomain of it, unless this is set (Google uses other hosts).
+    oidc_allow_cross_host_endpoints: bool = _env_bool("AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS", False)
 
     # Detection
     detection_cycles: int = _env_int("AEGIS_DETECTION_CYCLES", 2)
@@ -505,6 +508,11 @@ class Settings:
             self.oidc_role_mapping  # noqa: B018 - raises ValueError on a malformed mapping
         except ValueError as exc:
             problems.append(f"AEGIS_OIDC_ROLE_MAPPING {exc}")
+        if not isinstance(self.oidc_allow_cross_host_endpoints, bool):
+            problems.append(
+                "AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS must be true or false, "
+                f"got {self.oidc_allow_cross_host_endpoints!r}"
+            )
         try:
             self.oidc_default_role  # noqa: B018 - raises ValueError on an unknown role
         except ValueError:
