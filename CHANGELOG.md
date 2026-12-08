@@ -25,6 +25,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `docs/onboarding.md`: the rollout order for adopting Aegis on your own
   services (dry run first, a small catalog, one principal per person, a written
   approval policy, notifications, turning fixes on) plus a handover checklist.
+- A `backup` CronJob and `aegis-backups` claim in the Kubernetes base. Every night it runs
+  `python -m aegis.backup_main` into a claim separate from the data volume (the
+  entrypoint's own default, `backups/` beside the database, would share it) and prunes
+  copies older than `BACKUP_RETENTION_DAYS` (14). The production overlay sizes the claim
+  at 10 Gi. `docs/operations.md` gains a restore procedure, and `tests/test_backup_restore.py`
+  backs a database up, restores it over a crashed copy with a stale WAL and reads the rows
+  and principals back.
 
 ### Security
 
@@ -62,6 +69,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The control plane no longer looks up a named principal's token on the event loop.
   The lookup takes the store lock, so one slow or busy database call used to hold
   up every request, `/healthz` included. It now runs in the thread pool.
+- `docs/operations.md` pointed at `deploy/k8s/configmap.yaml` and `deploy/k8s/ingress.yaml`;
+  both live under `deploy/k8s/base/`. A test now checks that every manifest path in the
+  guide exists.
 - `/readyz` no longer queries Prometheus and Loki: with both hanging it took about
   10.8 s against the probe's 5 s timeout. It reports the engine heartbeat and the
   circuit breakers' last verdict, with no outbound calls (about 20 ms with the same

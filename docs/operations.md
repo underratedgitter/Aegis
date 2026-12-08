@@ -55,6 +55,60 @@ docker compose run --rm --no-deps -v "$PWD/backups:/restore:ro" control sh -c \
 docker compose start control
 ```
 
+### Backups and restore on Kubernetes
+
+`deploy/k8s/base/backup.yaml` adds a `backup` CronJob and an `aegis-backups` claim, separate from the `aegis-data` claim: a copy kept on the volume it protects is lost with it. Every night at 02:17 UTC the job runs `python -m aegis.backup_main /backups/aegis-<UTC timestamp>.db` (SQLite's online backup API, integrity-checked, safe while the control plane writes) and then deletes `aegis-*.db` files older than `BACKUP_RETENTION_DAYS` (default 14). The job passes the destination explicitly because the entrypoint's own default, `backups/` next to the database, would sit on the data claim. Edit the schedule and `BACKUP_RETENTION_DAYS` in the CronJob; the claim is 2 GiB (10 GiB in the production overlay), so size it for the retention you keep. The job is scheduled onto the control plane's node, because the data claim is `ReadWriteOnce` and WAL readers need the same host, and `concurrencyPolicy: Forbid` stops runs stacking up. Backups carry principals' token hashes, so protect the claim like a credential store.
+
+```bash
+kubectl -n aegis create job --from=cronjob/backup backup-now   # take one immediately
+kubectl -n aegis logs job/backup-now                           # prints the file it wrote
+```
+
+Check that backups are arriving (a failed job stays visible for three runs: `kubectl -n aegis get jobs`), and rehearse the restore below on a scratch namespace before you need it.
+
+#### Restore on Kubernetes
+
+Stop the control plane first, so nothing holds the database open, then restore from a throwaway pod that mounts both claims:
+
+```bash
+kubectl -n aegis scale deploy/control --replicas=0
+kubectl -n aegis wait --for=delete pod -l app.kubernetes.io/component=control --timeout=120s
+
+# Helper pod with both claims (use the image tag you run).
+kubectl -n aegis apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: aegis-restore}
+spec:
+  restartPolicy: Never
+  securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+  containers:
+    - name: restore
+      image: ghcr.io/underratedgitter/aegis:2.3.0
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: backups, mountPath: /backups, readOnly: true}
+  volumes:
+    - {name: data, persistentVolumeClaim: {claimName: aegis-data}}
+    - {name: backups, persistentVolumeClaim: {claimName: aegis-backups}}
+EOF
+kubectl -n aegis wait --for=condition=Ready pod/aegis-restore --timeout=120s
+
+kubectl -n aegis exec aegis-restore -- ls -l /backups          # pick a file
+kubectl -n aegis exec aegis-restore -- sh -ec '
+  cp /data/aegis.db /data/aegis.db.before-restore              # keep what is there, just in case
+  rm -f /data/aegis.db-wal /data/aegis.db-shm
+  cp /backups/aegis-<timestamp>.db /data/aegis.db
+  python -c "import sqlite3; print(sqlite3.connect(\"/data/aegis.db\").execute(\"PRAGMA integrity_check\").fetchone()[0])"'
+
+kubectl -n aegis delete pod aegis-restore
+kubectl -n aegis scale deploy/control --replicas=1
+kubectl -n aegis rollout status deploy/control
+```
+
+Removing `aegis.db-wal` and `aegis.db-shm` matters: a write-ahead log left over from the old database would be applied on top of the restored file. The integrity check should print `ok`. The control plane applies any migrations the backup is missing when it starts, and refuses a backup written by a newer release than the image you run. Delete `/data/aegis.db.before-restore` once the restored state looks right. `tests/test_backup_restore.py` exercises these steps (backup, restore over a crashed database with a stale WAL, read the rows and principals back).
+
 ### Principals in production
 
 Give every operator their own principal instead of sharing `AEGIS_API_KEY`: the audit trail then names a person rather than a typed approver, and one credential can be revoked without disturbing anyone else. The shared key stays the bootstrap **admin** credential: keep it in your secret store, use it to create, rotate and disable principals, and for break-glass access when nobody can sign in. With `AEGIS_API_KEY` unset the control plane is an open demo (and refuses principal management with 503), so production always sets it.
@@ -149,7 +203,7 @@ kubectl -n aegis create secret generic aegis-secrets \
 # A different value: the control plane sends it to the services, which never see AEGIS_API_KEY.
 kubectl -n aegis create secret generic aegis-service-secrets \
   --from-literal=AEGIS_SERVICE_KEY="$(openssl rand -hex 32)"
-# Set your host in both deploy/k8s/configmap.yaml and deploy/k8s/ingress.yaml first.
+# Set your host in both deploy/k8s/base/configmap.yaml and deploy/k8s/base/ingress.yaml first.
 kubectl apply -k deploy/k8s/base
 kubectl -n aegis rollout status deploy/control
 ```

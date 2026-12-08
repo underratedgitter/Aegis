@@ -1,5 +1,6 @@
 """The Kubernetes manifests are part of the release contract, so they are tested like code."""
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -93,8 +94,8 @@ def test_the_control_plane_keeps_its_database_on_a_claim():
     assert mounts["data"] == "/data"
     assert volumes["data"]["persistentVolumeClaim"]["claimName"] == "aegis-data"
     claims = _documents("PersistentVolumeClaim")
-    assert [claim["metadata"]["name"] for claim in claims] == ["aegis-data"]
-    assert claims[0]["spec"]["accessModes"] == ["ReadWriteOnce"]
+    assert {claim["metadata"]["name"] for claim in claims} == {"aegis-data", "aegis-backups"}
+    assert all(claim["spec"]["accessModes"] == ["ReadWriteOnce"] for claim in claims)
 
 
 def test_probes_run_in_the_container_and_use_loopback():
@@ -242,6 +243,7 @@ def test_the_production_overlay_derives_from_the_base_in_the_release_namespace()
     assert PRODUCTION["patches"] == [
         {"path": "configmap-patch.yaml"},
         {"path": "pvc-patch.yaml"},
+        {"path": "backup-pvc-patch.yaml"},
         {"path": "ingress-patch.yaml"},
         {"path": "resources-patch.yaml"},
     ]
@@ -271,3 +273,69 @@ def test_the_production_overlay_raises_the_control_plane_allocation():
 
     assert resources["limits"]["memory"] == "1Gi"
     assert {document["kind"] for document in documents} == {"Deployment"}
+
+
+def _backup_pod() -> dict:
+    return _documents("CronJob")[0]["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+
+
+def test_a_scheduled_job_backs_up_to_a_claim_separate_from_the_data():
+    cron = _documents("CronJob")
+    assert [job["metadata"]["name"] for job in cron] == ["backup"]
+    pod = _backup_pod()
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    mounts = {mount["name"]: mount for mount in pod["containers"][0]["volumeMounts"]}
+
+    claims = {
+        name: volume["persistentVolumeClaim"]["claimName"]
+        for name, volume in volumes.items()
+        if "persistentVolumeClaim" in volume
+    }
+    assert claims == {"data": "aegis-data", "backups": "aegis-backups"}
+    assert mounts["data"]["mountPath"] == "/data"
+    assert mounts["backups"]["mountPath"] == "/backups"
+    # A WAL reader creates the -shm file, so the data claim cannot be mounted read-only.
+    assert not mounts["data"].get("readOnly")
+
+
+def test_the_backup_job_uses_the_application_entrypoint_and_prunes_afterwards():
+    container = _backup_pod()["containers"][0]
+    script = container["command"][-1]
+    env = {entry["name"]: entry["value"] for entry in container["env"]}
+
+    assert "python -m aegis.backup_main \"/backups/aegis-" in script
+    assert script.index("backup_main") < script.index("-delete")
+    assert env["BACKUP_RETENTION_DAYS"].isdigit()
+    assert "$BACKUP_RETENTION_DAYS" in script
+
+
+def test_the_backup_job_cannot_stack_and_runs_beside_the_control_plane():
+    spec = _documents("CronJob")[0]["spec"]
+    pod = _backup_pod()
+    term = pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+
+    assert spec["concurrencyPolicy"] == "Forbid"
+    # The data claim is ReadWriteOnce: only the control plane's node can mount it.
+    assert term["topologyKey"] == "kubernetes.io/hostname"
+    assert term["labelSelector"]["matchLabels"] == _deployment("control")["spec"]["selector"]["matchLabels"]
+
+
+def test_the_backup_job_is_hardened_like_the_other_workloads():
+    pod = _backup_pod()
+    container = pod["containers"][0]
+
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    # No secret is needed to read the database.
+    assert all("secretRef" not in source for source in container["envFrom"])
+    assert [c["command"] for c in pod["initContainers"]] == [["chown", "-R", "10001:10001", "/backups"]]
+
+
+def test_the_operations_guide_names_manifests_that_exist():
+    guide = (ROOT / "docs/operations.md").read_text()
+    paths = set(re.findall(r"deploy/k8s/[\w./-]+\.yaml", guide))
+
+    assert paths
+    assert [path for path in sorted(paths) if not (ROOT / path).exists()] == []
