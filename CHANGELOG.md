@@ -16,7 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Optional OIDC single sign-on for the control room (`AEGIS_OIDC_ISSUER` and the other
   `AEGIS_OIDC_*` settings; off by default, nothing changes without them). Authorization
   code flow with PKCE and issuer discovery; ID tokens are checked for signature, issuer,
-  audience, expiry and nonce; IdP groups map to roles (default `viewer`); the session cookie
+  audience, expiry and nonce; IdP groups map to roles (a user in no mapped group is refused unless `AEGIS_OIDC_DEFAULT_ROLE` is set); the session cookie
   is `HttpOnly`, `Secure`, `SameSite=Lax`, writes need an `X-CSRF-Token`, and approvals
   made through it are recorded with `actor_verified: true`. API tokens keep working. Adds the
   `pyjwt[crypto]` dependency. See `docs/sso.md`.

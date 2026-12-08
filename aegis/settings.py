@@ -287,8 +287,10 @@ class Settings:
     oidc_groups_claim: str = _env("AEGIS_OIDC_GROUPS_CLAIM", "groups")
     # The claim shown as the user's name in audit entries; it must be unique and set by the IdP.
     oidc_name_claim: str = _env("AEGIS_OIDC_NAME_CLAIM", "preferred_username")
-    # "group=role,group=role": anyone in no mapped group is a viewer.
+    # "group=role,group=role": anyone in no mapped group is refused a session, unless a default
+    # role is set (empty: deny).
     oidc_role_mapping_raw: str = _env("AEGIS_OIDC_ROLE_MAPPING", "")
+    oidc_default_role_raw: str = _env("AEGIS_OIDC_DEFAULT_ROLE", "")
     oidc_session_ttl_seconds: int = _env_int("AEGIS_OIDC_SESSION_TTL_SECONDS", 28800)
 
     # Detection
@@ -503,7 +505,18 @@ class Settings:
             self.oidc_role_mapping  # noqa: B018 - raises ValueError on a malformed mapping
         except ValueError as exc:
             problems.append(f"AEGIS_OIDC_ROLE_MAPPING {exc}")
+        try:
+            self.oidc_default_role  # noqa: B018 - raises ValueError on an unknown role
+        except ValueError:
+            roles = ", ".join(role.value for role in Role)
+            problems.append(f"AEGIS_OIDC_DEFAULT_ROLE must be empty or one of {roles}, got {self.oidc_default_role_raw!r}")
         return problems
+
+    @property
+    def oidc_default_role(self) -> Role | None:
+        """The role for a user in no mapped group, or None to refuse them; raises ValueError for an unknown role."""
+        value = self.oidc_default_role_raw.strip()
+        return Role(value) if value else None
 
     @property
     def oidc_role_mapping(self) -> dict[str, Role]:

@@ -179,11 +179,16 @@ class TestSettings:
             ({"oidc_role_mapping_raw": "sre=superuser"}, "AEGIS_OIDC_ROLE_MAPPING"),
             ({"oidc_role_mapping_raw": "sre"}, "AEGIS_OIDC_ROLE_MAPPING"),
             ({"oidc_session_ttl_seconds": 0}, "AEGIS_OIDC_SESSION_TTL_SECONDS"),
+            ({"oidc_default_role_raw": "superuser"}, "AEGIS_OIDC_DEFAULT_ROLE"),
         ],
     )
     def test_a_half_configured_sso_refuses_to_start(self, overrides, message):
         with pytest.raises(SettingsError, match=message):
             _settings(**overrides)
+
+    def test_a_default_role_is_off_unless_set(self):
+        assert _settings().oidc_default_role is None
+        assert _settings(oidc_default_role_raw="viewer").oidc_default_role is Role.VIEWER
 
     def test_loopback_http_is_allowed_for_local_development(self):
         settings = _settings(
@@ -202,16 +207,21 @@ class TestRoleMapping:
     def test_the_most_privileged_mapped_group_wins(self):
         assert role_for_groups(["oncall", "sre"], GROUP_ROLES) is Role.APPROVER
 
-    def test_unmapped_groups_and_a_missing_claim_are_viewers(self):
-        assert role_for_groups(["finance"], GROUP_ROLES) is Role.VIEWER
-        assert role_for_groups(None, GROUP_ROLES) is Role.VIEWER
-        assert role_for_groups(42, GROUP_ROLES) is Role.VIEWER
+    def test_unmapped_groups_and_a_missing_claim_get_no_role(self):
+        assert role_for_groups(["finance"], GROUP_ROLES) is None
+        assert role_for_groups(None, GROUP_ROLES) is None
+        assert role_for_groups(42, GROUP_ROLES) is None
+
+    def test_the_default_role_covers_only_users_in_no_mapped_group(self):
+        assert role_for_groups(["finance"], GROUP_ROLES, Role.VIEWER) is Role.VIEWER
+        assert role_for_groups(None, GROUP_ROLES, Role.VIEWER) is Role.VIEWER
+        assert role_for_groups(["sre"], GROUP_ROLES, Role.VIEWER) is Role.APPROVER
 
     def test_a_single_string_claim_is_one_group(self):
         assert role_for_groups("sre", GROUP_ROLES) is Role.APPROVER
 
     def test_group_names_match_exactly(self):
-        assert role_for_groups(["SRE", "sre-team"], GROUP_ROLES) is Role.VIEWER
+        assert role_for_groups(["SRE", "sre-team"], GROUP_ROLES) is None
 
 
 class TestLogin:
@@ -284,18 +294,36 @@ class TestCallback:
         assert "principals" not in me["permissions"]
         assert me["csrf_token"]
 
-    def test_an_unmapped_user_is_a_viewer(self, client, idp):
-        _sign_in(client, idp, groups=["finance"])
+    @pytest.mark.parametrize("groups", [["finance"], None, []], ids=["unmapped", "no-claim", "empty"])
+    def test_a_user_in_no_mapped_group_is_refused_a_session(self, client, idp, groups):
+        response = _sign_in(client, idp, groups=groups)
+
+        assert response.status_code == 403
+        assert "text/html" in response.headers["content-type"]
+        assert "set-cookie" not in response.headers or SESSION_COOKIE not in response.headers["set-cookie"]
+        assert client.get("/api/me").status_code == 401
+        assert not _audit(client, "oidc_login")
+        [entry] = _audit(client, "oidc_login_failed")
+        assert entry["sub"] == "user-1"
+        assert "no mapped group" in entry["reason"]
+
+    def test_the_refusal_page_reflects_nothing_from_the_token(self, client, idp):
+        response = _sign_in(client, idp, groups=["x"], preferred_username="<script>alert(1)</script>")
+
+        assert response.status_code == 403
+        assert "script" not in response.text
+        assert "user-1" not in response.text
+
+    def test_an_explicit_default_role_lets_an_unmapped_user_in(self, client, idp, monkeypatch):
+        http = httpx.Client(transport=httpx.MockTransport(idp.handler))
+        settings = _settings(oidc_default_role_raw="viewer")
+        monkeypatch.setattr(control_plane, "oidc_client", OidcClient(settings, http=http))
+
+        assert _sign_in(client, idp, groups=["finance"]).status_code == 303
 
         me = client.get("/api/me").json()
-
         assert me["role"] == "viewer"
         assert me["permissions"] == ["read"]
-
-    def test_a_user_with_no_groups_claim_is_a_viewer(self, client, idp):
-        _sign_in(client, idp, groups=None)
-
-        assert client.get("/api/me").json()["role"] == "viewer"
 
     def test_the_session_is_not_valid_for_the_tx_cookie_alone(self, client):
         client.get("/auth/login")

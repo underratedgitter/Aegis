@@ -59,6 +59,14 @@ class OidcError(Exception):
     """A sign-in or IdP failure. The message is safe to log and audit: it never holds a token."""
 
 
+class OidcAccessDeniedError(OidcError):
+    """The IdP vouched for the user, but nothing grants them a role here, so no session is opened."""
+
+    def __init__(self, subject: str) -> None:
+        super().__init__("no mapped group matches this user")
+        self.subject = subject
+
+
 @dataclass(frozen=True)
 class OidcSession:
     """A signed-in browser: who they are, what they may do, and the token that guards its writes."""
@@ -85,15 +93,15 @@ class _Provider:
     algorithms: frozenset[str]
 
 
-def role_for_groups(groups: object, mapping: dict[str, Role]) -> Role:
-    """The most privileged role any of the groups maps to; viewer when none does."""
+def role_for_groups(groups: object, mapping: dict[str, Role], default: Role | None = None) -> Role | None:
+    """The most privileged role any of the groups maps to; `default` (None: no access) when none does."""
     if isinstance(groups, str):
         groups = [groups]
     if not isinstance(groups, list):
-        return Role.VIEWER
+        return default
     order = list(Role)
     granted = [mapping[group] for group in groups if isinstance(group, str) and group in mapping]
-    return max(granted, key=order.index, default=Role.VIEWER)
+    return max(granted, key=order.index, default=default)
 
 
 def _pkce_challenge(verifier: str) -> str:
@@ -116,6 +124,7 @@ class OidcClient:
         self.clock = clock
         self._http = http or httpx.Client(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False)
         self._mapping = settings.oidc_role_mapping
+        self._default_role = settings.oidc_default_role
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
         self._sessions: dict[str, OidcSession] = {}
@@ -283,11 +292,10 @@ class OidcClient:
     # ─── Sessions ─────────────────────────────────────────────────────────────
 
     def _open_session(self, claims: dict[str, Any]) -> OidcSession:
-        principal = Principal(
-            name=self._display_name(claims),
-            role=role_for_groups(claims.get(self.settings.oidc_groups_claim), self._mapping),
-            source="oidc",
-        )
+        role = role_for_groups(claims.get(self.settings.oidc_groups_claim), self._mapping, self._default_role)
+        if role is None:
+            raise OidcAccessDeniedError(claims["sub"])
+        principal = Principal(name=self._display_name(claims), role=role, source="oidc")
         now = self.clock()
         session = OidcSession(
             id=secrets.token_urlsafe(32),

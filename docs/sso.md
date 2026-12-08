@@ -6,7 +6,7 @@ What you get:
 
 - The authorization code flow with PKCE (`S256`), a per-login `state` pinned to the browser and a `nonce`. The issuer is discovered from `/.well-known/openid-configuration`.
 - The ID token is accepted only when its signature (against the IdP's JWKS, asymmetric algorithms only), `iss`, `aud` (and `azp` when there are several audiences), `exp`, `iat`, `sub` and `nonce` all check out.
-- The user's IdP groups map to an Aegis [role](../aegis/rbac.py). Anyone in no mapped group is a `viewer`.
+- The user's IdP groups map to an Aegis [role](../aegis/rbac.py). **Default deny:** a user in no mapped group is refused a session (a `403` page, audited as `oidc_login_failed`) unless you set `AEGIS_OIDC_DEFAULT_ROLE`.
 - A session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) maps to a named principal `oidc:<name>`. Approvals, executions and resolutions made through it record that name with `actor_verified: true`, and the name typed in the UI is ignored, exactly as for a principal's API token.
 - Bearer tokens keep working for automation: the shared `AEGIS_API_KEY` and named principal tokens are unchanged, and a request that sends a bearer token is never authenticated by a cookie.
 
@@ -21,7 +21,8 @@ What you get:
 | `AEGIS_OIDC_SCOPES` | `openid profile email` | Scopes requested. Add the one your IdP needs to release groups, if any |
 | `AEGIS_OIDC_GROUPS_CLAIM` | `groups` | ID token claim holding the user's groups (a list, or a single string) |
 | `AEGIS_OIDC_NAME_CLAIM` | `preferred_username` | Claim shown as the user's name in audit entries; falls back to `sub` |
-| `AEGIS_OIDC_ROLE_MAPPING` | empty | `group=role,group=role` with roles `viewer`, `responder`, `approver`, `admin`. Empty maps nobody, so everyone is a `viewer` |
+| `AEGIS_OIDC_ROLE_MAPPING` | empty | `group=role,group=role` with roles `viewer`, `responder`, `approver`, `admin`. Empty maps nobody, so nobody can sign in unless a default role is set |
+| `AEGIS_OIDC_DEFAULT_ROLE` | empty (deny) | Role for a user in no mapped group. Leave it empty so only mapped groups get in; set it (for example `viewer`) only when every account your IdP lets through should have that access |
 | `AEGIS_OIDC_SESSION_TTL_SECONDS` | `28800` | Session lifetime (8 hours); sign in again afterwards |
 
 `AEGIS_API_KEY` must also be set: single sign-on sits beside it, never instead of it. A malformed value stops startup with an error naming the variable.
@@ -47,14 +48,16 @@ Create an OIDC web application (a confidential client is best) with:
 | IdP | `AEGIS_OIDC_ISSUER` | Groups in the ID token |
 |---|---|---|
 | Okta | `https://<org>.okta.com` or, for a custom authorization server, `https://<org>.okta.com/oauth2/<server-id>` | Add a **Groups claim** named `groups` to the application (filter e.g. `Starts with aegis-`) |
-| Microsoft Entra ID (Azure AD) | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Token configuration, **Add groups claim**. Groups arrive as object IDs, so map those: `<object-id>=approver`. Beyond about 200 groups Entra sends an overage marker instead of a list, and the user is a `viewer`; assign app roles and set `AEGIS_OIDC_GROUPS_CLAIM=roles` for large directories |
+| Microsoft Entra ID (Azure AD) | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Token configuration, **Add groups claim**. Groups arrive as object IDs, so map those: `<object-id>=approver`. Beyond about 200 groups Entra sends an overage marker instead of a list, and the user is refused (or gets the default role); assign app roles and set `AEGIS_OIDC_GROUPS_CLAIM=roles` for large directories |
 | Keycloak | `https://<host>/realms/<realm>` | Add a **Group Membership** mapper to the client scope, claim name `groups`, token claim added to the ID token. Turn off *Full group path* to map plain names |
+
+**Google** (`https://accounts.google.com`) sends no groups claim, so with no default role every user is refused; setting `AEGIS_OIDC_DEFAULT_ROLE` then lets **any Google account** in, so restrict who can reach the client first: make the OAuth consent screen *Internal* to your Workspace organisation, or check the `hd` (hosted domain) claim at your gateway. Do not pair a default role with an unrestricted Google client.
 
 Other providers work the same way: use their issuer URL (the one in their discovery document) and make sure the ID token carries the groups claim.
 
 ## Roles and names
 
-Roles come from the groups in the ID token **at sign-in**; a change at the IdP applies after the user signs in again. A group name must match exactly. When a user is in several mapped groups the most privileged role wins. Mapping a group to `admin` lets its members manage principals and settings, so keep that group small.
+Roles come from the groups in the ID token **at sign-in**; a change at the IdP applies after the user signs in again. A group name must match exactly; a user matching none is refused unless a default role is set. When a user is in several mapped groups the most privileged role wins. Mapping a group to `admin` lets its members manage principals and settings, so keep that group small.
 
 The name in the audit log is `oidc:<name claim>`, reduced to letters, digits and `. _ @ + -`. Use a claim that your IdP sets and users cannot edit. Every sign-in is also audited (`oidc_login`) with the immutable `sub`, so a name can always be traced back to one account. Failed sign-ins are audited as `oidc_login_failed` with a reason that never contains a token.
 

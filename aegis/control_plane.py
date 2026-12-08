@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import (
     FileResponse,
+    HTMLResponse,
     JSONResponse,
     RedirectResponse,
     Response,
@@ -71,6 +72,7 @@ from aegis.oidc import (
     SESSION_COOKIE,
     TRANSACTION_COOKIE,
     TRANSACTION_TTL_SECONDS,
+    OidcAccessDeniedError,
     OidcClient,
     OidcError,
     OidcSession,
@@ -1114,6 +1116,11 @@ def read_session(http_request: Request) -> dict[str, Any]:
 
 SSO_UNAVAILABLE = "Single sign-on is unavailable."
 SIGN_IN_FAILED = "Sign-in failed."
+ACCESS_DENIED_PAGE = (
+    "<!doctype html><title>Access denied</title><h1>Access denied</h1>"
+    "<p>Your identity provider signed you in, but your account is in no group that Aegis "
+    "grants a role. Ask an administrator to add you to one.</p>"
+)
 
 
 def _set_cookie(response: Response, name: str, value: str, path: str, max_age: int) -> None:
@@ -1151,13 +1158,19 @@ def oidc_login() -> RedirectResponse:
 @app.get("/auth/callback", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
 def oidc_callback(
     request: Request, code: str = "", state: str = "", error: str = ""
-) -> RedirectResponse:
+) -> Response:
     """Finish a sign-in: validate the IdP's answer and open a session, or refuse."""
     client = _sso()
     try:
         if error or not code or not state:
             raise OidcError("the IdP did not return an authorization code")
         session = client.complete(code, state, request.cookies.get(TRANSACTION_COOKIE))
+    except OidcAccessDeniedError as exc:
+        logger.warning("oidc sign-in refused: %s (sub %s)", exc, exc.subject)
+        _audit("oidc_login_failed", {"reason": str(exc), "sub": exc.subject})
+        denied = HTMLResponse(ACCESS_DENIED_PAGE, status_code=403)
+        _clear_cookie(denied, TRANSACTION_COOKIE, "/auth")
+        return denied
     except OidcError as exc:
         logger.warning("oidc sign-in refused: %s", exc)
         _audit("oidc_login_failed", {"reason": str(exc)})
