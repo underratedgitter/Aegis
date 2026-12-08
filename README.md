@@ -46,7 +46,7 @@ make start
 
 The control room opens at <http://localhost:8000> (API docs at <http://localhost:8000/docs>, Grafana at <http://localhost:3001>). Paste the `AEGIS_API_KEY` that `make start` wrote to `.env`, open **Chaos lab**, break inventory, and watch the incident arrive, get investigated and wait for your approval.
 
-Prefer a package? `pip install` the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases), or run `ghcr.io/underratedgitter/aegis:2.2.0`. More options are in [Getting started](docs/getting-started.md).
+Prefer a package? `pip install` the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases), or run `ghcr.io/underratedgitter/aegis:2.2.1`. More options are in [Getting started](docs/getting-started.md).
 
 ## Watch your own services
 

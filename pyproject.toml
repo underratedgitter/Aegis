@@ -1,6 +1,6 @@
 [project]
 name = "aegis"
-version = "2.2.0"
+version = "2.2.1"
 description = "An evidence-first AI SRE copilot with human-approved, guardrailed remediation"
 readme = "README.md"
 license = "BUSL-1.1"
