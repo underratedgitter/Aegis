@@ -89,6 +89,9 @@ class SupervisedEngine(IncidentEngine):
         self.breakers = dict(breakers or {})
         self._health_lock = threading.Lock()
         self._started_at: float | None = None
+        # When a cycle last finished, well or badly: the loop's pulse, whatever the backends do.
+        self._last_beat_at: float | None = None
+        self._abandoned_at: float | None = None
         self._last_success_at: float | None = None
         self._last_success_iso: str | None = None
         self._last_cycle_seconds: float | None = None
@@ -160,6 +163,7 @@ class SupervisedEngine(IncidentEngine):
                 self._record_failure("error", cycle.error, duration)
             return
         self._abandoned = worker
+        self._abandoned_at = time.monotonic()
         if outcome == "timeout":
             ENGINE_CYCLE_SECONDS.observe(duration)
             timeout = self.settings.cycle_timeout_seconds
@@ -195,7 +199,7 @@ class SupervisedEngine(IncidentEngine):
         with self._health_lock:
             self._cycles_total += 1
             self._consecutive_failures = 0
-            self._last_success_at = time.monotonic()
+            self._last_beat_at = self._last_success_at = time.monotonic()
             self._last_success_iso = utc_now()
             self._last_cycle_seconds = round(duration, 3)
 
@@ -203,12 +207,44 @@ class SupervisedEngine(IncidentEngine):
         ENGINE_CYCLE_FAILURES.labels(reason).inc()
         with self._health_lock:
             self._cycles_total += 1
+            self._last_beat_at = time.monotonic()
             self._failures_total += 1
             self._consecutive_failures += 1
             self._last_error = error_summary(error)[:ERROR_MAX_CHARS]
             self._last_error_iso = utc_now()
             if duration is not None:
                 self._last_cycle_seconds = round(duration, 3)
+
+    def wedged(self) -> str | None:
+        """Why the engine is stuck rather than merely failing, or None. This drives liveness.
+
+        Prometheus or Loki being down makes cycles fail or time out, but each one still
+        ends and is recorded, so the loop keeps beating and this stays None (readiness
+        reports that engine as degraded or stalled, and a restart would not help). It
+        reports a loop thread that died, no cycle finished within the longest legitimate
+        gap (a full backoff plus a cycle timeout, over the stale intervals), or an
+        abandoned cycle still running past the same limit. An engine that was never
+        started, or is shutting down, is not wedged.
+        """
+        settings = self.settings
+        if self._started_at is None or self._stop.is_set():
+            return None
+        if not self.is_running:
+            return "engine loop thread has died"
+        gap = max(settings.poll_seconds, settings.engine_max_backoff_seconds)
+        limit = settings.engine_stale_intervals * gap + settings.cycle_timeout_seconds
+        now = time.monotonic()
+        with self._health_lock:
+            beat = self._last_beat_at if self._last_beat_at is not None else self._started_at
+            abandoned_at = self._abandoned_at
+        if now - beat > limit:
+            return f"no cycle finished for {now - beat:.0f}s (limit {limit}s)"
+        worker = self._abandoned
+        if worker is not None and abandoned_at is not None and worker.is_alive():
+            hung_for = now - abandoned_at
+            if hung_for > limit:
+                return f"an abandoned cycle is still running for {hung_for:.0f}s (limit {limit}s)"
+        return None
 
     def status(self) -> EngineStatus:
         """Health derived from the heartbeat: ok, degraded (failing), stalled (stale) or stopped."""

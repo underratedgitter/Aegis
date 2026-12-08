@@ -51,12 +51,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Audit entries for `principal_create`, `principal_rotate`, `principal_disable`
   and `principal_enable` also name the affected principal and its role, and the
   audit log's action filter offers all four.
+- `/healthz` on the control plane returns 503 when the incident engine is wedged (its
+  loop died, or no cycle finished within `AEGIS_ENGINE_STALE_INTERVALS` x the longer of
+  the poll interval and the backoff cap, plus the cycle timeout), so the Kubernetes
+  liveness probe restarts a stuck process. Failing cycles from a Prometheus or Loki
+  outage do not count: they degrade readiness only.
 
 ### Fixed
 
 - The control plane no longer looks up a named principal's token on the event loop.
   The lookup takes the store lock, so one slow or busy database call used to hold
   up every request, `/healthz` included. It now runs in the thread pool.
+- `/readyz` no longer queries Prometheus and Loki: with both hanging it took about
+  10.8 s against the probe's 5 s timeout. It reports the engine heartbeat and the
+  circuit breakers' last verdict, with no outbound calls (about 20 ms with the same
+  hung backends).
 
 ## [2.3.0] - 2026-12-08
 

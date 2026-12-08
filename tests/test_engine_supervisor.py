@@ -17,6 +17,23 @@ class FakeTelemetry:
         return {"value": 0.0}
 
 
+class FakeClock:
+    """Stand-in for the `time` module of aegis.supervisor, so a test can age the heartbeat."""
+
+    def __init__(self):
+        self.offset = 0.0
+
+    def monotonic(self):
+        return time.monotonic() + self.offset
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = FakeClock()
+    monkeypatch.setattr(supervisor_module, "time", fake)
+    return fake
+
+
 def wait_until(condition, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -324,3 +341,80 @@ def test_a_restart_after_an_abandoned_execution_recovers_and_resumes(tmp_path, m
         fresh.stop(timeout=5)
     finally:
         reopened.close()
+
+
+class TestWedgeDetection:
+    """Liveness: a stuck engine is restartable, a failing one (a telemetry outage) is not."""
+
+    def test_an_engine_that_was_never_started_is_not_wedged(self, make_engine):
+        assert make_engine().wedged() is None
+
+    def test_cycles_failing_through_an_outage_never_make_the_engine_wedged(
+        self, make_engine, delays, clock, monkeypatch
+    ):
+        engine = make_engine(poll_seconds=5, engine_max_backoff_seconds=60, cycle_timeout_seconds=60)
+        monkeypatch.setattr(engine, "run_once", lambda: (_ for _ in ()).throw(RuntimeError("down")))
+        engine.start()
+        wait_until(lambda: engine.status().failures_total >= 3)
+
+        # The readiness view calls it stalled; liveness must not.
+        clock.offset = engine.settings.engine_stale_intervals * 5 + 60 + 1
+        wait_until(lambda: engine.status().state == "stalled")
+        assert engine.wedged() is None
+
+    def test_a_loop_that_stops_reporting_is_wedged(self, make_engine, clock, monkeypatch):
+        engine = make_engine(poll_seconds=5, engine_max_backoff_seconds=60, cycle_timeout_seconds=60)
+        release = threading.Event()
+        entered = threading.Event()
+
+        def stuck():
+            entered.set()
+            release.wait(10)
+
+        monkeypatch.setattr(engine, "_supervise_cycle", stuck)
+        engine.start()
+        assert entered.wait(5)
+        assert engine.wedged() is None  # fresh: the loop has only just started
+
+        clock.offset = 3 * 60 + 60 + 1  # engine_stale_intervals * backoff cap + cycle timeout
+        reason = engine.wedged()
+        release.set()
+
+        assert reason is not None
+        assert "no cycle finished" in reason
+
+    def test_a_cycle_that_stays_hung_past_the_limit_is_wedged(
+        self, make_engine, delays, clock, monkeypatch
+    ):
+        engine = make_engine(poll_seconds=5, engine_max_backoff_seconds=60, cycle_timeout_seconds=1)
+        release = threading.Event()
+        monkeypatch.setattr(engine, "run_once", lambda: release.wait(10))
+        engine.start()
+        wait_until(lambda: engine.status().failures_total >= 2)  # timed out and abandoned
+        assert engine.wedged() is None
+
+        clock.offset = 3 * 60 + 1 + 1
+        failures = engine.status().failures_total
+        wait_until(lambda: engine.status().failures_total > failures)  # the loop keeps beating
+        reason = engine.wedged()
+        release.set()
+
+        assert reason is not None
+        assert "still running" in reason
+
+    def test_a_dead_loop_thread_is_wedged(self, make_engine, monkeypatch):
+        engine = make_engine()
+        monkeypatch.setattr(engine, "_run", lambda: None)
+        engine.start()
+        wait_until(lambda: not engine.is_running)
+
+        assert engine.wedged() == "engine loop thread has died"
+
+    def test_a_stopped_engine_is_not_wedged(self, make_engine, monkeypatch):
+        engine = make_engine()
+        monkeypatch.setattr(engine, "_run", lambda: None)
+        engine.start()
+        wait_until(lambda: not engine.is_running)
+        engine.stop(timeout=1)
+
+        assert engine.wedged() is None

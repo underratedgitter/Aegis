@@ -459,7 +459,18 @@ def index() -> FileResponse:
 
 
 @app.get("/healthz", response_model=HealthResponse)
-def healthz() -> HealthResponse:
+async def healthz() -> HealthResponse | JSONResponse:
+    """
+    Liveness: 503 only when the engine is wedged, so the orchestrator restarts it.
+
+    Async so it needs no thread-pool slot, and it touches neither the database nor the
+    backends: a telemetry outage must not restart a healthy process.
+    """
+    if (reason := engine.wedged()) is not None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "service": "aegis-control-plane", "reason": reason},
+        )
     return HealthResponse(status="ok", service="aegis-control-plane")
 
 
@@ -469,6 +480,7 @@ def readyz() -> ReadyResponse | JSONResponse:
     Readiness: 503 if the database is broken or the engine is stopped or stalled.
 
     A failing engine with a fresh heartbeat, and Prometheus/Loki outages, only degrade it.
+    It makes no outbound calls: backend health is the circuit breakers' last verdict.
     """
     engine_status = engine.status()
     checks: dict[str, str] = {"database": "ok", "engine": engine_status.state}
@@ -479,8 +491,10 @@ def readyz() -> ReadyResponse | JSONResponse:
     except sqlite3.Error:
         logger.exception("readiness: database check failed")
         checks["database"] = "error"
-    checks["prometheus"] = "ok" if _prometheus_status().available else "unavailable"
-    checks["loki"] = "ok" if telemetry.loki_status().available else "unavailable"
+    # Cached state only: a probe that queried the backends would outlast the kubelet's
+    # timeout exactly when they hang. The breakers record what the engine and API saw.
+    checks["prometheus"] = _breaker_check(telemetry.prometheus_breaker)
+    checks["loki"] = _breaker_check(telemetry.loki_breaker)
     if checks["database"] != "ok" or engine_status.state in {"stopped", "stalled"}:
         status = "unavailable"
     elif "unavailable" in checks.values() or engine_status.state == "degraded":
@@ -491,6 +505,10 @@ def readyz() -> ReadyResponse | JSONResponse:
     if status == "unavailable":
         return JSONResponse(status_code=503, content=body.model_dump())
     return body
+
+
+def _breaker_check(breaker: CircuitBreaker) -> str:
+    return "ok" if breaker.snapshot().state == "closed" else "unavailable"
 
 
 @app.get("/api/engine/status", response_model=EngineStatus, dependencies=READ)
