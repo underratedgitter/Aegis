@@ -57,6 +57,7 @@ const state = {
   notificationHistoryFilters: {destination: "", result: "", since: "", until: ""},
   notificationTestQueued: {},
   principals: null,
+  session: null,
   live: false,
   audit: null,
   runbooks: null,
@@ -220,6 +221,28 @@ function storageSet(name, value) {
 
 const getApiKey = () => storageGet("aegis-api-key");
 const getApprover = () => storageGet("aegis-approver") || DEFAULT_APPROVER;
+
+// What the server says this tab may do. Unknown (before the first read) and demo mode
+// (no key configured) both allow everything; the server still refuses what it must.
+function can(permission) {
+  const permissions = state.session?.permissions;
+  return !permissions || permissions.includes(permission);
+}
+
+async function loadSession() {
+  try {
+    state.session = await getJson("/api/me");
+  } catch {
+    // A failed read keeps the last known permissions; polling tries again.
+  }
+}
+
+function roleText() {
+  const session = state.session;
+  if (!session) return "";
+  if (!session.role) return "Demo mode: no API key on the control plane, so every action is allowed.";
+  return `Signed in as ${session.name} (${session.role}). Actions your role cannot perform are hidden.`;
+}
 
 function updateKeyChip() {
   setText("key-chip-text", getApiKey() ? "Key set" : "No key");
@@ -588,6 +611,17 @@ function incidentItemHtml(incident) {
     <span class="incident-meta"><span>${esc(incident.id)} · ${esc(incident.root_cause_key)}</span><span>${esc(fmtStamp(incident.last_seen))}</span></span></a></li>`;
 }
 
+// A pending approval the caller's role cannot grant is worth naming, not silently hiding.
+function blockedNote(pending, approved) {
+  const blocked = [
+    pending && !can("approve") ? "approve this remediation" : "",
+    approved && !can("execute") ? "execute this fix" : "",
+  ].filter(Boolean);
+  if (!blocked.length) return "";
+  const role = state.session?.role ?? "your role";
+  return `<p class="muted" role="status">A <strong>${esc(role)}</strong> cannot ${esc(blocked.join(" or "))}. Ask an approver to act.</p>`;
+}
+
 function renderIncidentList() {
   if (!state.incidents) {
     setHtml("incident-list", pendingHtml("incidents", 4));
@@ -601,6 +635,7 @@ function renderIncidentList() {
   setText("inc-count", `${visible.length}${filtered ? ` of ${state.incidents.length}` : ""} incident${visible.length === 1 ? "" : "s"}${total > state.incidents.length ? ` (newest ${state.incidents.length} of ${total})` : ""}`);
   const pending = state.incidents.filter((i) => i.status === "recommendation_pending").length;
   setText("batch-approve", pending ? `Approve pending (${pending})` : "Approve pending");
+  $("batch-approve").hidden = !can("approve");
   setDisabled("batch-approve", pending === 0 || state.busy !== null);
   if (visible.length) {
     setHtml("incident-list", `<ul>${visible.map(incidentItemHtml).join("")}</ul>`);
@@ -717,10 +752,10 @@ function detailHtml(incident) {
   // An executing remediation owns the incident until it finishes.
   const canResolve = canInvestigate;
   const buttons = [
-    pending ? actionButton("approve", incident.id, "Approve remediation") : "",
-    approved ? actionButton("execute", incident.id, "Execute fix", "btn-warn") : "",
-    canInvestigate ? actionButton("investigate", incident.id, "Re-investigate", "btn-ghost") : "",
-    canResolve ? actionButton("resolve", incident.id, "Resolve", "btn-ghost") : "",
+    pending && can("approve") ? actionButton("approve", incident.id, "Approve remediation") : "",
+    approved && can("execute") ? actionButton("execute", incident.id, "Execute fix", "btn-warn") : "",
+    canInvestigate && can("investigate") ? actionButton("investigate", incident.id, "Re-investigate", "btn-ghost") : "",
+    canResolve && can("resolve") ? actionButton("resolve", incident.id, "Resolve", "btn-ghost") : "",
     FINAL_STATUSES.has(incident.status)
       ? `<a class="btn btn-ghost" href="/api/incidents/${encodeURIComponent(incident.id)}/postmortem" data-action="download" data-url="/api/incidents/${encodeURIComponent(incident.id)}/postmortem" download>${iconSvg("download")}Postmortem</a>`
       : "",
@@ -738,6 +773,7 @@ function detailHtml(incident) {
       </dl>
     </div>
     ${buttons ? `<div class="actions">${buttons}</div>` : ""}
+    ${blockedNote(pending, approved)}
     ${recommendationHtml(incident)}
     <div class="columns"><section aria-label="Investigation">${investigationHtml(incident)}</section><section aria-label="Timeline">${timelineHtml(incident.events ?? [], incident.events_total)}</section></div>
     ${similarIncidentsHtml(incident.similar_incidents)}
@@ -922,6 +958,7 @@ function renderChaos() {
   $("chaos-off").hidden = demo;
   if (!demo) return;
   setDisabled("chaos-submit", state.busy !== null);
+  $("chaos-submit").hidden = !can("chaos");
   setHtml("chaos-history", state.chaosLog.length
     ? `<ul class="history">${state.chaosLog.map((entry) => `<li><strong>${esc(pretty(entry.fault))} on ${esc(entry.service)}</strong><small>${esc(fmtClock(entry.at))} · ${entry.duration}s · intensity ${entry.intensity} · ${entry.ok ? "injected" : `failed: ${esc(entry.message)}`}</small></li>`).join("")}</ul>`
     : emptyHtml("Nothing injected yet", `Faults you inject appear here. Watch the <a href="#/incidents">incident queue</a> for Aegis to react.`, "chaos"));
@@ -1043,6 +1080,7 @@ function latestNotificationTest(destination) {
 }
 
 function notificationControls(status) {
+  if (!can("notifications")) return '<span class="muted">Your role cannot change notification settings.</span>';
   const destinations = Object.entries(status.destinations ?? {}).filter(([, item]) => item.configured);
   if (!destinations.length) {
     return `<span class="muted">Configure AEGIS_WEBHOOK_URL, AEGIS_SLACK_WEBHOOK_URL or AEGIS_PAGERDUTY_ROUTING_KEY to enable notifications.</span>`;
@@ -1400,7 +1438,10 @@ async function setPrincipalDisabled(id, disabled) {
 }
 
 function renderSettings() {
+  setText("session-role", roleText());
   setDisabled("run-once", state.busy !== null);
+  // A detection cycle is an engine action, so only a role that may run engines sees it.
+  $("run-once").hidden = !can("engine:run");
   renderRunOnce();
   setHtml("set-engine-status", state.engine ? `<ul class="health-list">${engineRows(state.engine).join("")}</ul>` : "");
   setHtml("set-notifications", state.notifications ? `<ul class="health-list">${notificationRows(state.notifications).join("")}</ul>` : pendingHtml("settings", 3));
@@ -1417,7 +1458,11 @@ function renderSettings() {
     }
   }
   setHtml("set-notification-history", state.notificationHistory ? notificationHistoryHtml(state.notificationHistory) : "");
-  setHtml("set-principals", principalsHtml(state.principals));
+  const mayManagePrincipals = can("principals");
+  $("principal-form").hidden = !mayManagePrincipals;
+  setHtml("set-principals", mayManagePrincipals
+    ? principalsHtml(state.principals)
+    : `<p class="muted">Your role cannot manage principals. Ask an admin.</p>`);
   if (!state.ready) {
     setHtml("set-health", pendingHtml("settings", 4));
     return;
@@ -1528,6 +1573,8 @@ function clearKey() {
   updateKeyChip();
   syncSettingsForm();
   toast("API key cleared.");
+  // Permissions follow the key: without one the control plane is in open demo mode.
+  refresh();
 }
 
 async function runEngineOnce() {
@@ -1690,7 +1737,7 @@ function refresh({poll = false} = {}) {
   const name = state.route.name;
   inFlight = (async () => {
     try {
-      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog()]);
+      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog(), loadSession()]);
       setConnection(true);
     } catch (error) {
       state.errors[name] = error;

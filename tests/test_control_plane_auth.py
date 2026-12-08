@@ -227,5 +227,5 @@ class TestWebUiHandlesExecutingStatus:
         # Buttons are delegated (data-action), not inline handlers, and gated on status.
         assert 'const pending = incident.status === "recommendation_pending"' in app_js
         assert 'const approved = incident.status === "approved"' in app_js
-        assert 'pending ? actionButton("approve"' in app_js
-        assert 'approved ? actionButton("execute"' in app_js
+        assert 'pending && can("approve") ? actionButton("approve"' in app_js
+        assert 'approved && can("execute") ? actionButton("execute"' in app_js

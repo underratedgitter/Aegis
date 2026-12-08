@@ -98,6 +98,7 @@ flowchart TB
 | `GET` | `/api/logs` | Recent logs | Yes |
 | `GET` | `/api/runbooks` | List runbooks | Yes |
 | `GET` | `/api/audit` | Audit log | Yes |
+| `GET` | `/api/me` | The caller's principal, role and permissions | Yes |
 | `GET` | `/api/principals` | Named principals and roles (never tokens) | Yes |
 | `POST` | `/api/principals` | Create a principal; returns its token once | Yes |
 | `POST` | `/api/principals/{principal_id}/disable` | Stop a principal's token from authenticating | Yes |

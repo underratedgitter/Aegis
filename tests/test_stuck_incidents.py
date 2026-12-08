@@ -103,7 +103,7 @@ class TestResolveButton:
     APP_JS = (STATIC / "app.js").read_text()
 
     def test_the_button_is_delegated_and_gated_on_status(self):
-        assert 'canResolve ? actionButton("resolve"' in self.APP_JS
+        assert 'canResolve && can("resolve") ? actionButton("resolve"' in self.APP_JS
         assert "resolve: ({id}) => resolveIncident(id)" in self.APP_JS
         assert "const canResolve = canInvestigate;" in self.APP_JS
 

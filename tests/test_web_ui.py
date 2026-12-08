@@ -183,6 +183,28 @@ class TestNotificationHealthDisplay:
         assert "notifications quiet" in APP_JS
         assert "scheduled_pause" in APP_JS
         assert "notification-status" in APP_JS
+
+
+class TestRoleAwareActions:
+    """The control room must not offer an action the caller's role would be refused."""
+
+    def test_the_ui_reads_the_callers_permissions(self):
+        assert '"/api/me"' in APP_JS
+        assert 'id="session-role"' in INDEX
+
+    def test_approving_and_executing_need_the_permission(self):
+        assert 'pending && can("approve") ? actionButton("approve"' in APP_JS
+        assert 'approved && can("execute") ? actionButton("execute"' in APP_JS
+        assert '$("batch-approve").hidden = !can("approve");' in APP_JS
+
+    def test_principal_management_needs_the_permission(self):
+        assert '$("principal-form").hidden = !mayManagePrincipals;' in APP_JS
+
+    def test_unknown_permissions_hide_nothing(self):
+        # Before /api/me answers, and in open demo mode, every action stays visible.
+        assert "return !permissions || permissions.includes(permission);" in APP_JS
+
+
 class TestRemediationOutcomes:
     """The control room must show whether a fix was verified, not just that it ran."""
 

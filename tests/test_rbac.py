@@ -210,6 +210,48 @@ def test_duplicate_names_and_unknown_roles_are_rejected(client):
     assert short_name.status_code == 422
 
 
+def test_me_reports_the_callers_role_and_permissions(client):
+    token, _ = _create(client, "self-viewer", "viewer")
+
+    viewer = client.get("/api/me", headers=_auth(token))
+    admin = client.get("/api/me", headers=ADMIN)
+
+    assert viewer.status_code == 200
+    assert viewer.json() == {
+        "name": "self-viewer",
+        "role": "viewer",
+        "source": "token",
+        "permissions": [Permission.READ.value],
+    }
+    assert admin.json()["role"] == "admin"
+    assert admin.json()["source"] == "shared_key"
+    assert set(admin.json()["permissions"]) == {permission.value for permission in Permission}
+
+
+def test_me_omits_the_actions_a_responder_cannot_take(client):
+    token, _ = _create(client, "self-responder", "responder")
+
+    permissions = client.get("/api/me", headers=_auth(token)).json()["permissions"]
+
+    assert "investigate" in permissions and "resolve" in permissions
+    assert "approve" not in permissions
+    assert "execute" not in permissions
+
+
+def test_me_needs_a_token_when_a_key_is_configured(client):
+    assert client.get("/api/me").status_code == 401
+
+
+def test_me_grants_every_permission_in_demo_mode(client, monkeypatch):
+    monkeypatch.setattr(control_plane, "API_KEY", "")
+
+    body = client.get("/api/me").json()
+
+    assert body["source"] == "open"
+    assert body["role"] is None
+    assert set(body["permissions"]) == {permission.value for permission in Permission}
+
+
 def test_managing_principals_requires_the_shared_key(client, monkeypatch):
     monkeypatch.setattr(control_plane, "API_KEY", "")
 
