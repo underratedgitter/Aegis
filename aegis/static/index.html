@@ -233,11 +233,13 @@
               <form id="key-form" class="panel-body form-stack">
                 <p class="muted">When the control plane has AEGIS_API_KEY set, every view and action needs it. The key stays in this tab's session storage and is sent as a bearer token.</p>
                 <p id="session-role" class="muted" role="status"></p>
+                <p id="sso-login" class="muted" hidden><a href="/auth/login">Sign in with SSO</a>; the session then replaces the key.</p>
                 <label class="field"><span>API key</span><input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste AEGIS_API_KEY"></label>
                 <label class="field"><span>Approver name</span><input id="approver" type="text" autocomplete="off" spellcheck="false" maxlength="80" placeholder="operator"><small class="hint">Recorded on approvals and executions. Letters, digits, space and . _ @ + -</small></label>
                 <div class="form-actions">
                   <button type="submit" class="btn">Save</button>
                   <button type="button" class="btn btn-ghost" data-action="clear-key">Clear key</button>
+                  <button type="button" id="sign-out" class="btn btn-ghost" data-action="sign-out" hidden>Sign out</button>
                   <span id="key-status" class="muted" role="status"></span>
                 </div>
               </form>

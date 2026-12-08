@@ -1,0 +1,78 @@
+# Single sign-on (OIDC)
+
+Aegis can sign people in to the control room through any OpenID Connect identity provider (Okta, Microsoft Entra ID / Azure AD, Keycloak, Google, Auth0 and others). It is **off by default**: with no `AEGIS_OIDC_*` setting the control room, the API and the audit log behave exactly as before, and the `/auth/*` routes answer `404`.
+
+What you get:
+
+- The authorization code flow with PKCE (`S256`), a per-login `state` pinned to the browser and a `nonce`. The issuer is discovered from `/.well-known/openid-configuration`.
+- The ID token is accepted only when its signature (against the IdP's JWKS, asymmetric algorithms only), `iss`, `aud` (and `azp` when there are several audiences), `exp`, `iat`, `sub` and `nonce` all check out.
+- The user's IdP groups map to an Aegis [role](../aegis/rbac.py). Anyone in no mapped group is a `viewer`.
+- A session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) maps to a named principal `oidc:<name>`. Approvals, executions and resolutions made through it record that name with `actor_verified: true`, and the name typed in the UI is ignored, exactly as for a principal's API token.
+- Bearer tokens keep working for automation: the shared `AEGIS_API_KEY` and named principal tokens are unchanged, and a request that sends a bearer token is never authenticated by a cookie.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AEGIS_OIDC_ISSUER` | empty (off) | The issuer URL. Setting it turns single sign-on on. Must be `https` (`http` only for `localhost`) |
+| `AEGIS_OIDC_CLIENT_ID` | empty | Client ID registered at the IdP. Required when the issuer is set |
+| `AEGIS_OIDC_CLIENT_SECRET` | empty | Client secret for a confidential client. Leave empty for a public client (PKCE protects the code) |
+| `AEGIS_OIDC_REDIRECT_URI` | empty | The absolute callback URL the browser reaches, `https://aegis.example.com/auth/callback`. Register exactly this with the IdP. Required |
+| `AEGIS_OIDC_SCOPES` | `openid profile email` | Scopes requested. Add the one your IdP needs to release groups, if any |
+| `AEGIS_OIDC_GROUPS_CLAIM` | `groups` | ID token claim holding the user's groups (a list, or a single string) |
+| `AEGIS_OIDC_NAME_CLAIM` | `preferred_username` | Claim shown as the user's name in audit entries; falls back to `sub` |
+| `AEGIS_OIDC_ROLE_MAPPING` | empty | `group=role,group=role` with roles `viewer`, `responder`, `approver`, `admin`. Empty maps nobody, so everyone is a `viewer` |
+| `AEGIS_OIDC_SESSION_TTL_SECONDS` | `28800` | Session lifetime (8 hours); sign in again afterwards |
+
+`AEGIS_API_KEY` must also be set: single sign-on sits beside it, never instead of it. A malformed value stops startup with an error naming the variable.
+
+Example:
+
+```bash
+AEGIS_OIDC_ISSUER=https://idp.example.com/realms/aegis
+AEGIS_OIDC_CLIENT_ID=aegis
+AEGIS_OIDC_CLIENT_SECRET=...        # from your secret store
+AEGIS_OIDC_REDIRECT_URI=https://aegis.example.com/auth/callback
+AEGIS_OIDC_ROLE_MAPPING="aegis-admins=admin,sre=approver,oncall=responder"
+```
+
+## Set it up at the IdP
+
+Create an OIDC web application (a confidential client is best) with:
+
+1. Grant type **authorization code**; sign-in redirect URI equal to `AEGIS_OIDC_REDIRECT_URI`.
+2. A **groups claim in the ID token** (not only in the access token or userinfo), so Aegis can map roles.
+3. The client ID and secret in `AEGIS_OIDC_CLIENT_ID` / `AEGIS_OIDC_CLIENT_SECRET`.
+
+| IdP | `AEGIS_OIDC_ISSUER` | Groups in the ID token |
+|---|---|---|
+| Okta | `https://<org>.okta.com` or, for a custom authorization server, `https://<org>.okta.com/oauth2/<server-id>` | Add a **Groups claim** named `groups` to the application (filter e.g. `Starts with aegis-`) |
+| Microsoft Entra ID (Azure AD) | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Token configuration, **Add groups claim**. Groups arrive as object IDs, so map those: `<object-id>=approver`. Beyond about 200 groups Entra sends an overage marker instead of a list, and the user is a `viewer`; assign app roles and set `AEGIS_OIDC_GROUPS_CLAIM=roles` for large directories |
+| Keycloak | `https://<host>/realms/<realm>` | Add a **Group Membership** mapper to the client scope, claim name `groups`, token claim added to the ID token. Turn off *Full group path* to map plain names |
+
+Other providers work the same way: use their issuer URL (the one in their discovery document) and make sure the ID token carries the groups claim.
+
+## Roles and names
+
+Roles come from the groups in the ID token **at sign-in**; a change at the IdP applies after the user signs in again. A group name must match exactly. When a user is in several mapped groups the most privileged role wins. Mapping a group to `admin` lets its members manage principals and settings, so keep that group small.
+
+The name in the audit log is `oidc:<name claim>`, reduced to letters, digits and `. _ @ + -`. Use a claim that your IdP sets and users cannot edit. Every sign-in is also audited (`oidc_login`) with the immutable `sub`, so a name can always be traced back to one account. Failed sign-ins are audited as `oidc_login_failed` with a reason that never contains a token.
+
+## Behaviour to know
+
+- **CSRF.** A cookie is sent by the browser on its own, so every state-changing request made with the session cookie must also send the session's token in an `X-CSRF-Token` header (the control room reads it from `GET /api/me` and does this for you). Without it the request is refused with `403`. Requests with a bearer token need no such header.
+- **Sessions are in memory.** The control plane is one process (see [Operations](operations.md)): restarting it signs everyone out, and they simply sign in again. Sign out (`POST /auth/logout`, with the CSRF header) ends the Aegis session only; the IdP's own session continues.
+- **Behind a proxy or ingress** terminate TLS in front of Aegis and set `AEGIS_ALLOWED_HOSTS` to the public host name. The cookies are `Secure`, so the browser must reach Aegis over https. Chrome and Firefox also accept them on `http://localhost` for development; Safari does not.
+- **Rate limits.** Sessions share the per-address request budget described in [Configuration](configuration.md#http-hardening); named principal tokens still have their own.
+- **The sign-in link** in Settings appears only after a request is refused with `401` by a control plane that has single sign-on configured (it sends `X-Aegis-SSO: /auth/login`); without it the control room looks exactly as before.
+- **If the IdP is down**, `/auth/login` answers `502`; existing sessions and every API token keep working.
+
+## Routes
+
+| Route | Purpose |
+|---|---|
+| `GET /auth/login` | Redirects to the IdP (also sets a short-lived cookie that ties the login to this browser) |
+| `GET /auth/callback` | The redirect URI; validates the response and opens the session, then redirects to `/` |
+| `POST /auth/logout` | Ends the session; needs the CSRF header |
+
+None of them is in the OpenAPI schema, and all answer `404` while single sign-on is off.

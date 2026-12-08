@@ -4,6 +4,7 @@ The project overview, architecture and license are in the [main README](../READM
 
 - [Getting started](getting-started.md): how to start the Compose stack, run the demo workflow, set up local development and fix common problems.
 - [Onboarding a team](onboarding.md): the rollout order from demo to on-call, with principals, approval policy, dry-run fixes and a handover checklist.
+- [Single sign-on](sso.md): OIDC sign-in for the control room with Okta, Entra ID or Keycloak, group-to-role mapping and the session and CSRF model.
 - [Service catalog](catalog.md): how to point Aegis at your own services with a TOML catalog, Loki logs and backend credentials.
 - [Configuration](configuration.md): every environment variable the control plane reads, plus HTTP hardening and startup checks.
 - [API reference](api.md): useful control-plane and demo-service API calls, with their routes and rate limits.

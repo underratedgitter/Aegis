@@ -18,7 +18,13 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 from starlette.concurrency import run_in_threadpool
@@ -59,10 +65,21 @@ from aegis.models import (
     TelemetryStatus,
 )
 from aegis.notifications import DESTINATIONS, EVENT_RESOLVED, WebhookNotifier
+from aegis.oidc import (
+    CSRF_HEADER,
+    LOGIN_HINT_HEADER,
+    SESSION_COOKIE,
+    TRANSACTION_COOKIE,
+    TRANSACTION_TTL_SECONDS,
+    OidcClient,
+    OidcError,
+    OidcSession,
+)
 from aegis.postmortem import render_postmortem
 from aegis.rbac import (
     MAX_TOKEN_LENGTH,
     ROLE_PERMISSIONS,
+    VERIFIED_SOURCES,
     Permission,
     Principal,
     Role,
@@ -122,7 +139,7 @@ _audit_origin: ContextVar[tuple[str | None, str | None]] = ContextVar(
 # The principal behind the current request, so an audit entry names it even when the
 # endpoint does not mention the actor in its detail.
 _audit_principal: ContextVar[str | None] = ContextVar("audit_principal", default=None)
-# How the current request authenticated ("token" or "shared_key"), so an audit entry that
+# How the current request authenticated ("token", "oidc" or "shared_key"), so an audit entry that
 # names an approver can say whether that name was proven by the credential.
 _audit_source: ContextVar[str | None] = ContextVar("audit_source", default=None)
 
@@ -148,7 +165,7 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     if principal is not None and "principal" not in detail:
         detail = {**detail, "principal": principal}
     if "approver" in detail and "actor_verified" not in detail:
-        detail = {**detail, "actor_verified": _audit_source.get() == "token"}
+        detail = {**detail, "actor_verified": _audit_source.get() in VERIFIED_SOURCES}
     try:
         store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
     except sqlite3.Error:
@@ -229,6 +246,8 @@ METRICS_TOKEN = settings.metrics_token.strip()
 _auth_failures = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_window)
 # The shared key authenticates as this admin principal; named principals live in SQLite.
 SHARED_KEY_PRINCIPAL = "operator"
+# Single sign-on for the control room; None (and every /auth route a 404) unless configured.
+oidc_client: OidcClient | None = OidcClient(settings) if settings.oidc_issuer else None
 
 
 def _warn_if_unauthenticated() -> None:
@@ -257,6 +276,10 @@ async def verify_api_key(request: Request) -> None:
     _refuse_locked_out(client)
     token = presented_token(request.headers.get("Authorization", ""))
     principal = await _token_principal(request, token)
+    if principal is None and token is None:
+        # A session cookie is only consulted when no bearer token was offered, so a wrong
+        # token is never rescued by a cookie and never counts as a missing one.
+        principal = _session_principal(request)
     if principal is not None:
         request.state.principal = principal
         _audit_principal.set(principal.name)
@@ -264,7 +287,39 @@ async def verify_api_key(request: Request) -> None:
         return
     if token is not None:
         _auth_failures.record_failure(client)
-    raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+    raise HTTPException(
+        status_code=401,
+        detail="Invalid or missing API key.",
+        headers={LOGIN_HINT_HEADER: "/auth/login"} if oidc_client else None,
+    )
+
+
+def _session_principal(request: Request) -> Principal | None:
+    """
+    The principal of a single sign-on session cookie, or None.
+
+    A cookie is sent by the browser on its own, so a write made with one must also carry
+    the session's CSRF token in a header that a cross-site page cannot set. A bad or
+    expired cookie is simply unauthenticated: it is not a guessed key, so no lockout.
+    """
+    session = _oidc_session(request)
+    if session is None:
+        return None
+    if request.method not in READ_METHODS:
+        _require_csrf_token(request, session)
+    request.state.oidc_session = session
+    return session.principal
+
+
+def _oidc_session(request: Request) -> OidcSession | None:
+    if oidc_client is None:
+        return None
+    return oidc_client.session(request.cookies.get(SESSION_COOKIE))
+
+
+def _require_csrf_token(request: Request, session: OidcSession) -> None:
+    if not token_matches(request.headers.get(CSRF_HEADER, ""), session.csrf_token):
+        raise HTTPException(status_code=403, detail="Missing or invalid CSRF token.")
 
 
 def _client_address(request: Request) -> str:
@@ -353,7 +408,7 @@ def _actor(http_request: Request, requested: str) -> tuple[str, bool]:
     principal: Principal | None = getattr(http_request.state, "principal", None)
     if principal is None:
         return requested, False
-    if principal.source == "token":
+    if principal.source in VERIFIED_SOURCES:
         return principal.name, True
     return requested or principal.name, False
 
@@ -1042,6 +1097,7 @@ def read_session(http_request: Request) -> dict[str, Any]:
             "source": "open",
             "permissions": sorted(permission.value for permission in Permission),
         }
+    session: OidcSession | None = getattr(http_request.state, "oidc_session", None)
     return {
         "name": principal.name,
         "role": principal.role.value,
@@ -1049,7 +1105,90 @@ def read_session(http_request: Request) -> dict[str, Any]:
         "permissions": sorted(
             permission.value for permission in ROLE_PERMISSIONS[principal.role]
         ),
+        # Only a cookie session needs it, and only to echo it back on writes.
+        **({"csrf_token": session.csrf_token} if session else {}),
     }
+
+
+# ─── Single sign-on ───────────────────────────────────────────────────────────
+
+SSO_UNAVAILABLE = "Single sign-on is unavailable."
+SIGN_IN_FAILED = "Sign-in failed."
+
+
+def _set_cookie(response: Response, name: str, value: str, path: str, max_age: int) -> None:
+    """Every SSO cookie is unreadable by scripts, https-only and not sent on cross-site POSTs."""
+    response.set_cookie(
+        name, value, max_age=max_age, path=path, httponly=True, secure=True, samesite="lax"
+    )
+
+
+def _clear_cookie(response: Response, name: str, path: str) -> None:
+    response.delete_cookie(name, path=path, httponly=True, secure=True, samesite="lax")
+
+
+def _sso() -> OidcClient:
+    """The SSO client, or the 404 the route would have been without the feature."""
+    if oidc_client is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return oidc_client
+
+
+@app.get("/auth/login", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
+def oidc_login() -> RedirectResponse:
+    """Send the browser to the IdP; the state is also pinned to this browser in a cookie."""
+    client = _sso()
+    try:
+        url, state = client.begin()
+    except OidcError as exc:
+        logger.warning("oidc login could not start: %s", exc)
+        raise HTTPException(status_code=502, detail=SSO_UNAVAILABLE) from None
+    response = RedirectResponse(url, status_code=302)
+    _set_cookie(response, TRANSACTION_COOKIE, state, "/auth", TRANSACTION_TTL_SECONDS)
+    return response
+
+
+@app.get("/auth/callback", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
+def oidc_callback(
+    request: Request, code: str = "", state: str = "", error: str = ""
+) -> RedirectResponse:
+    """Finish a sign-in: validate the IdP's answer and open a session, or refuse."""
+    client = _sso()
+    try:
+        if error or not code or not state:
+            raise OidcError("the IdP did not return an authorization code")
+        session = client.complete(code, state, request.cookies.get(TRANSACTION_COOKIE))
+    except OidcError as exc:
+        logger.warning("oidc sign-in refused: %s", exc)
+        _audit("oidc_login_failed", {"reason": str(exc)})
+        raise HTTPException(status_code=401, detail=SIGN_IN_FAILED) from None
+    _audit(
+        "oidc_login",
+        {
+            "principal": session.principal.name,
+            "sub": session.subject,
+            "role": session.principal.role.value,
+        },
+    )
+    response = RedirectResponse("/", status_code=303)
+    _clear_cookie(response, TRANSACTION_COOKIE, "/auth")
+    _set_cookie(response, SESSION_COOKIE, session.id, "/", client.session_ttl)
+    return response
+
+
+@app.post("/auth/logout", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
+def oidc_logout(request: Request) -> JSONResponse:
+    """End the session behind the cookie; like any write made with a cookie, it needs the CSRF token."""
+    client = _sso()
+    session = _oidc_session(request)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Not signed in.")
+    _require_csrf_token(request, session)
+    client.end(session.id)
+    _audit("oidc_logout", {"principal": session.principal.name, "sub": session.subject})
+    response = JSONResponse({"status": "signed_out"})
+    _clear_cookie(response, SESSION_COOKIE, "/")
+    return response
 
 
 # ─── Principals ───────────────────────────────────────────────────────────────

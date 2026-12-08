@@ -77,6 +77,10 @@ Note that `viewer` and `responder` do not include `audit:read`, so those roles s
 restricted audit view by design. Rotation, revocation and backups are covered in
 [Principals in production](operations.md#principals-in-production).
 
+If your company has an identity provider, people can sign in with it instead of holding a
+token: see [Single sign-on](sso.md), which maps IdP groups to these roles and records
+`oidc:<name>` with `actor_verified: true`. Keep tokens for automation.
+
 **Check:** each person opens the control room, pastes their token, and the header reads
 `Signed in as <name> (<role>)`; `GET /api/me` returns the same role and permission list.
 
@@ -90,7 +94,7 @@ turning fixes on, agree on:
   side effects that metrics cannot see);
 - what happens when verification escalates — who is paged, and with which runbook.
 
-Approvals, executions and resolutions made with a principal's token record that principal's
+Approvals, executions and resolutions made with a principal's token (or a single sign-on session) record that principal's
 name, whatever the request body says, and are marked `actor_verified: true`. The shared
 `AEGIS_API_KEY` cannot tell people apart: it records the name typed in the request body
 with `actor_verified: false`, and the audit entry names `operator` as the principal. Only
