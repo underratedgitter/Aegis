@@ -63,6 +63,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+
+- The release workflow is split into `verify`, `image` and `release` jobs with
+  per-job token scopes (nothing by default). The changelog section is required before
+  the image is built, the image is scanned with Trivy before any registry login, and the
+  published image carries an SBOM and SLSA provenance. Actions with a known commit are
+  pinned to it; four are still on version tags and the workflow says so.
 - Audit entries for `principal_create`, `principal_rotate`, `principal_disable`
   and `principal_enable` also name the affected principal and its role, and the
   audit log's action filter offers all four.

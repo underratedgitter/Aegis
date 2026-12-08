@@ -55,9 +55,16 @@ git push origin vX.Y.Z
 
 ## After the tag
 
-- Watch the `Release` workflow: it re-runs lint, type-check and tests, checks the
-  wheel and sdist with `twine`, publishes the multi-architecture image to GHCR,
-  and creates the GitHub release from the matching changelog section.
+- Watch the `Release` workflow. Three jobs run in order, each with only the token
+  scopes it needs: `verify` checks the tag, requires the changelog section, re-runs
+  lint, type-check and tests and checks the wheel and sdist with `twine`; `image`
+  scans the image with Trivy (fixable critical or high findings fail the release)
+  and only then logs in and publishes the multi-architecture image to GHCR with an
+  SBOM and SLSA provenance attestation; `release` creates the GitHub release from the
+  changelog section. A tag without a changelog section fails before anything is pushed.
+- `actions/setup-python`, `docker/setup-qemu-action`, `docker/metadata-action` and
+  `aquasecurity/trivy-action` are still on version tags, not commit SHAs (the SHAs
+  could not be resolved offline). Pin them to a commit SHA before the next release.
 - Confirm the release has both assets:
 
   ```bash

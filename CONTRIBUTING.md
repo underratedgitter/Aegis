@@ -116,9 +116,10 @@ Release commits go through the same pull request rule as everything else.
    required checks, and merge it. Only tag commits that are on `main`.
 5. Tag the merge commit and push the tag:
    `git tag v1.0.0 && git push origin v1.0.0`.
-6. The `Release` workflow verifies the tag matches the package version, reruns
-   the checks, builds and checks the distributions, publishes the multi-arch
-   image to GHCR, and creates the GitHub release from the changelog section.
+6. The `Release` workflow verifies the tag matches the package version and that the
+   changelog has a section for it, reruns the checks, builds and checks the
+   distributions, scans the image with Trivy, publishes the multi-arch image to GHCR
+   with an SBOM and provenance, and creates the GitHub release from the changelog.
 7. The tag ruleset does not apply retroactively: a tag that points at the
    wrong commit cannot be deleted or moved once the ruleset exists, so verify
    `git rev-parse v<version>` before pushing.
