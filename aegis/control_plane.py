@@ -252,6 +252,9 @@ SERVICE_KEY = settings.service_key
 # Optional credential for /metrics only; empty leaves the scrape open, as before.
 METRICS_TOKEN = settings.metrics_token.strip()
 _auth_failures = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_window)
+# Anyone can call /auth/callback, so each address may write only this many sign-in failures to the
+# audit log per window; the rest are only logged.
+_login_failure_audits = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_window)
 # The shared key authenticates as this admin principal; named principals live in SQLite.
 SHARED_KEY_PRINCIPAL = "operator"
 # Single sign-on for the control room; None (and every /auth route a 404) unless configured.
@@ -1158,6 +1161,15 @@ def _sso() -> OidcClient:
     return oidc_client
 
 
+def _audit_login_failure(request: Request, reason: str) -> None:
+    """Audit a failed sign-in unless this address has already filled its budget of them."""
+    client = _client_address(request)
+    if _login_failure_audits.retry_after(client):
+        return
+    _login_failure_audits.record_failure(client)
+    _audit("oidc_login_failed", {"reason": reason})
+
+
 @app.get("/auth/login", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
 def oidc_login() -> RedirectResponse:
     """Send the browser to the IdP; the state is also pinned to this browser in a cookie."""
@@ -1190,7 +1202,7 @@ def oidc_callback(
         return denied
     except OidcError as exc:
         logger.warning("oidc sign-in refused: %s", exc)
-        _audit("oidc_login_failed", {"reason": str(exc)})
+        _audit_login_failure(request, str(exc))
         raise HTTPException(status_code=401, detail=SIGN_IN_FAILED) from None
     _audit(
         "oidc_login",

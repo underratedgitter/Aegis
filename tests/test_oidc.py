@@ -119,6 +119,7 @@ def client(monkeypatch, idp):
         OidcClient(_settings(), http=httpx.Client(transport=httpx.MockTransport(idp.handler))),
     )
     control_plane._auth_failures.reset()
+    control_plane._login_failure_audits.reset()
     with store.lock:
         store.db.execute("DELETE FROM audit_log")
         store.db.commit()
@@ -303,6 +304,25 @@ class TestLogin:
 
 
 class TestCallback:
+    def test_anonymous_failed_callbacks_cannot_flood_the_audit_log(self, client, caplog):
+        limit = control_plane._login_failure_audits.max_failures
+
+        for _ in range(limit * 3):
+            assert client.get("/auth/callback", params={"error": "access_denied"}).status_code == 401
+
+        assert len(_audit(client, "oidc_login_failed")) == limit
+        assert caplog.text.count("oidc sign-in refused") == limit * 3
+
+    def test_the_failure_audit_budget_is_per_address(self, client):
+        limit = control_plane._login_failure_audits.max_failures
+        for _ in range(limit + 2):
+            client.get("/auth/callback", params={"error": "x"})
+
+        other = TestClient(app, base_url="https://testserver", client=("203.0.113.9", 5000), follow_redirects=False)
+        other.get("/auth/callback", params={"error": "x"})
+
+        assert len(_audit(client, "oidc_login_failed")) == limit + 1
+
     def test_a_valid_sign_in_sets_an_httponly_secure_lax_session_cookie(self, client, idp):
         response = _sign_in(client, idp)
 
