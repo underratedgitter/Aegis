@@ -58,7 +58,15 @@ from aegis.models import (
 )
 from aegis.notifications import DESTINATIONS, EVENT_RESOLVED, WebhookNotifier
 from aegis.postmortem import render_postmortem
-from aegis.rbac import MAX_TOKEN_LENGTH, Permission, Principal, Role, hash_token, new_token
+from aegis.rbac import (
+    MAX_TOKEN_LENGTH,
+    ROLE_PERMISSIONS,
+    Permission,
+    Principal,
+    Role,
+    hash_token,
+    new_token,
+)
 from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
@@ -861,6 +869,37 @@ def audit_log(
         limit=limit, offset=offset, action=action, incident_id=incident_id, approver=approver
     )
     return {"entries": entries, "total": total, "limit": limit, "offset": offset}
+
+
+# ─── Identity ─────────────────────────────────────────────────────────────────
+
+
+@app.get("/api/me", dependencies=[Depends(verify_api_key)])
+def read_session(http_request: Request) -> dict[str, Any]:
+    """
+    Who the caller is and what their role may do.
+
+    The control room uses this to hide actions the server would refuse, so a viewer
+    never sees an Approve button that only earns a 403. The checks themselves stay on
+    the server: this endpoint never widens what a token can do.
+    """
+    principal: Principal | None = getattr(http_request.state, "principal", None)
+    if principal is None:
+        # Demo mode: no key is configured, so every action is open.
+        return {
+            "name": None,
+            "role": None,
+            "source": "open",
+            "permissions": sorted(permission.value for permission in Permission),
+        }
+    return {
+        "name": principal.name,
+        "role": principal.role.value,
+        "source": principal.source,
+        "permissions": sorted(
+            permission.value for permission in ROLE_PERMISSIONS[principal.role]
+        ),
+    }
 
 
 # ─── Principals ───────────────────────────────────────────────────────────────

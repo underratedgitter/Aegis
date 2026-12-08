@@ -15,7 +15,12 @@ Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_A
 | `approver` | Responder plus approve and execute remediations, and read the audit log. |
 | `admin` | Everything, including principals, chaos injection and notification settings. |
 
+`GET /api/me` returns the caller's name, role, source (`shared_key`, `token`, or `open` in demo mode) and permission list. The control room uses it to hide actions your role cannot perform, such as Approve or Execute; the permission checks themselves stay on the server, so a hidden button is a convenience, not the guarantee.
+
 ```bash
+# Who am I, and what may I do?
+curl http://localhost:8000/api/me -H "Authorization: Bearer $AEGIS_API_KEY"
+
 # Create a principal (admin key). Copy the token now: it is shown once.
 curl -X POST http://localhost:8000/api/principals \
   -H "Authorization: Bearer $AEGIS_API_KEY" -H 'content-type: application/json' \

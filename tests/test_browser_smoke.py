@@ -238,6 +238,111 @@ def test_settings_notification_controls_in_a_browser(tmp_path):
         receiver_thread.join(timeout=5)
 
 
+def _start_control_plane(tmp_path: Path, api_key: str) -> tuple[subprocess.Popen[bytes], str]:
+    """Run the real control plane on a free port with an isolated database."""
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env.update(
+        {
+            "PORT": str(port),
+            "AEGIS_HOST": "127.0.0.1",
+            "AEGIS_DB_PATH": str(tmp_path / "aegis.db"),
+            "AEGIS_LOG_DIR": str(tmp_path / "logs"),
+            "AEGIS_RUNBOOK_DIR": str(ROOT / "runbooks"),
+            "AEGIS_API_KEY": api_key,
+            "AEGIS_WEBHOOK_URL": "",
+            "AEGIS_SLACK_WEBHOOK_URL": "",
+            "AEGIS_PAGERDUTY_ROUTING_KEY": "",
+            "AEGIS_BLIND_SECONDS": "0",
+            "PROMETHEUS_URL": "http://127.0.0.1:1",
+            "LOKI_URL": "http://127.0.0.1:1",
+            "CHECKOUT_URL": "http://127.0.0.1:1",
+            "INVENTORY_URL": "http://127.0.0.1:1",
+        }
+    )
+    env.pop("OPENAI_API_KEY", None)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "aegis.control_main"],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return process, base_url
+
+
+def _stop(process: subprocess.Popen[bytes]) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def test_principal_panel_mints_a_token_and_hides_actions_the_role_lacks(tmp_path):
+    """The Settings panel creates a real principal, and its role then shapes the UI."""
+    chrome = chrome_executable()
+    if chrome is None:
+        pytest.skip("Chrome or Chromium is not installed")
+
+    process, base_url = _start_control_plane(tmp_path, "browser-admin-key")
+    try:
+        wait_for_health(base_url, process)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=True, args=["--no-sandbox"]
+            )
+            try:
+                page = browser.new_page()
+                page.add_init_script(
+                    "sessionStorage.setItem('aegis-api-key', 'browser-admin-key')"
+                )
+                page.goto(f"{base_url}/#/settings", wait_until="domcontentloaded")
+                expect(page.locator("#session-role")).to_contain_text(
+                    "Signed in as operator (admin)", timeout=10_000
+                )
+                expect(page.locator("#set-principals")).to_contain_text(
+                    "No named principals yet"
+                )
+
+                page.locator("#principal-name").fill("ada")
+                page.locator("#principal-role").select_option("responder")
+                page.get_by_role("button", name="Create principal").click()
+
+                token_box = page.locator("code.principal-token")
+                expect(token_box).to_be_visible(timeout=10_000)
+                token = token_box.inner_text()
+                assert token.startswith("aegis_")
+                expect(page.locator("#set-principals")).to_contain_text("ada")
+
+                # A fresh tab (no seeded admin key) acts as that responder: management is
+                # hidden, engine cycles are not.
+                responder = browser.new_page()
+                responder.goto(f"{base_url}/#/settings", wait_until="domcontentloaded")
+                responder.evaluate(
+                    "token => sessionStorage.setItem('aegis-api-key', token)", token
+                )
+                responder.reload(wait_until="domcontentloaded")
+                expect(responder.locator("#session-role")).to_contain_text(
+                    "Signed in as ada (responder)", timeout=10_000
+                )
+                expect(responder.locator("#principal-form")).to_be_hidden()
+                expect(responder.locator("#set-principals")).to_contain_text(
+                    "Your role cannot manage principals"
+                )
+                expect(responder.locator("#run-once")).to_be_visible()
+
+                # Batch approval needs the approver role, which a responder does not have.
+                responder.goto(f"{base_url}/#/incidents", wait_until="domcontentloaded")
+                expect(responder.locator("#batch-approve")).to_be_hidden(timeout=10_000)
+            finally:
+                browser.close()
+    finally:
+        _stop(process)
+
+
 def test_control_room_asks_for_the_key_and_drops_a_rejected_one(tmp_path):
     chrome = chrome_executable()
     if chrome is None:

@@ -14,6 +14,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entries; the shared `AEGIS_API_KEY` remains the bootstrap admin credential.
 - `GET/POST /api/principals` plus `disable`, `enable` and `rotate` actions, so
   tokens can be issued and revoked without restarting Aegis.
+- `GET /api/me`, which returns the caller's principal, role and permissions.
+- The control room hides actions the current role cannot perform (approve,
+  execute, investigate, resolve, principals, engine cycles, chaos, notification
+  settings) and names the role that is missing instead of showing a button that
+  would be refused.
 - `docs/releasing.md`, the checklist used to cut and verify a release.
 
 ### Security
