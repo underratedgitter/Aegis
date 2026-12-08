@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-08
+
 ### Added
 
 - Named principals with hashed bearer tokens and four roles (`viewer`,
@@ -29,6 +31,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Principal tokens are stored only as SHA-256 hashes and are returned once,
   when created or rotated.
+
+### Upgrade notes
+
+- The database gains migration 7 (the `principals` table); an existing volume
+  upgrades in place on startup. Nothing changes until you create a principal:
+  the shared `AEGIS_API_KEY` keeps authenticating as an admin.
+- Roles are enforced only while `AEGIS_API_KEY` is set. Leaving it unset keeps
+  the open demo behaviour, with principal management refused (503).
 
 ## [2.2.1] - 2026-12-08
 
@@ -223,7 +233,8 @@ proposes a bounded remediation that a human must approve.
 - README, architecture and API reference, runbooks, a webhook receiver demo,
   and this changelog.
 
-[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v2.2.1...HEAD
+[Unreleased]: https://github.com/underratedgitter/Aegis/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/underratedgitter/Aegis/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/underratedgitter/Aegis/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/underratedgitter/Aegis/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/underratedgitter/Aegis/compare/v2.0.0...v2.1.0

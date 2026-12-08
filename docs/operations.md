@@ -109,7 +109,7 @@ changelog section. The tag must equal the `version` in `pyproject.toml`.
 Install the package without Docker when you already have the telemetry stack and runbooks:
 
 ```bash
-pip install .                 # or: pip install dist/aegis-2.2.1-py3-none-any.whl
+pip install .                 # or: pip install dist/aegis-2.3.0-py3-none-any.whl
 aegis-control                 # control plane; reads AEGIS_* settings and PORT
 PORT=8081 SERVICE_NAME=inventory aegis-service
 PORT=8080 DEPENDENCY_URL=http://localhost:8081 aegis-service
@@ -128,7 +128,7 @@ Release tags are immutable: the `Protect release tags` ruleset rejects updates a
 report` workflow opens an issue labeled `weekly-health` with the last seven days of workflow runs,
 failures, open nightly smoke issues and the latest release.
 
-The published image is `ghcr.io/underratedgitter/aegis:2.2.1` (also `:2.2` and `:2`). Compose
+The published image is `ghcr.io/underratedgitter/aegis:2.3.0` (also `:2.3` and `:2`). Compose
 still builds locally, so the demo needs no registry access.
 
 ## Kubernetes deployment
