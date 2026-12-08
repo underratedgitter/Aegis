@@ -243,7 +243,7 @@ class Settings:
     # a service that held the admin key could act as an admin on the control plane.
     service_key: str = _secret_env("AEGIS_SERVICE_KEY")
     rate_limit_window: int = _env_int("AEGIS_RATE_LIMIT_WINDOW", 60)
-    rate_limit_max: int = _env_int("AEGIS_RATE_LIMIT_MAX", 100)
+    rate_limit_max: int = _env_int("AEGIS_RATE_LIMIT_MAX", 600)
     rate_limit_mutation_max: int = _env_int("AEGIS_RATE_LIMIT_MUTATION_MAX", 30)
     auth_fail_window: int = _env_int("AEGIS_AUTH_FAIL_WINDOW", 60)
     auth_fail_max: int = _env_int("AEGIS_AUTH_FAIL_MAX", 10)

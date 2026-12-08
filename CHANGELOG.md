@@ -71,6 +71,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the poll interval and the backoff cap, plus the cycle timeout), so the Kubernetes
   liveness probe restarts a stuck process. Failing cycles from a Prometheus or Loki
   outage do not count: they degrade readiness only.
+- Rate limits are keyed on the authenticated principal instead of the client address, so
+  people behind one NAT or proxy address, and one person with several tabs, no longer
+  share a budget. The shared `AEGIS_API_KEY`, requests with no token and requests with a
+  wrong token stay per address, so guessed tokens cannot get a fresh budget each and the
+  failed-key lockout is unchanged. The default read budget `AEGIS_RATE_LIMIT_MAX` rises
+  from 100 to 600 per window: each control-room tab polls about 60 requests a minute, so
+  two tabs used to exceed 100. Mutations stay at 30. Set `AEGIS_RATE_LIMIT_MAX=100` to
+  keep the old figure.
 
 ### Fixed
 

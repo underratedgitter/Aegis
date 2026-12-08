@@ -95,7 +95,7 @@ Other control-plane routes:
 - `GET /api/logs`: Recent structured JSON logs (`?service=checkout|inventory&limit=40`).
 - `GET /api/runbooks`: Available incident runbooks from `runbooks/`.
 
-The control plane rate-limits each client with two separate budgets per window (`AEGIS_RATE_LIMIT_WINDOW`, default 60 seconds): reads (`GET`) allow `AEGIS_RATE_LIMIT_MAX` requests (default 100) and mutations (`POST`) allow `AEGIS_RATE_LIMIT_MUTATION_MAX` (default 30), so a few tabs polling the API cannot block Approve or Execute. `/`, `/static/*`, `/healthz`, `/readyz` and `/metrics` are not counted. The window uses the monotonic clock.
+The control plane rate-limits each caller with two separate budgets per window (`AEGIS_RATE_LIMIT_WINDOW`, default 60 seconds): reads (`GET`) allow `AEGIS_RATE_LIMIT_MAX` requests (default 600) and mutations (`POST`) allow `AEGIS_RATE_LIMIT_MUTATION_MAX` (default 30), so a few tabs polling the API cannot block Approve or Execute. A control-room tab polls about 60 requests a minute, so the read default fits roughly ten tabs. A named principal has one budget wherever it connects from, so people sharing an office or proxy address do not use each other's budget. The shared `AEGIS_API_KEY` is one credential for any number of people, so it is limited per client address, as are requests with no token or a wrong one: guessed tokens spend the address budget, and the failed-key lockout stays per address and applies even to a valid token from a locked-out address. `/`, `/static/*`, `/healthz`, `/readyz` and `/metrics` are not counted. The window uses the monotonic clock.
 
 ### Demo services (Checkout & Inventory)
 

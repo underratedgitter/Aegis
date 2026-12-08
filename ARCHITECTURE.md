@@ -161,7 +161,7 @@ stateDiagram-v2
 | **Demo services' `/admin/*` require an API key** | Mitigated | `AEGIS_SERVICE_KEY` is required, and the services never receive `AEGIS_API_KEY`, so a compromised service holds no control-plane credential; Compose publishes all ports on `127.0.0.1` by default |
 | **Grafana anonymous admin** | Fixed | Anonymous access is disabled and Grafana binds to loopback by default |
 | **CORS** | Mitigated | Off by default (same-origin only); `AEGIS_CORS_ORIGINS` lists explicit origins, wildcards are rejected and credentials are never allowed |
-| **In-memory rate limiting** | Low (single instance) | Separate read and mutation budgets per client address; use a shared store for multi-instance deployments |
+| **In-memory rate limiting** | Low (single instance) | Separate read and mutation budgets per named principal (per client address for the shared key and unauthenticated requests); use a shared store for multi-instance deployments |
 | **No HTTPS enforcement** | Low | Handle at reverse proxy (nginx/traefik) |
 | **Request body size** | Mitigated | Bodies over `AEGIS_MAX_BODY_BYTES` (default 65536) get `413` |
 | **SQLite not encrypted** | Low (demo) | Use SQLCipher for production |

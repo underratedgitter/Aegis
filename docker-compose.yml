@@ -36,7 +36,7 @@ services:
       <<: *aegis-security-env
       AEGIS_POLL_SECONDS: ${AEGIS_POLL_SECONDS:-5}
       AEGIS_MAX_EVIDENCE: ${AEGIS_MAX_EVIDENCE:-100}
-      AEGIS_RATE_LIMIT_MAX: ${AEGIS_RATE_LIMIT_MAX:-100}
+      AEGIS_RATE_LIMIT_MAX: ${AEGIS_RATE_LIMIT_MAX:-600}
       AEGIS_RATE_LIMIT_MUTATION_MAX: ${AEGIS_RATE_LIMIT_MUTATION_MAX:-30}
       AEGIS_RATE_LIMIT_WINDOW: ${AEGIS_RATE_LIMIT_WINDOW:-60}
       # Proxies whose X-Forwarded-For is believed; empty trusts only loopback.
