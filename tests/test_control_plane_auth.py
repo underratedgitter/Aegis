@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app
+from aegis.settings import Settings
 
 # (method, path) pairs that must require a key once one is configured.
 PROTECTED_ROUTES = [
@@ -238,3 +239,57 @@ class TestWebUiHandlesExecutingStatus:
         assert 'const approved = incident.status === "approved"' in app_js
         assert 'pending && can("approve") ? actionButton("approve"' in app_js
         assert 'approved && can("execute") ? actionButton("execute"' in app_js
+
+
+class TestMetricsToken:
+    """/metrics is open by default; AEGIS_METRICS_TOKEN makes it require its own bearer token."""
+
+    TOKEN = "scrape-credential-0123456789"
+
+    def test_metrics_stay_open_when_no_token_is_configured(self, client):
+        assert control_plane.METRICS_TOKEN == ""
+        assert client.get("/metrics").status_code == 200
+
+    def test_the_setting_reads_the_environment_and_stays_out_of_repr(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_METRICS_TOKEN", self.TOKEN)
+
+        settings = Settings()
+
+        assert settings.metrics_token == self.TOKEN
+        assert self.TOKEN not in repr(settings)
+
+    def test_a_configured_token_is_required(self, client, monkeypatch):
+        monkeypatch.setattr(control_plane, "METRICS_TOKEN", self.TOKEN)
+
+        missing = client.get("/metrics")
+        wrong = client.get("/metrics", headers={"Authorization": "Bearer nope"})
+        right = client.get("/metrics", headers={"Authorization": f"Bearer {self.TOKEN}"})
+
+        assert missing.status_code == 401
+        assert missing.headers["WWW-Authenticate"] == "Bearer"
+        assert wrong.status_code == 401
+        assert right.status_code == 200
+        assert "aegis_engine_up" in right.text
+
+    def test_the_api_key_does_not_open_metrics_and_the_token_does_not_open_the_api(
+        self, client, with_api_key, monkeypatch
+    ):
+        monkeypatch.setattr(control_plane, "METRICS_TOKEN", self.TOKEN)
+
+        by_api_key = client.get("/metrics", headers={"Authorization": f"Bearer {with_api_key}"})
+        by_scrape_token = client.get(
+            "/api/incidents", headers={"Authorization": f"Bearer {self.TOKEN}"}
+        )
+
+        assert by_api_key.status_code == 401
+        assert by_scrape_token.status_code == 401
+
+    def test_repeated_wrong_tokens_lock_the_client_out(self, client, monkeypatch):
+        monkeypatch.setattr(control_plane, "METRICS_TOKEN", self.TOKEN)
+        for _ in range(control_plane.settings.auth_fail_max):
+            assert client.get("/metrics", headers={"Authorization": "Bearer nope"}).status_code == 401
+
+        locked = client.get("/metrics", headers={"Authorization": f"Bearer {self.TOKEN}"})
+
+        assert locked.status_code == 429
+        assert "Retry-After" in locked.headers

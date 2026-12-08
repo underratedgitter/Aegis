@@ -9,6 +9,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 
+- `AEGIS_METRICS_TOKEN` optionally protects `/metrics` with its own bearer token (which
+  opens that endpoint only, and `AEGIS_API_KEY` then no longer does). Unset keeps
+  `/metrics` open as before.
+
 - Prometheus alert rules for Aegis itself (`observability/aegis-alerts.yml`, loaded by the
   Compose Prometheus, and a `PrometheusRule` in `deploy/k8s/monitoring`): control plane
   down, engine stalled or not ok, notifications dropped, database size, and, on

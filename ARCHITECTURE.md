@@ -106,7 +106,7 @@ flowchart TB
 | `POST` | `/api/principals/{principal_id}/rotate` | Replace a principal's token | Yes |
 | `POST` | `/api/engine/run-once` | Force engine cycle | Yes |
 
-"Yes" means a bearer token is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The token is either the shared `AEGIS_API_KEY`, which authenticates as an admin, or a named principal's token, which grants only its role (`viewer`, `responder`, `approver` or `admin`). The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
+"Yes" means a bearer token is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The token is either the shared `AEGIS_API_KEY`, which authenticates as an admin, or a named principal's token, which grants only its role (`viewer`, `responder`, `approver` or `admin`). The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health; `AEGIS_METRICS_TOKEN` can require its own bearer token) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
 
 ## 🔄 Incident Lifecycle
 

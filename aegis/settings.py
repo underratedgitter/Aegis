@@ -242,6 +242,8 @@ class Settings:
     # Sent to services' admin APIs (remediation, fault injection). Never AEGIS_API_KEY:
     # a service that held the admin key could act as an admin on the control plane.
     service_key: str = _secret_env("AEGIS_SERVICE_KEY")
+    # When set, /metrics requires this bearer token (and nothing else); empty keeps it open.
+    metrics_token: str = _secret_env("AEGIS_METRICS_TOKEN")
     rate_limit_window: int = _env_int("AEGIS_RATE_LIMIT_WINDOW", 60)
     rate_limit_max: int = _env_int("AEGIS_RATE_LIMIT_MAX", 600)
     rate_limit_mutation_max: int = _env_int("AEGIS_RATE_LIMIT_MUTATION_MAX", 30)
