@@ -177,6 +177,24 @@ def test_admin_can_create_rotate_disable_and_enable(client):
     assert all("token_hash" not in item and "token" not in item for item in listing["principals"])
 
 
+def test_principal_management_is_recorded_in_the_audit_log(client):
+    """Minting, rotating, disabling and enabling a token all leave an audit trail."""
+    _, principal = _create(client, "audited-viewer", "viewer")
+
+    for action in ("rotate", "disable", "enable"):
+        response = client.post(f"/api/principals/{principal['id']}/{action}", headers=ADMIN)
+        assert response.status_code == 200, response.text
+
+    for action in ("create", "rotate", "disable", "enable"):
+        entries = client.get(
+            "/api/audit", params={"action": f"principal_{action}"}, headers=ADMIN
+        ).json()["entries"]
+        [entry] = [item for item in entries if item.get("name") == "audited-viewer"]
+        # The entry names the affected principal and the caller who acted on it.
+        assert entry["role"] == "viewer"
+        assert entry["principal"] == "operator"
+
+
 def test_only_the_token_hash_is_stored(client):
     token, principal = _create(client, "hash-check", "viewer")
 

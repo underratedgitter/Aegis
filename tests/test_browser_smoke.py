@@ -48,6 +48,22 @@ def chrome_executable() -> str | None:
     return next((path for path in candidates if path and Path(path).is_file()), None)
 
 
+def chrome_or_skip() -> str:
+    """The browser to drive, skipping when absent unless CI demands a real one.
+
+    ``AEGIS_REQUIRE_BROWSER`` is set by the browser CI job so a runner that loses its
+    Chrome cannot turn the smoke test into a silent pass.
+    """
+    chrome = chrome_executable()
+    if chrome is None:
+        if os.environ.get("AEGIS_REQUIRE_BROWSER"):
+            pytest.fail(
+                "AEGIS_REQUIRE_BROWSER is set but no Chrome or Chromium executable was found"
+            )
+        pytest.skip("Chrome or Chromium is not installed")
+    return chrome
+
+
 def wait_for_health(url: str, process: subprocess.Popen[bytes]) -> None:
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -63,9 +79,7 @@ def wait_for_health(url: str, process: subprocess.Popen[bytes]) -> None:
 
 
 def test_settings_notification_controls_in_a_browser(tmp_path):
-    chrome = chrome_executable()
-    if chrome is None:
-        pytest.skip("Chrome or Chromium is not installed")
+    chrome = chrome_or_skip()
 
     receiver_path = ROOT / "scripts" / "webhook_receiver.py"
     spec = importlib.util.spec_from_file_location("webhook_receiver", receiver_path)
@@ -283,9 +297,7 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
 
 def test_principal_panel_mints_a_token_and_hides_actions_the_role_lacks(tmp_path):
     """The Settings panel creates a real principal, and its role then shapes the UI."""
-    chrome = chrome_executable()
-    if chrome is None:
-        pytest.skip("Chrome or Chromium is not installed")
+    chrome = chrome_or_skip()
 
     process, base_url = _start_control_plane(tmp_path, "browser-admin-key")
     try:
@@ -359,9 +371,7 @@ def test_principal_panel_mints_a_token_and_hides_actions_the_role_lacks(tmp_path
 
 
 def test_control_room_asks_for_the_key_and_drops_a_rejected_one(tmp_path):
-    chrome = chrome_executable()
-    if chrome is None:
-        pytest.skip("Chrome or Chromium is not installed")
+    chrome = chrome_or_skip()
 
     port = free_port()
     base_url = f"http://127.0.0.1:{port}"

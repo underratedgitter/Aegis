@@ -951,7 +951,10 @@ def disable_principal(principal_id: int) -> dict[str, Any]:
     principal = store.set_principal_disabled(principal_id, True)
     if principal is None:
         raise HTTPException(status_code=404, detail="Principal not found")
-    _audit("principal_disable", {"principal_id": principal_id})
+    _audit(
+        "principal_disable",
+        {"principal_id": principal_id, "name": principal["name"], "role": principal["role"]},
+    )
     return {"principal": principal}
 
 
@@ -962,7 +965,10 @@ def enable_principal(principal_id: int) -> dict[str, Any]:
     principal = store.set_principal_disabled(principal_id, False)
     if principal is None:
         raise HTTPException(status_code=404, detail="Principal not found")
-    _audit("principal_enable", {"principal_id": principal_id})
+    _audit(
+        "principal_enable",
+        {"principal_id": principal_id, "name": principal["name"], "role": principal["role"]},
+    )
     return {"principal": principal}
 
 
@@ -974,7 +980,10 @@ def rotate_principal(principal_id: int) -> dict[str, Any]:
     principal = store.rotate_principal_token(principal_id, hash_token(token))
     if principal is None:
         raise HTTPException(status_code=404, detail="Principal not found")
-    _audit("principal_rotate", {"principal_id": principal_id})
+    _audit(
+        "principal_rotate",
+        {"principal_id": principal_id, "name": principal["name"], "role": principal["role"]},
+    )
     return {"principal": principal, "token": token}
 
 

@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A `browser smoke` CI job that installs Playwright's own Chromium and runs
+  `tests/test_browser_smoke.py`; a runner without a browser now fails that job
+  instead of letting the smoke test skip.
+- `docs/onboarding.md`: the rollout order for adopting Aegis on your own
+  services (dry run first, a small catalog, one principal per person, a written
+  approval policy, notifications, turning fixes on) plus a handover checklist.
+
+### Changed
+
+- Audit entries for `principal_create`, `principal_rotate`, `principal_disable`
+  and `principal_enable` also name the affected principal and its role, and the
+  audit log's action filter offers all four.
+
 ## [2.3.0] - 2026-12-08
 
 ### Added

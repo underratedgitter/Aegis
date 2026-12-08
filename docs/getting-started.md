@@ -91,6 +91,12 @@ traffic → metrics/logs → detection → correlation → investigation
 
 The dashboard is the best place to watch the workflow, while Grafana provides the underlying Prometheus and Loki data.
 
+## Adopting Aegis for your own team
+
+[Onboarding a team](onboarding.md) is the rollout path from the demo to your own services: one
+catalog, one principal per person, an approval policy you have written down, and fixes left in
+dry run until you trust them.
+
 ## Local development
 
 ```bash
@@ -102,7 +108,7 @@ ruff check aegis tests scripts
 mypy aegis --ignore-missing-imports
 ```
 
-`make test`, `make test-cov`, `make lint`, `make format`, and `make typecheck` wrap the same tools; CI (`.github/workflows/tests.yml`) runs lint, type-check, and the test suite across Python 3.11–3.13. `tests/test_browser_smoke.py` drives the Settings notification controls in headless Chrome through Playwright; it skips when Playwright or Chrome/Chromium is unavailable.
+`make test`, `make test-cov`, `make lint`, `make format`, and `make typecheck` wrap the same tools; CI (`.github/workflows/tests.yml`) runs lint, type-check and the test suite across Python 3.11–3.15, plus a dedicated browser job. `tests/test_browser_smoke.py` drives the control room in headless Chrome through Playwright; it skips when Playwright or Chrome/Chromium is unavailable, except in that job, which downloads its own Chromium and fails rather than skipping.
 
 To run the services locally without Docker:
 
