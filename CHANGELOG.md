@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- `SECURITY.md` lists 2.x as the supported release line; it still named 1.x.
 - **Breaking:** the control plane no longer sends `AEGIS_API_KEY` to services'
   admin APIs. It sends the new `AEGIS_SERVICE_KEY`, the demo services accept only
   that key, and Aegis refuses to start when the two keys are equal. A compromised

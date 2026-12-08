@@ -132,3 +132,12 @@ def test_ci_fails_when_the_lock_is_stale():
 
     assert "make lock" in commands
     assert "git diff --exit-code requirements.lock" in commands
+
+
+def test_the_security_policy_supports_the_current_major_version():
+    major = PYPROJECT["project"]["version"].split(".")[0]
+    policy = (ROOT / "SECURITY.md").read_text()
+    table = policy.split("## Supported versions")[1].split("##")[0]
+
+    assert re.search(rf"^\| {major}\.x \| Yes \|$", table, flags=re.MULTILINE)
+    assert f"latest {major}.x release" in table

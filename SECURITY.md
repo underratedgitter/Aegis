@@ -4,10 +4,11 @@
 
 | Version | Supported |
 |---|---|
-| 1.x | Yes |
+| 2.x | Yes |
+| 1.x | No |
 | 0.x | No |
 
-Security fixes land on the latest 1.x release. Upgrade by pulling the new image
+Security fixes land on the latest 2.x release. Upgrade by pulling the new image
 or installing the new wheel; the SQLite schema migrates in place on startup.
 
 ## Reporting a vulnerability
