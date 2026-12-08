@@ -255,7 +255,7 @@ _auth_failures = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_w
 # The shared key authenticates as this admin principal; named principals live in SQLite.
 SHARED_KEY_PRINCIPAL = "operator"
 # Single sign-on for the control room; None (and every /auth route a 404) unless configured.
-oidc_client: OidcClient | None = OidcClient(settings) if settings.oidc_issuer else None
+oidc_client: OidcClient | None = OidcClient(settings) if settings.oidc_issuer.strip() else None
 
 
 def _warn_if_unauthenticated() -> None:

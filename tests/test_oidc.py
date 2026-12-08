@@ -8,7 +8,11 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -23,6 +27,7 @@ from aegis.oidc import OidcClient, role_for_groups
 from aegis.rbac import Role
 from aegis.settings import Settings, SettingsError
 
+ROOT = Path(__file__).resolve().parent.parent
 ISSUER = "https://idp.example.com/realms/aegis"
 CLIENT_ID = "aegis-ui"
 REDIRECT_URI = "https://aegis.example.com/auth/callback"
@@ -161,6 +166,30 @@ def _audit(client, action: str) -> list[dict]:
 
 
 class TestSettings:
+    def test_a_blank_issuer_is_off_everywhere(self, tmp_path):
+        # Settings validation already treats a whitespace issuer as unset; the control plane must too,
+        # or it would serve a login that can only fail and tell every 401 to try it.
+        env = {
+            **os.environ,
+            "AEGIS_OIDC_ISSUER": "   ",
+            "AEGIS_API_KEY": "admin-key",
+            "AEGIS_DB_PATH": str(tmp_path / "aegis.db"),
+            "AEGIS_LOG_DIR": str(tmp_path / "logs"),
+        }
+        script = (
+            "from fastapi.testclient import TestClient\n"
+            "from aegis.control_plane import app, oidc_client\n"
+            "c = TestClient(app, follow_redirects=False)\n"
+            "r = c.get('/api/me')\n"
+            "print(oidc_client, c.get('/auth/login').status_code, r.status_code, 'x-aegis-sso' in r.headers)\n"
+        )
+
+        out = subprocess.run(
+            [sys.executable, "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, check=True
+        ).stdout
+
+        assert out.splitlines()[-1] == "None 404 401 False"
+
     def test_sso_is_off_by_default(self, monkeypatch):
         monkeypatch.delenv("AEGIS_OIDC_ISSUER", raising=False)
 
