@@ -6,7 +6,7 @@ Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_A
 
 ### Principals and roles
 
-`AEGIS_API_KEY` is the shared bootstrap **admin** credential. For named operators, create a principal: its bearer token is returned once and stored only as a SHA-256 hash. A request authenticated with a principal token records that principal's name on approvals, executions and resolutions, whatever the request body's `approver` field says; with the shared key the body's approver is recorded as before. A disabled or rotated token stops authenticating immediately.
+`AEGIS_API_KEY` is the shared bootstrap **admin** credential. For named operators, create a principal: its bearer token is returned once and stored only as a SHA-256 hash. A request authenticated with a principal token records that principal's name on approvals, executions and resolutions, whatever the request body's `approver` field says, with `actor_verified: true`. With the shared key the body's approver is recorded as typed but marked `actor_verified: false` on the approval, resolution, event and audit entry, because the shared key cannot prove who typed it. A disabled or rotated token stops authenticating immediately.
 
 | Role | Allowed |
 |------|---------|

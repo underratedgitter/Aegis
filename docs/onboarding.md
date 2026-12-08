@@ -90,8 +90,13 @@ turning fixes on, agree on:
   side effects that metrics cannot see);
 - what happens when verification escalates — who is paged, and with which runbook.
 
-Approvals and executions record the principal that made them, whatever the request body
-says, so this policy is enforceable from the audit log afterwards.
+Approvals, executions and resolutions made with a principal's token record that principal's
+name, whatever the request body says, and are marked `actor_verified: true`. The shared
+`AEGIS_API_KEY` cannot tell people apart: it records the name typed in the request body
+with `actor_verified: false`, and the audit entry names `operator` as the principal. Only
+verified entries prove who approved, so give every approver their own token (step 3) and
+keep the shared key for break-glass use; the policy is then enforceable from the audit log
+afterwards.
 
 ## 5. Route the incidents somewhere a human looks
 

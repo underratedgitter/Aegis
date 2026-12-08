@@ -15,6 +15,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   services (dry run first, a small catalog, one principal per person, a written
   approval policy, notifications, turning fixes on) plus a handover checklist.
 
+### Security
+
+- Approvals, resolutions, their events and every audit entry that names an approver
+  carry `actor_verified`: `true` when a principal's token proved the name, `false`
+  when the shared `AEGIS_API_KEY` (or the open demo) recorded a typed name. The
+  shared key could previously record any name, including a real principal's, with
+  nothing to tell it apart from a token-backed approval.
+
 ### Changed
 
 - Audit entries for `principal_create`, `principal_rotate`, `principal_disable`
