@@ -78,6 +78,10 @@ input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding
 .window-form { display:grid; gap:8px; padding:12px; border:1px solid var(--line); border-radius:10px; background:var(--bg-soft); }
 .window-form .form-actions { align-items:center; gap:8px; }
 .notification-history { margin-top:18px; }
+.principal-list { display:grid; gap:10px; }
+.principal-row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--bg-soft); }
+.principal-row .form-actions { margin:0; }
+.principal-token { display:block; margin-top:8px; overflow-wrap:anywhere; font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
 .history-head { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .history-title { margin-bottom:4px; font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
 .history-filters { display:flex; align-items:flex-end; gap:10px; flex-wrap:wrap; }

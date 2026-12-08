@@ -49,6 +49,7 @@ from aegis.models import (
     NotificationTestRequest,
     NotificationWindowsRequest,
     OverviewResponse,
+    PrincipalCreateRequest,
     ReadyResponse,
     ResolveRequest,
     Runbook,
@@ -57,6 +58,7 @@ from aegis.models import (
 )
 from aegis.notifications import DESTINATIONS, EVENT_RESOLVED, WebhookNotifier
 from aegis.postmortem import render_postmortem
+from aegis.rbac import MAX_TOKEN_LENGTH, Permission, Principal, Role, hash_token, new_token
 from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
@@ -107,6 +109,9 @@ REGISTRY.register(ControlPlaneCollector(store, engine))
 _audit_origin: ContextVar[tuple[str | None, str | None]] = ContextVar(
     "audit_origin", default=(None, None)
 )
+# The principal behind the current request, so an audit entry names it even when the
+# endpoint does not mention the actor in its detail.
+_audit_principal: ContextVar[str | None] = ContextVar("audit_principal", default=None)
 
 
 async def _bind_audit_origin(request: Request) -> None:
@@ -126,6 +131,9 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     rather than turned into a failed response.
     """
     client_ip, request_id = _audit_origin.get()
+    principal = _audit_principal.get()
+    if principal is not None and "principal" not in detail:
+        detail = {**detail, "principal": principal}
     try:
         store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
     except sqlite3.Error:
@@ -183,6 +191,8 @@ def _check_rate_limit(client_ip: str, mutation: bool = False) -> None:
 
 API_KEY = settings.api_key
 _auth_failures = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_window)
+# The shared key authenticates as this admin principal; named principals live in SQLite.
+SHARED_KEY_PRINCIPAL = "operator"
 
 
 def _warn_if_unauthenticated() -> None:
@@ -195,14 +205,15 @@ def _warn_if_unauthenticated() -> None:
         )
 
 
-def verify_api_key(request: Request) -> None:
+async def verify_api_key(request: Request) -> None:
     """
-    Guard every /api endpoint with a bearer token.
+    Authenticate the caller and remember the principal for permission checks.
 
     When AEGIS_API_KEY is unset the check is a no-op, which keeps the local demo
-    runnable with no configuration. When it is set, every /api route requires it:
-    reads expose incident history, logs and metrics, and writes change state. A client that keeps presenting
-    wrong tokens is locked out with 429 for the rest of the failure window.
+    runnable with no configuration. When it is set, ``AEGIS_API_KEY`` is an admin
+    credential and a named principal's token grants exactly its role's permissions.
+    A client that keeps presenting wrong tokens is locked out with 429 for the rest
+    of the failure window.
     """
     if not API_KEY:
         return
@@ -215,17 +226,114 @@ def verify_api_key(request: Request) -> None:
             headers={"Retry-After": str(retry_after)},
         )
     token = presented_token(request.headers.get("Authorization", ""))
+    principal = _principal_for_token(token) if token is not None else None
+    if principal is not None:
+        request.state.principal = principal
+        _audit_principal.set(principal.name)
+        return
     if token is not None:
-        if token_matches(token, API_KEY):
-            return
         _auth_failures.record_failure(client)
     raise HTTPException(status_code=401, detail="Invalid or missing API key.")
 
 
-# Applied to every route that changes state or triggers an action.
-PROTECTED = [Depends(_bind_audit_origin), Depends(verify_api_key)]
-# Applied to every other /api read: incidents, logs and metrics are customer data.
-READ = [Depends(verify_api_key)]
+def _principal_for_token(token: str) -> Principal | None:
+    """
+    The principal a bearer token identifies, or None when it identifies none.
+
+    The shared key is always the admin credential. Named tokens are looked up by their
+    SHA-256 hash, so a stolen database contains no usable credential. An unknown role
+    (for example, written by a newer build) is refused rather than treated as admin.
+    """
+    if len(token) > MAX_TOKEN_LENGTH:
+        return None
+    if token_matches(token, API_KEY):
+        return Principal(name=SHARED_KEY_PRINCIPAL, role=Role.ADMIN, source="shared_key")
+    row = store.principal_by_token_hash(hash_token(token))
+    if row is None:
+        return None
+    try:
+        role = Role(row["role"])
+    except ValueError:
+        return None
+    return Principal(id=row["id"], name=row["name"], role=role, source="token")
+
+
+def require(permission: Permission) -> Callable[[Request], Principal | None]:
+    """
+    Deny the request unless the authenticated principal's role grants this permission.
+
+    With no key configured the demo is deliberately open: there is no principal to
+    check, matching the documented demo behaviour. Named principals cannot exist in
+    that mode, because creating one requires the shared key.
+    """
+
+    def dependency(request: Request) -> Principal | None:
+        principal: Principal | None = getattr(request.state, "principal", None)
+        if principal is None:
+            return None
+        if not principal.can(permission):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Role '{principal.role.value}' does not allow {permission.value}.",
+            )
+        return principal
+
+    return dependency
+
+
+def _actor(http_request: Request, requested: str) -> str:
+    """Who is acting; a named principal's token is authoritative over the request body."""
+    principal: Principal | None = getattr(http_request.state, "principal", None)
+    if principal is None:
+        return requested
+    if principal.source == "token":
+        return principal.name
+    return requested or principal.name
+
+
+# Reads expose incident history, logs and metrics, so they need at least the viewer role.
+READ = [Depends(verify_api_key), Depends(require(Permission.READ))]
+AUDIT = [Depends(verify_api_key), Depends(require(Permission.AUDIT_READ))]
+INVESTIGATE = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.INVESTIGATE)),
+]
+RESOLVE = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.RESOLVE)),
+]
+ENGINE_RUN = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.ENGINE_RUN)),
+]
+APPROVE = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.APPROVE)),
+]
+EXECUTE = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.EXECUTE)),
+]
+NOTIFICATIONS = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.NOTIFICATIONS)),
+]
+CHAOS = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.CHAOS)),
+]
+PRINCIPALS = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.PRINCIPALS)),
+]
 
 
 # ─── App Setup ────────────────────────────────────────────────────────────────
@@ -425,7 +533,7 @@ def export_notifications_history(
     )
 
 
-@app.post("/api/notifications/history/clear", dependencies=PROTECTED)
+@app.post("/api/notifications/history/clear", dependencies=NOTIFICATIONS)
 def clear_notifications_history() -> dict[str, int]:
     """Clear the delivery log; this is separate from the append-only audit trail."""
     cleared = store.clear_notification_deliveries()
@@ -433,7 +541,7 @@ def clear_notifications_history() -> dict[str, int]:
     return {"cleared": cleared}
 
 
-@app.post("/api/notifications/test", dependencies=PROTECTED)
+@app.post("/api/notifications/test", dependencies=NOTIFICATIONS)
 def test_notification(request: NotificationTestRequest) -> dict[str, Any]:
     """Queue a synthetic test delivery; PagerDuty receives a resolve, not a trigger."""
     queued = notifier.test(request.destination)
@@ -445,7 +553,7 @@ def test_notification(request: NotificationTestRequest) -> dict[str, Any]:
     return {"queued": queued}
 
 
-@app.post("/api/notifications/resume-all", dependencies=PROTECTED)
+@app.post("/api/notifications/resume-all", dependencies=NOTIFICATIONS)
 def resume_all_notifications() -> dict[str, Any]:
     """Resume every configured destination and persist the change."""
     resumed = notifier.resume_all()
@@ -459,7 +567,7 @@ def resume_all_notifications() -> dict[str, Any]:
     return notifier.status()
 
 
-@app.post("/api/notifications/{destination}/windows", dependencies=PROTECTED)
+@app.post("/api/notifications/{destination}/windows", dependencies=NOTIFICATIONS)
 def set_notification_windows(
     destination: str, request: NotificationWindowsRequest
 ) -> dict[str, Any]:
@@ -500,12 +608,12 @@ def _set_notification_paused(destination: str, paused: bool) -> dict[str, Any]:
     return notifier.status()
 
 
-@app.post("/api/notifications/{destination}/pause", dependencies=PROTECTED)
+@app.post("/api/notifications/{destination}/pause", dependencies=NOTIFICATIONS)
 def pause_notification(destination: str) -> dict[str, Any]:
     return _set_notification_paused(destination, True)
 
 
-@app.post("/api/notifications/{destination}/resume", dependencies=PROTECTED)
+@app.post("/api/notifications/{destination}/resume", dependencies=NOTIFICATIONS)
 def resume_notification(destination: str) -> dict[str, Any]:
     return _set_notification_paused(destination, False)
 
@@ -557,8 +665,9 @@ def export_incidents(
     return StreamingResponse(_incidents_json(), media_type="application/json")
 
 
-@app.post("/api/incidents/batch/approve", dependencies=PROTECTED)
-def batch_approve(request: ApprovalRequest) -> dict[str, Any]:
+@app.post("/api/incidents/batch/approve", dependencies=APPROVE)
+def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, Any]:
+    approver = _actor(http_request, request.approver)
     pending = [i for i in store.active_incidents() if i["status"] == "recommendation_pending"]
     approved = []
     for inc in pending:
@@ -567,15 +676,15 @@ def batch_approve(request: ApprovalRequest) -> dict[str, Any]:
             remediation.ensure_permitted(rec)
         except RemediationError:
             continue
-        approval = {"approver": request.approver, "approved_at": utc_now(), "recommendation": rec}
+        approval = {"approver": approver, "approved_at": utc_now(), "recommendation": rec}
         # Atomic: skips an incident that left recommendation_pending since the listing.
         if not store.merge_incident(
             inc["id"], {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
         ):
             continue
-        store.add_event(inc["id"], "approval", f"Batch approval from {request.approver}", approval)
+        store.add_event(inc["id"], "approval", f"Batch approval from {approver}", approval)
         approved.append(inc["id"])
-    _audit("batch_approve", {"approver": request.approver, "count": len(approved)})
+    _audit("batch_approve", {"approver": approver, "count": len(approved)})
     return {"approved": approved, "count": len(approved)}
 
 
@@ -616,7 +725,7 @@ def postmortem(incident_id: str) -> Response:
     )
 
 
-@app.post("/api/incidents/{incident_id}/investigate", response_model=InvestigateResponse, dependencies=PROTECTED)
+@app.post("/api/incidents/{incident_id}/investigate", response_model=InvestigateResponse, dependencies=INVESTIGATE)
 def investigate(incident_id: str) -> InvestigateResponse:
     incident = store.get_incident(incident_id)
     if incident and incident["status"] in {"resolved", "closed"}:
@@ -631,8 +740,10 @@ def investigate(incident_id: str) -> InvestigateResponse:
     )
 
 
-@app.post("/api/incidents/{incident_id}/approve", response_model=ApprovalResponse, dependencies=PROTECTED)
-def approve(incident_id: str, request: ApprovalRequest) -> ApprovalResponse:
+@app.post("/api/incidents/{incident_id}/approve", response_model=ApprovalResponse, dependencies=APPROVE)
+def approve(
+    incident_id: str, request: ApprovalRequest, http_request: Request
+) -> ApprovalResponse:
     incident = store.get_incident(incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
@@ -645,14 +756,15 @@ def approve(incident_id: str, request: ApprovalRequest) -> ApprovalResponse:
         remediation.ensure_permitted(recommendation)
     except RemediationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    approval = {"approver": request.approver, "approved_at": utc_now(), "recommendation": recommendation}
+    approver = _actor(http_request, request.approver)
+    approval = {"approver": approver, "approved_at": utc_now(), "recommendation": recommendation}
     # Atomic: a concurrent approval, or evidence appended since the read above, is not overwritten.
     if not store.merge_incident(
         incident_id, {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
     ):
         raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
-    store.add_event(incident_id, "approval", f"Human approval recorded from {request.approver}", approval)
-    _audit("approve", {"incident_id": incident_id, "approver": request.approver})
+    store.add_event(incident_id, "approval", f"Human approval recorded from {approver}", approval)
+    _audit("approve", {"incident_id": incident_id, "approver": approver})
     return ApprovalResponse(**_incident_with_events(incident_id))
 
 
@@ -663,8 +775,10 @@ MANUALLY_RESOLVABLE = frozenset(
 )
 
 
-@app.post("/api/incidents/{incident_id}/resolve", dependencies=PROTECTED)
-def resolve_incident(incident_id: str, request: ResolveRequest) -> dict[str, Any]:
+@app.post("/api/incidents/{incident_id}/resolve", dependencies=RESOLVE)
+def resolve_incident(
+    incident_id: str, request: ResolveRequest, http_request: Request
+) -> dict[str, Any]:
     """Close an incident by hand, e.g. one stuck awaiting approval after its fault went away."""
     incident = store.get_incident(incident_id)
     if not incident:
@@ -677,8 +791,9 @@ def resolve_incident(incident_id: str, request: ResolveRequest) -> dict[str, Any
             status_code=409, detail="A remediation is executing; wait for it to finish"
         )
     resolved_at = utc_now()
+    approver = _actor(http_request, request.approver)
     resolution = {
-        "approver": request.approver,
+        "approver": approver,
         "note": request.note,
         "resolved_at": resolved_at,
         "previous_status": previous,
@@ -695,14 +810,14 @@ def resolve_incident(incident_id: str, request: ResolveRequest) -> dict[str, Any
     store.add_event(
         incident_id,
         "resolved",
-        f"Resolved manually by {request.approver}: {request.note}",
+        f"Resolved manually by {approver}: {request.note}",
         resolution,
     )
     _audit(
         "incident_resolve",
         {
             "incident_id": incident_id,
-            "approver": request.approver,
+            "approver": approver,
             "note": request.note,
             "previous_status": previous,
         },
@@ -712,16 +827,18 @@ def resolve_incident(incident_id: str, request: ResolveRequest) -> dict[str, Any
         EVENT_RESOLVED,
         result,
         resolution="manual",
-        approver=request.approver,
+        approver=approver,
         note=request.note,
     )
     return result
 
 
-@app.post("/api/incidents/{incident_id}/execute", response_model=ExecuteResponse, dependencies=PROTECTED)
-def execute(incident_id: str, request: ApprovalRequest) -> ExecuteResponse:
+@app.post("/api/incidents/{incident_id}/execute", response_model=ExecuteResponse, dependencies=EXECUTE)
+def execute(
+    incident_id: str, request: ApprovalRequest, http_request: Request
+) -> ExecuteResponse:
     try:
-        result = remediation.execute(incident_id, request.approver)
+        result = remediation.execute(incident_id, _actor(http_request, request.approver))
     except RemediationError as exc:
         # 409 refused, 429 over the limit, 502 the service did not accept the action.
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
@@ -731,7 +848,7 @@ def execute(incident_id: str, request: ApprovalRequest) -> ExecuteResponse:
 
 # ─── Audit Log ────────────────────────────────────────────────────────────────
 
-@app.get("/api/audit", dependencies=PROTECTED)
+@app.get("/api/audit", dependencies=AUDIT)
 def audit_log(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -746,9 +863,85 @@ def audit_log(
     return {"entries": entries, "total": total, "limit": limit, "offset": offset}
 
 
+# ─── Principals ───────────────────────────────────────────────────────────────
+
+
+def _principals_configured() -> None:
+    """Named principals need the shared key as the bootstrap admin; minting tokens without it would be open."""
+    if not API_KEY.strip():
+        raise HTTPException(
+            status_code=503, detail="Set AEGIS_API_KEY before managing principals."
+        )
+
+
+@app.get("/api/principals", dependencies=PRINCIPALS)
+def list_principals() -> dict[str, Any]:
+    """Named principals and their roles; token hashes are never returned."""
+    _principals_configured()
+    return {"principals": store.list_principals()}
+
+
+@app.post("/api/principals", dependencies=PRINCIPALS)
+def create_principal(request: PrincipalCreateRequest) -> dict[str, Any]:
+    """Create a named principal and return its bearer token once."""
+    _principals_configured()
+    token = new_token()
+    try:
+        principal = store.create_principal(
+            request.name, request.role.value, hash_token(token)
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409, detail="A principal with that name already exists."
+        ) from exc
+    _audit(
+        "principal_create",
+        {
+            "principal_id": principal["id"],
+            "name": principal["name"],
+            "role": principal["role"],
+        },
+    )
+    return {"principal": principal, "token": token}
+
+
+@app.post("/api/principals/{principal_id}/disable", dependencies=PRINCIPALS)
+def disable_principal(principal_id: int) -> dict[str, Any]:
+    """Stop a principal's token from authenticating until it is enabled again."""
+    _principals_configured()
+    principal = store.set_principal_disabled(principal_id, True)
+    if principal is None:
+        raise HTTPException(status_code=404, detail="Principal not found")
+    _audit("principal_disable", {"principal_id": principal_id})
+    return {"principal": principal}
+
+
+@app.post("/api/principals/{principal_id}/enable", dependencies=PRINCIPALS)
+def enable_principal(principal_id: int) -> dict[str, Any]:
+    """Allow a disabled principal's current token to authenticate again."""
+    _principals_configured()
+    principal = store.set_principal_disabled(principal_id, False)
+    if principal is None:
+        raise HTTPException(status_code=404, detail="Principal not found")
+    _audit("principal_enable", {"principal_id": principal_id})
+    return {"principal": principal}
+
+
+@app.post("/api/principals/{principal_id}/rotate", dependencies=PRINCIPALS)
+def rotate_principal(principal_id: int) -> dict[str, Any]:
+    """Issue a new token for a principal; the previous token stops working immediately."""
+    _principals_configured()
+    token = new_token()
+    principal = store.rotate_principal_token(principal_id, hash_token(token))
+    if principal is None:
+        raise HTTPException(status_code=404, detail="Principal not found")
+    _audit("principal_rotate", {"principal_id": principal_id})
+    return {"principal": principal, "token": token}
+
+
 # ─── Chaos & Telemetry ────────────────────────────────────────────────────────
 
-@app.post("/api/chaos", response_model=ChaosResponse, dependencies=PROTECTED)
+@app.post("/api/chaos", response_model=ChaosResponse, dependencies=CHAOS)
 def chaos(request: ChaosRequest) -> ChaosResponse:
     if not API_KEY.strip():
         raise HTTPException(
@@ -800,7 +993,7 @@ def runbooks() -> list[Runbook]:
     return [Runbook(slug=path.stem, title=path.stem.replace("-", " ").title()) for path in sorted(directory.glob("*.md"))]
 
 
-@app.post("/api/engine/run-once", dependencies=PROTECTED)
+@app.post("/api/engine/run-once", dependencies=ENGINE_RUN)
 def run_engine_once() -> dict[str, Any]:
     fired = engine.run_once()
     _audit("engine_run_once", {"fired": len(fired)})

@@ -8,6 +8,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# Pydantic resolves field annotations at class creation, so Role cannot move under TYPE_CHECKING.
+from aegis.rbac import Role  # noqa: TC001
+
 # ─── Enums ────────────────────────────────────────────────────────────────────
 
 class IncidentStatus(StrEnum):
@@ -146,6 +149,17 @@ class ResolveRequest(ApprovalRequest):
     """Closing an incident by hand records who did it and why."""
 
     note: str = Field(min_length=3, max_length=500)
+
+
+class PrincipalCreateRequest(BaseModel):
+    """A named operator and the role their new token will carry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(
+        min_length=2, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._@+-]*$"
+    )
+    role: Role
 
 
 class NotificationTestRequest(BaseModel):

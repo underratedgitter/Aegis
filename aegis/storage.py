@@ -104,6 +104,17 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     ),
     # 6: Settings can save quiet hours per destination; NULL means "use the configured value".
     ("ALTER TABLE notification_state ADD COLUMN windows TEXT",),
+    # 7: named principals; only the hash of each bearer token is stored.
+    (
+        """CREATE TABLE principals (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          role TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          disabled INTEGER NOT NULL DEFAULT 0
+        )""",
+    ),
 )
 
 
@@ -130,6 +141,15 @@ SEVERITY_RANK = {severity.value: rank for rank, severity in enumerate(Severity)}
 def utc_now() -> str:
     """Return current UTC time as ISO format string."""
     return datetime.now(UTC).isoformat()
+
+
+def _principal_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    """A principal row as a dictionary, with the integer ``disabled`` as a boolean."""
+    if row is None:
+        return None
+    principal = dict(row)
+    principal["disabled"] = bool(principal["disabled"])
+    return principal
 
 
 class Store:
@@ -880,6 +900,82 @@ class Store:
             cleared = self.db.execute("DELETE FROM notification_deliveries").rowcount
             self.db.commit()
         return int(cleared)
+
+    def create_principal(self, name: str, role: str, token_hash: str) -> dict[str, Any]:
+        """Add a named principal; the caller supplies only the token's hash.
+
+        Raises:
+            sqlite3.IntegrityError: the name or the token hash is already in use.
+        """
+        with self.lock:
+            try:
+                cursor = self.db.execute(
+                    "INSERT INTO principals(name,role,token_hash,created_at) VALUES(?,?,?,?)",
+                    (name, role, token_hash, utc_now()),
+                )
+                self.db.commit()
+            except sqlite3.IntegrityError:
+                self.db.rollback()
+                raise
+            row = self.db.execute(
+                "SELECT id,name,role,created_at,disabled FROM principals WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        principal = _principal_row(row)
+        assert principal is not None
+        return principal
+
+    def principal_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        """The enabled principal that hash belongs to, or None."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT id,name,role FROM principals WHERE token_hash = ? AND disabled = 0",
+                (token_hash,),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_principals(self) -> list[dict[str, Any]]:
+        """Every principal, without its token hash, ordered by name."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id,name,role,created_at,disabled FROM principals "
+                "ORDER BY name COLLATE NOCASE"
+            ).fetchall()
+        return [principal for row in rows if (principal := _principal_row(row)) is not None]
+
+    def set_principal_disabled(self, principal_id: int, disabled: bool) -> dict[str, Any] | None:
+        """Enable or disable a principal; returns the updated row, or None if it does not exist."""
+        with self.lock:
+            cursor = self.db.execute(
+                "UPDATE principals SET disabled = ? WHERE id = ?",
+                (int(disabled), principal_id),
+            )
+            self.db.commit()
+            if cursor.rowcount == 0:
+                return None
+            row = self.db.execute(
+                "SELECT id,name,role,created_at,disabled FROM principals WHERE id = ?",
+                (principal_id,),
+            ).fetchone()
+        return _principal_row(row)
+
+    def rotate_principal_token(
+        self, principal_id: int, token_hash: str
+    ) -> dict[str, Any] | None:
+        """Replace a principal's token hash; the old token stops working immediately."""
+        with self.lock:
+            cursor = self.db.execute(
+                "UPDATE principals SET token_hash = ? WHERE id = ?",
+                (token_hash, principal_id),
+            )
+            self.db.commit()
+            if cursor.rowcount == 0:
+                return None
+            row = self.db.execute(
+                "SELECT id,name,role,created_at,disabled FROM principals WHERE id = ?",
+                (principal_id,),
+            ).fetchone()
+        return _principal_row(row)
 
     def add_audit(
         self,

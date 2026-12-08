@@ -56,6 +56,7 @@ const state = {
   notificationTestHistory: null,
   notificationHistoryFilters: {destination: "", result: "", since: "", until: ""},
   notificationTestQueued: {},
+  principals: null,
   live: false,
   audit: null,
   runbooks: null,
@@ -1321,6 +1322,83 @@ function renderRunOnce() {
     : `<strong>No rules fired at ${esc(fmtClock(result.at.toISOString()))}.</strong> Everything is within thresholds.`);
 }
 
+// ── Named principals ───────────────────────────────────────────────────────────
+async function loadPrincipals() {
+  try {
+    state.principals = await getJson("/api/principals");
+  } catch (error) {
+    // The demo has no shared key, and a non-admin token cannot manage principals.
+    if (error.status !== 403 && error.status !== 503) throw error;
+    state.principals = {unavailable: error.status === 403
+      ? "Admin access is required to manage principals."
+      : "Set AEGIS_API_KEY on the control plane to manage principals."};
+  }
+}
+
+function principalRows(principals) {
+  return principals.map((principal) => {
+    const enabled = principal.disabled
+      ? '<span class="badge status-closed">disabled</span>'
+      : '<span class="badge">enabled</span>';
+    const toggle = principal.disabled
+      ? `<button type="button" class="btn btn-sm" data-action="enable-principal" data-id="${principal.id}">Enable</button>`
+      : `<button type="button" class="btn btn-sm" data-action="disable-principal" data-id="${principal.id}">Disable</button>`;
+    return `<li class="principal-row"><span><strong>${esc(principal.name)}</strong> <span class="badge">${esc(principal.role)}</span> ${enabled}</span><span class="form-actions">${toggle}<button type="button" class="btn btn-ghost btn-sm" data-action="rotate-principal" data-id="${principal.id}">Rotate token</button></span></li>`;
+  }).join("");
+}
+
+function principalsHtml(principals) {
+  if (!principals) return pendingHtml("settings", 2);
+  if (principals.unavailable) return `<p class="muted">${esc(principals.unavailable)}</p>`;
+  if (!principals.principals.length) return '<p class="muted">No named principals yet. The shared API key still works as an admin credential.</p>';
+  return `<ul class="principal-list">${principalRows(principals.principals)}</ul>`;
+}
+
+function showPrincipalToken(result) {
+  setHtml("principal-token", `<strong>New token for ${esc(result.principal.name)} (${esc(result.principal.role)})</strong><p class="muted">Copy it now; it is stored only as a hash and cannot be shown again.</p><code class="principal-token">${esc(result.token)}</code>`);
+}
+
+async function createPrincipal(event) {
+  event.preventDefault();
+  const name = $("principal-name").value.trim();
+  if (!APPROVER_PATTERN.test(name)) {
+    toast("Principal name must start with a letter or digit and use letters, digits, space and . _ @ + - (2 to 80 characters).", "error");
+    $("principal-name").focus();
+    return;
+  }
+  await perform("create-principal", async () => {
+    const result = await post("/api/principals", {name, role: $("principal-role").value});
+    $("principal-name").value = "";
+    showPrincipalToken(result);
+    toast(`Principal ${result.principal.name} created. Copy its token now.`);
+  });
+}
+
+async function rotatePrincipal(id) {
+  const confirmed = await confirmDialog({
+    title: "Rotate this token?",
+    message: "The current token stops working immediately. Update any script that uses it.",
+    confirmLabel: "Rotate token",
+    danger: true,
+  });
+  if (!confirmed) return;
+  await perform(`rotate-principal:${id}`, async () => {
+    const result = await post(`/api/principals/${encodeURIComponent(id)}/rotate`);
+    showPrincipalToken(result);
+    toast(`Token rotated for ${result.principal.name}. Copy the new token now.`);
+  });
+}
+
+async function setPrincipalDisabled(id, disabled) {
+  const path = disabled
+    ? `/api/principals/${encodeURIComponent(id)}/disable`
+    : `/api/principals/${encodeURIComponent(id)}/enable`;
+  await perform(`${disabled ? "disable" : "enable"}-principal:${id}`, async () => {
+    await post(path);
+    toast(`Principal ${disabled ? "disabled" : "enabled"}.`);
+  });
+}
+
 function renderSettings() {
   setDisabled("run-once", state.busy !== null);
   renderRunOnce();
@@ -1339,6 +1417,7 @@ function renderSettings() {
     }
   }
   setHtml("set-notification-history", state.notificationHistory ? notificationHistoryHtml(state.notificationHistory) : "");
+  setHtml("set-principals", principalsHtml(state.principals));
   if (!state.ready) {
     setHtml("set-health", pendingHtml("settings", 4));
     return;
@@ -1348,6 +1427,7 @@ function renderSettings() {
 }
 
 async function loadSettings() {
+  await loadPrincipals();
   const pendingTests = Object.keys(state.notificationTestQueued).length > 0;
   const [ready, live, history, testHistory] = await Promise.all([
     fetchReady(),
@@ -1645,6 +1725,9 @@ const ACTIONS = {
   "resume-all-notifications": () => resumeAllNotifications(),
   "clear-notification-history": () => clearNotificationHistory(),
   "reset-notification-windows": ({destination}) => resetNotificationWindows(destination),
+  "rotate-principal": ({id}) => rotatePrincipal(Number(id)),
+  "disable-principal": ({id}) => setPrincipalDisabled(Number(id), true),
+  "enable-principal": ({id}) => setPrincipalDisabled(Number(id), false),
   "clear-key": () => clearKey(),
   "prompt-key": async () => {
     if (await askForKey("The control plane requires an API key for this view.")) refresh();
@@ -1676,6 +1759,7 @@ document.addEventListener("submit", (event) => {
 
 $("chaos-form").addEventListener("submit", injectFault);
 $("key-form").addEventListener("submit", saveSettings);
+$("principal-form").addEventListener("submit", createPrincipal);
 $("chaos-intensity").addEventListener("input", (event) => { event.target.dataset.touched = "1"; });
 for (const radio of document.querySelectorAll('input[name="fault"]')) {
   radio.addEventListener("change", () => {

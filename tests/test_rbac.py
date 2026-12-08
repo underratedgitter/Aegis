@@ -1,0 +1,222 @@
+"""Named principals, their roles, and the permissions enforced on the API."""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from aegis import control_plane
+from aegis.control_plane import app, store
+from aegis.rbac import ROLE_PERMISSIONS, Permission, Role
+
+RECOMMENDATION = {
+    "action": "clear_fault",
+    "target": "checkout",
+    "parameters": {"fault": "latency"},
+}
+ADMIN = {"Authorization": "Bearer admin-key"}
+
+
+def _clear_principals() -> None:
+    with store.lock:
+        store.db.execute("DELETE FROM principals")
+        store.db.commit()
+
+
+@pytest.fixture(autouse=True)
+def _rbac_auth(monkeypatch):
+    """Configure the shared admin key and start every test with no principals."""
+    monkeypatch.setattr(control_plane, "API_KEY", "admin-key")
+    control_plane._auth_failures.reset()
+    _clear_principals()
+    yield
+    control_plane._auth_failures.reset()
+    _clear_principals()
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _create(client, name: str, role: str) -> tuple[str, dict]:
+    response = client.post(
+        "/api/principals", json={"name": name, "role": role}, headers=ADMIN
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    return body["token"], body["principal"]
+
+
+def _pending(incident_id: str) -> None:
+    store.upsert_incident(
+        incident_id, "RBAC test", "high", f"service:{incident_id}", {"n": 0}
+    )
+    store.merge_incident(
+        incident_id,
+        {"recommendation": RECOMMENDATION},
+        status="recommendation_pending",
+    )
+
+
+def test_role_permissions_are_deny_by_default():
+    assert ROLE_PERMISSIONS[Role.VIEWER] == {Permission.READ}
+    assert Permission.APPROVE not in ROLE_PERMISSIONS[Role.RESPONDER]
+    assert Permission.EXECUTE not in ROLE_PERMISSIONS[Role.RESPONDER]
+    assert Permission.CHAOS not in ROLE_PERMISSIONS[Role.APPROVER]
+    assert Permission.PRINCIPALS not in ROLE_PERMISSIONS[Role.APPROVER]
+    assert ROLE_PERMISSIONS[Role.ADMIN] == frozenset(Permission)
+
+
+def test_viewer_can_read_but_not_change_state(client):
+    token, _ = _create(client, "viewer-one", "viewer")
+    headers = _auth(token)
+
+    assert client.get("/api/incidents", headers=headers).status_code == 200
+    assert client.get("/api/overview", headers=headers).status_code == 200
+    assert client.post("/api/engine/run-once", headers=headers).status_code == 403
+    assert client.get("/api/audit", headers=headers).status_code == 403
+
+
+def test_responder_can_resolve_but_not_approve(client):
+    token, principal = _create(client, "responder-one", "responder")
+    headers = _auth(token)
+    store.upsert_incident("inc-rbac-resp", "RBAC", "high", "service:rbac-resp", {"n": 0})
+
+    response = client.post(
+        "/api/incidents/inc-rbac-resp/resolve",
+        json={"approver": "someone-else", "note": "fixed by hand"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    resolution = store.get_incident("inc-rbac-resp")["data"]["resolution"]
+    assert resolution["approver"] == principal["name"]
+    assert (
+        client.post(
+            "/api/incidents/inc-rbac-resp/approve", json={}, headers=headers
+        ).status_code
+        == 403
+    )
+
+
+def test_approver_token_is_recorded_as_the_approver(client):
+    token, principal = _create(client, "approver-one", "approver")
+    _pending("inc-rbac-approve")
+
+    response = client.post(
+        "/api/incidents/inc-rbac-approve/approve",
+        json={"approver": "someone-else"},
+        headers=_auth(token),
+    )
+
+    assert response.status_code == 200
+    assert (
+        response.json()["data"]["approval"]["approver"] == principal["name"]
+    )
+    audit = client.get(
+        "/api/audit",
+        params={"incident_id": "inc-rbac-approve"},
+        headers=_auth(token),
+    )
+    assert audit.status_code == 200
+    [entry] = audit.json()["entries"]
+    assert entry["principal"] == principal["name"]
+
+
+def test_shared_key_keeps_the_typed_approver(client):
+    _pending("inc-rbac-shared")
+
+    response = client.post(
+        "/api/incidents/inc-rbac-shared/approve",
+        json={"approver": "tester"},
+        headers=ADMIN,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["approval"]["approver"] == "tester"
+
+
+def test_admin_can_create_rotate_disable_and_enable(client):
+    admin_token, _ = _create(client, "root-admin", "admin")
+    token, principal = _create(client, "temp-viewer", "viewer")
+    assert client.get("/api/incidents", headers=_auth(token)).status_code == 200
+
+    rotated = client.post(
+        f"/api/principals/{principal['id']}/rotate", headers=_auth(admin_token)
+    )
+    assert rotated.status_code == 200
+    new_token = rotated.json()["token"]
+    assert new_token != token
+    assert client.get("/api/incidents", headers=_auth(token)).status_code == 401
+    assert client.get("/api/incidents", headers=_auth(new_token)).status_code == 200
+
+    assert (
+        client.post(
+            f"/api/principals/{principal['id']}/disable", headers=_auth(admin_token)
+        ).status_code
+        == 200
+    )
+    assert client.get("/api/incidents", headers=_auth(new_token)).status_code == 401
+
+    assert (
+        client.post(
+            f"/api/principals/{principal['id']}/enable", headers=_auth(admin_token)
+        ).status_code
+        == 200
+    )
+    assert client.get("/api/incidents", headers=_auth(new_token)).status_code == 200
+
+    listing = client.get("/api/principals", headers=_auth(admin_token)).json()
+    assert {item["name"] for item in listing["principals"]} == {
+        "root-admin",
+        "temp-viewer",
+    }
+    assert all("token_hash" not in item and "token" not in item for item in listing["principals"])
+
+
+def test_only_the_token_hash_is_stored(client):
+    token, principal = _create(client, "hash-check", "viewer")
+
+    with store.lock:
+        row = store.db.execute(
+            "SELECT token_hash FROM principals WHERE id = ?", (principal["id"],)
+        ).fetchone()
+
+    assert row is not None
+    assert token not in row["token_hash"]
+    assert len(row["token_hash"]) == 64
+
+
+def test_duplicate_names_and_unknown_roles_are_rejected(client):
+    _create(client, "duplicate-name", "viewer")
+
+    duplicate = client.post(
+        "/api/principals",
+        json={"name": "duplicate-name", "role": "viewer"},
+        headers=ADMIN,
+    )
+    unknown_role = client.post(
+        "/api/principals", json={"name": "new-name", "role": "root"}, headers=ADMIN
+    )
+    short_name = client.post(
+        "/api/principals", json={"name": "x", "role": "viewer"}, headers=ADMIN
+    )
+
+    assert duplicate.status_code == 409
+    assert unknown_role.status_code == 422
+    assert short_name.status_code == 422
+
+
+def test_managing_principals_requires_the_shared_key(client, monkeypatch):
+    monkeypatch.setattr(control_plane, "API_KEY", "")
+
+    assert client.get("/api/principals").status_code == 503
+    assert (
+        client.post(
+            "/api/principals", json={"name": "no-key", "role": "viewer"}
+        ).status_code
+        == 503
+    )

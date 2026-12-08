@@ -259,6 +259,26 @@
                 <div id="set-notification-history" class="notification-history"></div>
               </div>
             </section>
+            <section class="panel" aria-labelledby="set-principals-h">
+              <div class="panel-head"><div><p class="eyebrow">Access</p><h2 id="set-principals-h">Named principals</h2></div></div>
+              <div class="panel-body form-stack">
+                <p class="muted">Give each operator their own token. Roles: <strong>viewer</strong> reads, <strong>responder</strong> investigates and resolves, <strong>approver</strong> approves and executes, <strong>admin</strong> manages everything. Tokens are shown once.</p>
+                <form id="principal-form" class="form-stack">
+                  <div class="field-row">
+                    <label class="field"><span>Name</span><input id="principal-name" type="text" autocomplete="off" spellcheck="false" maxlength="80" placeholder="ada" required></label>
+                    <label class="field"><span>Role</span><select id="principal-role">
+                      <option value="viewer">viewer</option>
+                      <option value="responder">responder</option>
+                      <option value="approver">approver</option>
+                      <option value="admin">admin</option>
+                    </select></label>
+                  </div>
+                  <div class="form-actions"><button type="submit" class="btn">Create principal</button><span class="muted">Requires the shared admin key.</span></div>
+                </form>
+                <div id="principal-token" class="result-box" role="status" aria-live="polite"></div>
+                <div id="set-principals"></div>
+              </div>
+            </section>
             <section class="panel" aria-labelledby="set-health-h">
               <div class="panel-head"><div><p class="eyebrow">Diagnostics</p><h2 id="set-health-h">System health</h2></div></div>
               <div id="set-health" class="panel-body"></div>
