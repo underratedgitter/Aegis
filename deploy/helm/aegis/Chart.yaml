@@ -1,0 +1,10 @@
+apiVersion: v2
+name: aegis
+description: Aegis, an evidence-first AI SRE copilot with human-approved, guardrailed remediation
+type: application
+version: 0.1.0
+# The Aegis release this chart deploys; tests/test_helm_chart.py keeps it equal to pyproject.toml.
+appVersion: "2.3.0"
+home: https://github.com/underratedgitter/Aegis
+sources:
+  - https://github.com/underratedgitter/Aegis

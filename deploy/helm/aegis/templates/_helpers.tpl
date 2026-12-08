@@ -1,0 +1,29 @@
+{{- define "aegis.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 40 | trimSuffix "-" -}}
+{{- else if contains "aegis" .Release.Name -}}
+{{- .Release.Name | trunc 40 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-aegis" .Release.Name | trunc 40 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "aegis.image" -}}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- end -}}
+
+{{/* Labels every object carries. */}}
+{{- define "aegis.labels" -}}
+app.kubernetes.io/name: aegis
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/part-of: aegis
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
+{{- end -}}
+
+{{/* What selects one component's pods: call with (dict "ctx" . "component" "control"). */}}
+{{- define "aegis.selector" -}}
+app.kubernetes.io/name: aegis
+app.kubernetes.io/instance: {{ .ctx.Release.Name }}
+app.kubernetes.io/component: {{ .component }}
+{{- end -}}

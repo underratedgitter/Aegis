@@ -1,0 +1,135 @@
+{{- if .Values.backup.enabled }}
+# Scheduled SQLite backups, written to their own claim rather than the data claim:
+# a backup on the volume it protects is lost with it. The job runs the application's
+# own backup entrypoint (SQLite's online backup API), so it is consistent while the
+# control plane keeps writing. Restore: docs/operations.md, "Restore on Kubernetes".
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "aegis.fullname" . }}-backups
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.backup.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.backup.size }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "aegis.fullname" . }}-backup
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  timeZone: Etc/UTC
+  # A backup still running when the next one is due means the volume is slow; skip, do not stack.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            {{- include "aegis.labels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          # The data claim is ReadWriteOnce: a pod can only mount it from the node the
+          # control plane runs on. SQLite in WAL mode also needs that same host, because
+          # its readers share the -shm file with the writer.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "aegis.selector" (dict "ctx" . "component" "control") | nindent 22 }}
+          initContainers:
+            # hostPath-based provisioners (local-path, kind) do not apply fsGroup.
+            - name: fix-backup-ownership
+              image: {{ include "aegis.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: ["chown", "-R", "10001:10001", "/backups"]
+              securityContext:
+                runAsNonRoot: false
+                runAsUser: 0
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                  add: [CHOWN]
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+          containers:
+            - name: backup
+              image: {{ include "aegis.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command:
+                - sh
+                - -ec
+                - |
+                  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+                  python -m aegis.backup_main "/backups/aegis-$stamp.db"
+                  # Prune only after the new copy exists and passed its integrity check.
+                  find /backups -maxdepth 1 -name 'aegis-*.db' -mtime "+$BACKUP_RETENTION_DAYS" -print -delete
+              env:
+                - name: BACKUP_RETENTION_DAYS
+                  value: {{ .Values.backup.retentionDays | quote }}
+              # Only AEGIS_DB_PATH matters here; no secrets are imported.
+              envFrom:
+                - configMapRef:
+                    name: {{ include "aegis.fullname" . }}-config
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                # Read-write on purpose: a WAL reader creates and locks the -shm file.
+                - name: data
+                  mountPath: /data
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: {{ include "aegis.fullname" . }}-data
+            - name: backups
+              persistentVolumeClaim:
+                claimName: {{ include "aegis.fullname" . }}-backups
+            - name: tmp
+              emptyDir: {}
+{{- end }}

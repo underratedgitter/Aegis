@@ -1,0 +1,106 @@
+# Aegis control plane. Mirrors deploy/k8s/base (without the demo services); see docs/operations.md.
+#
+# There is deliberately no replica count. The incident engine and the SQLite writer live in one
+# process, so two replicas would both evaluate and write. The Deployment is fixed at one replica
+# with the Recreate strategy: a new pod starts only after the old one has released the volume.
+
+image:
+  repository: ghcr.io/underratedgitter/aegis
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Secrets are never created by this chart: create them first (docs/operations.md, "Deploy on
+# Kubernetes") and name them here. Nothing secret belongs in values.yaml.
+secrets:
+  # Holds AEGIS_API_KEY (and optionally OPENAI_API_KEY, AEGIS_WEBHOOK_SECRET,
+  # AEGIS_OIDC_CLIENT_SECRET, ...). Only the control plane reads it.
+  existingSecret: aegis-secrets
+  # Holds AEGIS_SERVICE_KEY, the credential sent to services' admin APIs. It must differ from
+  # AEGIS_API_KEY, and services must never be given the admin key.
+  existingServiceSecret: aegis-service-secrets
+  # Further Secret names to load into the control plane's environment.
+  extra: []
+
+# Where Aegis reads signals. The defaults match a kube-prometheus-stack / Loki install in a
+# "monitoring" namespace.
+prometheusUrl: http://prometheus.monitoring.svc.cluster.local:9090
+lokiUrl: http://loki.monitoring.svc.cluster.local:3100
+
+# Host names Aegis accepts in the Host header, in addition to localhost. The ingress hosts are
+# added automatically; add the Service's in-cluster name if other pods call the API directly.
+allowedHosts: []
+
+# Any other AEGIS_* setting (docs/configuration.md), as strings. AEGIS_DB_PATH, AEGIS_LOG_DIR
+# and AEGIS_RUNBOOK_DIR are fixed by the chart. To believe an ingress controller's
+# X-Forwarded-For, set AEGIS_FORWARDED_ALLOW_IPS to the network its pods run in (never "*"
+# unless only the proxy can reach the Service).
+config:
+  AEGIS_POLL_SECONDS: "5"
+  AEGIS_DETECTION_CYCLES: "2"
+  AEGIS_RESOLUTION_CYCLES: "2"
+  AEGIS_RETENTION_DAYS: "30"
+  AEGIS_NOTIFICATION_TIMEZONE: UTC
+  AEGIS_REMEDIATION_DRY_RUN: "false"
+
+# The services Aegis watches, as TOML (docs/catalog.md). Empty keeps the bundled demo catalog,
+# which expects the demo services this chart does not deploy.
+catalog:
+  content: ""
+
+persistence:
+  size: 1Gi
+  # Empty uses the cluster's default StorageClass.
+  storageClassName: ""
+
+service:
+  type: ClusterIP
+  port: 80
+
+# Off by default: enable it and set the host(s) to expose the control room.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: aegis.example.com
+  # - secretName: aegis-tls
+  #   hosts: [aegis.example.com]
+  tls: []
+
+# Nightly SQLite backups on their own claim, taken with the application's online backup API.
+# Restore: docs/operations.md, "Restore on Kubernetes".
+backup:
+  enabled: true
+  # Edit the schedule and retentionDays together.
+  schedule: "17 2 * * *"
+  retentionDays: 14
+  size: 2Gi
+  storageClassName: ""
+
+# Alerts on the control plane's own health. Needs the PrometheusRule CRD from
+# kube-prometheus-stack, so it is off by default.
+prometheusRule:
+  enabled: false
+  # kube-prometheus-stack only selects rules carrying its release label; match your ruleSelector.
+  labels:
+    release: kube-prometheus-stack
+  # The Prometheus job name the control plane is scraped as.
+  job: control
+
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []

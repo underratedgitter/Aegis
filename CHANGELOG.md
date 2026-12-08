@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A Helm chart at `deploy/helm/aegis` for the control plane (Deployment fixed at one replica,
+  Service, ConfigMap, data claim, backup CronJob with its own claim, optional Ingress and
+  PrometheusRule). It references the existing `aegis-secrets` and `aegis-service-secrets`
+  Secrets instead of creating any, and everything optional is off by default. See
+  `docs/operations.md`.
 - Optional OIDC single sign-on for the control room (`AEGIS_OIDC_ISSUER` and the other
   `AEGIS_OIDC_*` settings; off by default, nothing changes without them). Authorization
   code flow with PKCE and issuer discovery; ID tokens are checked for signature, issuer,
