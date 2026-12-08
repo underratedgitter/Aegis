@@ -211,6 +211,14 @@ class Store:
         with self.lock:
             self.db.execute("SELECT 1").fetchone()
 
+    def size_bytes(self) -> int:
+        """Size of the main database file (the write-ahead log is not counted)."""
+        with self.lock:
+            pages, page_size = self.db.execute(
+                "SELECT page_count, page_size FROM pragma_page_count, pragma_page_size"
+            ).fetchone()
+        return int(pages * page_size)
+
     def _schema_version(self) -> int:
         return int(self.db.execute("PRAGMA user_version").fetchone()[0])
 

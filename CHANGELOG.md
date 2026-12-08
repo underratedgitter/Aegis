@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+
+- Prometheus alert rules for Aegis itself (`observability/aegis-alerts.yml`, loaded by the
+  Compose Prometheus, and a `PrometheusRule` in `deploy/k8s/monitoring`): control plane
+  down, engine stalled or not ok, notifications dropped, database size, and, on
+  Kubernetes, readiness, data volume and backup age. New gauge `aegis_database_size_bytes`.
 - `AEGIS_FORWARDED_ALLOW_IPS` names the reverse proxies whose `X-Forwarded-For`
   the control plane believes, so the failed-key lockout, rate limits and audit
   client address see the real client behind an ingress instead of one shared

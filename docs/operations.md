@@ -233,6 +233,28 @@ ServiceMonitor that scrapes the control plane and demo services on `/metrics`. I
 `release: kube-prometheus-stack`; change that label to match your Prometheus
 `serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it.
 
+The same command adds a PrometheusRule with alerts about Aegis itself. It needs the
+PrometheusRule CRD, and its `release: kube-prometheus-stack` label must match your Prometheus
+`ruleSelector`. The rules live in [`observability/aegis-alerts.yml`](../observability/aegis-alerts.yml),
+which Compose's Prometheus also loads (a copy of its groups is in
+`deploy/k8s/monitoring/base/prometheusrule.yaml`; edit both together, a test keeps them equal):
+
+| Alert | Fires when |
+|-------|------------|
+| `AegisControlPlaneDown` | Prometheus cannot scrape the `control` job for 2 minutes. |
+| `AegisEngineStalled` | No engine cycle has succeeded for 5 minutes. |
+| `AegisEngineNotOk` | `aegis_engine_up` has been 0 (degraded, stalled or stopped) for 10 minutes. |
+| `AegisNotificationsDropped` | A notification destination's queue overflowed in the last 15 minutes. |
+| `AegisDatabaseLarge` | `aegis_database_size_bytes` is above 500 MB (the default claim is 1 GiB). |
+| `AegisNotReady` | Kubernetes only: the `control` container has failed readiness for 5 minutes. |
+| `AegisDataVolumeFilling` | Kubernetes only: the `aegis-data` claim is over 85% full. |
+| `AegisBackupStale` | Kubernetes only: the `backup` CronJob has not succeeded in 36 hours, or never has. |
+
+The Kubernetes-only alerts read kube-state-metrics and kubelet volume metrics, which kube-prometheus-stack
+provides and Compose does not; without those series they never fire. Adjust the thresholds in the rules
+file to match your claim size and backup schedule. `promtool check rules observability/aegis-alerts.yml`
+validates the file; CI checks its structure and that every `aegis_*` metric it names is exported.
+
 For the staging namespace, apply `deploy/k8s/monitoring/overlays/staging` instead; it creates the
 same ServiceMonitor in `aegis-staging` so it selects the staging Services. Prometheus must watch the
 `aegis-staging` namespace for ServiceMonitors, which kube-prometheus-stack does by default.

@@ -1,0 +1,91 @@
+# The same groups as observability/aegis-alerts.yml, which tests/test_alert_rules.py enforces.
+# Requires the PrometheusRule CRD from kube-prometheus-stack.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: aegis
+  labels:
+    app.kubernetes.io/name: aegis
+    app.kubernetes.io/part-of: aegis
+    # kube-prometheus-stack only selects rules carrying its release label.
+    # Change this to match your Prometheus ruleSelector.
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: aegis
+      rules:
+        - alert: AegisControlPlaneDown
+          expr: up{job="control"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: Prometheus cannot scrape the Aegis control plane
+            description: The control plane has failed its scrape for 2 minutes, so incidents are neither detected nor investigated.
+
+        - alert: AegisEngineStalled
+          expr: aegis_engine_last_success_age_seconds > 300
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: The Aegis engine has not completed a cycle for 5 minutes
+            description: No evaluation cycle has succeeded in {{ $value | humanizeDuration }}. The engine is wedged or every cycle fails; see runbooks/ and GET /api/engine.
+
+        - alert: AegisEngineNotOk
+          expr: aegis_engine_up == 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: The Aegis engine has been degraded, stalled or stopped for 10 minutes
+            description: aegis_engine_up is 0. Check aegis_engine_consecutive_failures and aegis_breaker_open for the failing backend.
+
+        - alert: AegisNotificationsDropped
+          expr: increase(aegis_notification_deliveries_total{result="dropped"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: Aegis is dropping notifications
+            description: A destination's queue is full ({{ $labels.destination }}), usually because its receiver is slow or down, so incident notifications are lost.
+
+        - alert: AegisDatabaseLarge
+          expr: aegis_database_size_bytes > 500000000
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: The Aegis database is larger than 500 MB
+            description: The default Kubernetes claim is 1 GiB. Lower AEGIS_RETENTION_DAYS, raise the claim or restore from a backup after investigating the growth.
+
+    # Kubernetes only: these read kube-state-metrics and the kubelet, which Compose does not run.
+    # With no such series they never fire.
+    - name: aegis-kubernetes
+      rules:
+        - alert: AegisNotReady
+          expr: kube_pod_container_status_ready{container="control"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: The Aegis control plane pod is not ready
+            description: Pod {{ $labels.pod }} has failed its readiness probe for 5 minutes. GET /readyz names the failing check (database or engine).
+
+        - alert: AegisDataVolumeFilling
+          expr: kubelet_volume_stats_used_bytes{persistentvolumeclaim="aegis-data"} / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim="aegis-data"} > 0.85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: The Aegis data volume is more than 85% full
+            description: SQLite fails writes when the volume is full. Lower AEGIS_RETENTION_DAYS or grow the claim.
+
+        - alert: AegisBackupStale
+          expr: (time() - kube_cronjob_status_last_successful_time{cronjob="backup"} > 129600) or absent(kube_cronjob_status_last_successful_time{cronjob="backup"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: No successful Aegis backup in the last 36 hours
+            description: The nightly backup CronJob has not succeeded (or has never run). See docs/operations.md, "Restore on Kubernetes".

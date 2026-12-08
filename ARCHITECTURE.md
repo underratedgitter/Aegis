@@ -255,7 +255,7 @@ Status: resolved (after 2 healthy cycles)
 
 ## 🔔 Alert Rules
 
-The incident engine evaluates these in-process with the queries in `aegis/queries.py`; there are no Prometheus alerting rules. HTTP rules count only `/api/*` routes, so scrapes and health probes do not dilute them.
+The incident engine evaluates these in-process with the queries in `aegis/queries.py`; they are not Prometheus alerting rules. Separate Prometheus alerts about Aegis itself (engine stalled, notifications dropped, database size, backup age) are in `observability/aegis-alerts.yml`. HTTP rules count only `/api/*` routes, so scrapes and health probes do not dilute them.
 
 | Rule | Condition | Severity |
 |------|-----------|----------|

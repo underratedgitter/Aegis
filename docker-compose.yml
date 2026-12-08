@@ -191,6 +191,7 @@ services:
       - --storage.tsdb.retention.time=2d
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/aegis-alerts.yml:/etc/prometheus/aegis-alerts.yml:ro
       - prometheus-data:/prometheus
     ports:
       - "${AEGIS_BIND_ADDR:-127.0.0.1}:9091:9090"

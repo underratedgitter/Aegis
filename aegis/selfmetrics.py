@@ -116,8 +116,12 @@ class ControlPlaneCollector:
         try:
             statuses = self._store.incident_status_counts()
             events = self._store.event_counts(tuple(EXECUTION_EVENTS))
+            size = self._store.size_bytes()
         except sqlite3.Error:
             return
+        database = GaugeMetricFamily("aegis_database_size_bytes", "Size of the SQLite database file")
+        database.add_metric([], size)
+        yield database
         open_incidents = GaugeMetricFamily("aegis_incidents_open", "Incidents not yet resolved")
         open_incidents.add_metric(
             [], sum(n for status, n in statuses.items() if status not in CLOSED_STATUSES)
