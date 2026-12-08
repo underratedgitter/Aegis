@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import csv
 import io
 import json
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -1136,6 +1139,9 @@ def read_session(http_request: Request) -> dict[str, Any]:
 # ─── Single sign-on ───────────────────────────────────────────────────────────
 
 SSO_UNAVAILABLE = "Single sign-on is unavailable."
+SSO_WORKERS = 8
+SSO_DEADLINE_SECONDS = 15
+_sso_pool = ThreadPoolExecutor(max_workers=SSO_WORKERS, thread_name_prefix="aegis-sso")
 SIGN_IN_FAILED = "Sign-in failed."
 ACCESS_DENIED_PAGE = (
     "<!doctype html><title>Access denied</title><h1>Access denied</h1>"
@@ -1171,9 +1177,31 @@ def _audit_login_failure(request: Request, reason: str) -> None:
     _audit("oidc_login_failed", {"reason": reason})
 
 
+async def _run_sso(function: Callable[..., Response], *args: Any) -> Response:
+    """
+    Run IdP work on the SSO pool, not the threadpool every other route needs.
+
+    Its calls to the IdP block, so a hung IdP can occupy at most SSO_WORKERS threads, and a
+    caller waits at most SSO_DEADLINE_SECONDS for them. The caller's context travels along.
+    """
+    context = contextvars.copy_context()
+    try:
+        return await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(_sso_pool, context.run, function, *args),
+            SSO_DEADLINE_SECONDS,
+        )
+    except TimeoutError:
+        logger.warning("oidc: the IdP did not answer within %s seconds", SSO_DEADLINE_SECONDS)
+        raise HTTPException(status_code=502, detail=SSO_UNAVAILABLE) from None
+
+
 @app.get("/auth/login", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
-def oidc_login(request: Request) -> RedirectResponse:
+async def oidc_login(request: Request) -> Response:
     """Send the browser to the IdP; the state is also pinned to this browser in a cookie."""
+    return await _run_sso(_start_sign_in, request)
+
+
+def _start_sign_in(request: Request) -> Response:
     client = _sso()
     try:
         url, state = client.begin(_client_address(request))
@@ -1187,10 +1215,14 @@ def oidc_login(request: Request) -> RedirectResponse:
 
 
 @app.get("/auth/callback", include_in_schema=False, dependencies=[Depends(_bind_audit_origin)])
-def oidc_callback(
+async def oidc_callback(
     request: Request, code: str = "", state: str = "", error: str = ""
 ) -> Response:
     """Finish a sign-in: validate the IdP's answer and open a session, or refuse."""
+    return await _run_sso(_finish_sign_in, request, code, state, error)
+
+
+def _finish_sign_in(request: Request, code: str, state: str, error: str) -> Response:
     client = _sso()
     try:
         if error or not code or not state:

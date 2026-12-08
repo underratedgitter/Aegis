@@ -4,6 +4,7 @@ The IdP is a stub behind httpx.MockTransport: RSA keys are generated here and th
 served from them, so signature, claim and nonce checks run for real without a network.
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -11,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -24,6 +26,7 @@ from fastapi.testclient import TestClient
 from aegis import control_plane
 from aegis.control_plane import app, store
 from aegis.oidc import (
+    DISCOVERY_RETRY_SECONDS,
     MAX_PENDING_PER_ADDRESS,
     MAX_SESSIONS_PER_SUBJECT,
     TRANSACTION_TTL_SECONDS,
@@ -315,6 +318,83 @@ def _login(oidc, idp, address: str = "10.0.0.1", **claims):
     url, state = oidc.begin(address)
     idp.id_token = idp.sign(nonce=parse_qs(urlsplit(url).query)["nonce"][0], **claims)
     return oidc.complete("auth-code", state, state), state
+
+
+class TestIdpOutage:
+    def test_a_failed_discovery_is_not_retried_for_a_short_while(self, idp):
+        now = [1000.0]
+        discovery_requests = []
+        healthy = [False]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            discovery_requests.append(request.url)
+            return idp.handler(request) if healthy[0] else httpx.Response(503)
+
+        oidc = OidcClient(_settings(), http=httpx.Client(transport=httpx.MockTransport(handler)), clock=lambda: now[0])
+
+        for _ in range(3):
+            with pytest.raises(OidcError, match="discovery failed"):
+                oidc.begin("10.0.0.1")
+        assert len(discovery_requests) == 1
+
+        now[0] += DISCOVERY_RETRY_SECONDS + 1
+        healthy[0] = True
+        assert oidc.begin("10.0.0.1")
+        assert len(discovery_requests) == 2
+
+    def test_a_hung_idp_does_not_starve_the_api(self, monkeypatch):
+        hung = threading.Event()
+        release = threading.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hung.set()
+            release.wait(30)
+            return httpx.Response(503)
+
+        monkeypatch.setattr(control_plane, "API_KEY", "admin-key")
+        monkeypatch.setattr(
+            control_plane, "oidc_client", OidcClient(_settings(), http=httpx.Client(transport=httpx.MockTransport(handler)))
+        )
+        control_plane._auth_failures.reset()
+
+        async def api_answer_time() -> tuple[float, int]:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as http:
+                # More sign-ins than the default threadpool has threads.
+                logins = [asyncio.create_task(http.get("/auth/login")) for _ in range(60)]
+                try:
+                    while not hung.is_set():
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.3)
+                    started = time.perf_counter()
+                    me = await asyncio.wait_for(http.get("/api/me", headers=ADMIN), timeout=3)
+                    return time.perf_counter() - started, me.status_code
+                finally:
+                    release.set()
+                    await asyncio.gather(*logins, return_exceptions=True)
+
+        elapsed, status = asyncio.run(api_answer_time())
+
+        assert status == 200
+        assert elapsed < 1
+
+    def test_a_sign_in_that_outlasts_its_deadline_is_a_502(self, client, idp, monkeypatch):
+        release = threading.Event()
+        monkeypatch.setattr(control_plane, "SSO_DEADLINE_SECONDS", 0.2)
+        monkeypatch.setattr(
+            control_plane,
+            "oidc_client",
+            OidcClient(_settings(), http=httpx.Client(transport=httpx.MockTransport(lambda r: release.wait(10) and httpx.Response(503)))),
+        )
+        try:
+            started = time.perf_counter()
+            response = client.get("/auth/login")
+            elapsed = time.perf_counter() - started
+        finally:
+            release.set()
+
+        assert response.status_code == 502
+        assert elapsed < 2
 
 
 class TestFloodLimits:

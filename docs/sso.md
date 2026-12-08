@@ -68,7 +68,7 @@ The name in the audit log is `oidc:<name claim>` when the claim is already made 
 - **Behind a proxy or ingress** terminate TLS in front of Aegis and set `AEGIS_ALLOWED_HOSTS` to the public host name. The cookies are `Secure`, so the browser must reach Aegis over https. Chrome and Firefox also accept them on `http://localhost` for development; Safari does not.
 - **Rate limits.** Sessions share the per-address request budget described in [Configuration](configuration.md#http-hardening); named principal tokens still have their own.
 - **The sign-in link** in Settings appears only after a request is refused with `401` by a control plane that has single sign-on configured (it sends `X-Aegis-SSO: /auth/login`); without it the control room looks exactly as before.
-- **If the IdP is down**, `/auth/login` answers `502`; existing sessions and every API token keep working.
+- **If the IdP is down or hangs**, `/auth/login` answers `502` (a failed discovery is not retried for 30 seconds, and a sign-in waits at most 15 seconds); the IdP calls run on their own small thread pool, so existing sessions and every API token keep answering at normal speed.
 - **Flood limits.** Each client address may have 8 sign-ins waiting at the IdP (a new one past that drops its own oldest), and 1024 can wait in all; beyond that `/auth/login` answers `503` until some finish or expire (10 minutes). One person keeps at most 5 live sessions: signing in again past that ends their oldest.
 
 ## Routes

@@ -42,8 +42,10 @@ LOGIN_HINT_HEADER = "X-Aegis-SSO"
 ALGORITHMS = frozenset({"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"})
 REQUIRED_CLAIMS = ("exp", "iat", "iss", "aud", "sub")
 CLOCK_SKEW_SECONDS = 60
-HTTP_TIMEOUT_SECONDS = 10
+HTTP_TIMEOUT_SECONDS = 5
 DISCOVERY_TTL_SECONDS = 3600
+# After a failed discovery the IdP is left alone this long, so an outage is not hammered.
+DISCOVERY_RETRY_SECONDS = 30
 JWKS_TTL_SECONDS = 3600
 # A token naming an unknown key id refetches the JWKS (a key rotation), at most this often,
 # so a stream of forged key ids cannot turn into a stream of requests to the IdP.
@@ -144,6 +146,7 @@ class OidcClient:
         self._sessions: dict[str, OidcSession] = {}
         self._provider: _Provider | None = None
         self._provider_at = 0.0
+        self._discovery_failure: tuple[float, str] | None = None
         self._jwks: jwt.PyJWKSet | None = None
         self._jwks_at = 0.0
 
@@ -288,6 +291,19 @@ class OidcClient:
         with self._lock:
             if self._provider is not None and now - self._provider_at < DISCOVERY_TTL_SECONDS:
                 return self._provider
+            if self._discovery_failure is not None and now < self._discovery_failure[0]:
+                raise OidcError(self._discovery_failure[1])
+        try:
+            provider = self._fetch_provider()
+        except OidcError as exc:
+            with self._lock:
+                self._discovery_failure = (now + DISCOVERY_RETRY_SECONDS, str(exc))
+            raise
+        with self._lock:
+            self._provider, self._provider_at, self._discovery_failure = provider, now, None
+        return provider
+
+    def _fetch_provider(self) -> _Provider:
         url = f"{self.issuer.rstrip('/')}/.well-known/openid-configuration"
         try:
             response = self._http.get(url, headers={"Accept": "application/json"})
@@ -306,10 +322,7 @@ class OidcClient:
         algorithms = ALGORITHMS & set(advertised) if isinstance(advertised, list) else {"RS256"}
         if not algorithms:
             raise OidcError("the IdP signs ID tokens with no supported algorithm")
-        provider = _Provider(algorithms=frozenset(algorithms), **endpoints)
-        with self._lock:
-            self._provider, self._provider_at = provider, now
-        return provider
+        return _Provider(algorithms=frozenset(algorithms), **endpoints)
 
     # ─── Sessions ─────────────────────────────────────────────────────────────
 
