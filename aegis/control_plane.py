@@ -144,6 +144,9 @@ _audit_principal: ContextVar[str | None] = ContextVar("audit_principal", default
 # How the current request authenticated ("token", "oidc" or "shared_key"), so an audit entry that
 # names an approver can say whether that name was proven by the credential.
 _audit_source: ContextVar[str | None] = ContextVar("audit_source", default=None)
+# The IdP subject behind a single sign-on session: a display name can be shared or changed, the
+# subject cannot.
+_audit_subject: ContextVar[str | None] = ContextVar("audit_subject", default=None)
 
 
 async def _bind_audit_origin(request: Request) -> None:
@@ -166,6 +169,9 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     principal = _audit_principal.get()
     if principal is not None and "principal" not in detail:
         detail = {**detail, "principal": principal}
+    subject = _audit_subject.get()
+    if subject is not None and "sub" not in detail:
+        detail = {**detail, "sub": subject}
     if "approver" in detail and "actor_verified" not in detail:
         detail = {**detail, "actor_verified": _audit_source.get() in VERIFIED_SOURCES}
     try:
@@ -286,6 +292,8 @@ async def verify_api_key(request: Request) -> None:
         request.state.principal = principal
         _audit_principal.set(principal.name)
         _audit_source.set(principal.source)
+        session: OidcSession | None = getattr(request.state, "oidc_session", None)
+        _audit_subject.set(session.subject if session else None)
         return
     if token is not None:
         _auth_failures.record_failure(client)
@@ -397,6 +405,12 @@ def require(permission: Permission) -> Callable[[Request], Principal | None]:
         return principal
 
     return dependency
+
+
+def _subject(http_request: Request) -> dict[str, str]:
+    """The IdP subject of a single sign-on caller, for the records that name an approver."""
+    session: OidcSession | None = getattr(http_request.state, "oidc_session", None)
+    return {"sub": session.subject} if session else {}
 
 
 def _actor(http_request: Request, requested: str) -> tuple[str, bool]:
@@ -882,6 +896,7 @@ def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, 
         approval = {
             "approver": approver,
             "actor_verified": verified,
+            **_subject(http_request),
             "approved_at": utc_now(),
             "recommendation": rec,
         }
@@ -968,6 +983,7 @@ def approve(
     approval = {
         "approver": approver,
         "actor_verified": verified,
+        **_subject(http_request),
         "approved_at": utc_now(),
         "recommendation": recommendation,
     }
@@ -1008,6 +1024,7 @@ def resolve_incident(
     resolution = {
         "approver": approver,
         "actor_verified": verified,
+        **_subject(http_request),
         "note": request.note,
         "resolved_at": resolved_at,
         "previous_status": previous,

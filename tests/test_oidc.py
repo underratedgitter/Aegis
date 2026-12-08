@@ -143,6 +143,10 @@ def _sign_in(client, idp, *, key=None, **overrides) -> httpx.Response:
     return client.get("/auth/callback", params={"code": "auth-code", "state": query["state"]})
 
 
+def _tag(subject: str) -> str:
+    return hashlib.sha256(subject.encode()).hexdigest()[:8]
+
+
 def _csrf(client) -> dict[str, str]:
     return {"X-CSRF-Token": client.get("/api/me").json()["csrf_token"]}
 
@@ -333,7 +337,7 @@ class TestCallback:
     def test_a_user_name_is_reduced_to_safe_characters(self, client, idp):
         _sign_in(client, idp, preferred_username="eve\nforged: admin")
 
-        assert client.get("/api/me").json()["name"] == "oidc:eve_forged_ admin"
+        assert client.get("/api/me").json()["name"] == f"oidc:eve_forged_ admin~{_tag('user-1')}"
 
     def test_the_name_claim_is_configurable(self, client, idp, monkeypatch):
         settings = _settings(oidc_name_claim="email")
@@ -344,10 +348,41 @@ class TestCallback:
 
         assert client.get("/api/me").json()["name"] == "oidc:alice.smith@example.com"
 
-    def test_the_name_falls_back_to_the_subject(self, client, idp):
+    def test_the_name_falls_back_to_the_subject_with_its_hash(self, client, idp):
         _sign_in(client, idp, preferred_username=None)
 
-        assert client.get("/api/me").json()["name"] == "oidc:user-1"
+        assert client.get("/api/me").json()["name"] == f"oidc:user-1~{_tag('user-1')}"
+
+    def test_a_cleaned_name_carries_a_hash_of_the_subject(self, client, idp):
+        _sign_in(client, idp, preferred_username="a$b")
+
+        assert client.get("/api/me").json()["name"] == f"oidc:a_b~{_tag('user-1')}"
+
+    def test_a_cleaned_name_cannot_equal_another_accounts_name(self, client, idp):
+        _sign_in(client, idp, sub="user-1", preferred_username="a$b")
+        cleaned = client.get("/api/me").json()["name"]
+        other = TestClient(app, base_url="https://testserver", follow_redirects=False)
+        _sign_in(other, idp, sub="user-2", preferred_username="a_b")
+        plain = other.get("/api/me").json()["name"]
+        forger = TestClient(app, base_url="https://testserver", follow_redirects=False)
+        _sign_in(forger, idp, sub="user-3", preferred_username=cleaned.removeprefix("oidc:"))
+        forged = forger.get("/api/me").json()["name"]
+
+        assert plain == "oidc:a_b"
+        assert len({cleaned, plain, forged}) == 3
+
+    def test_a_long_name_is_cut_to_fit_with_its_hash(self, client, idp):
+        _sign_in(client, idp, preferred_username="x" * 200)
+
+        name = client.get("/api/me").json()["name"]
+
+        assert len(name) == 80
+        assert name.endswith(f"~{_tag('user-1')}")
+
+    def test_a_clean_name_is_left_alone(self, client, idp):
+        _sign_in(client, idp, preferred_username="alice.smith@example.com")
+
+        assert client.get("/api/me").json()["name"] == "oidc:alice.smith@example.com"
 
     def test_a_sign_in_is_audited_with_the_subject_and_never_the_tokens(self, client, idp):
         _sign_in(client, idp)
@@ -513,6 +548,28 @@ class TestSessionAuthentication:
         assert entry["approver"] == "oidc:alice@example.com"
         assert entry["actor_verified"] is True
         assert entry["principal"] == "oidc:alice@example.com"
+        assert entry["sub"] == "user-1"
+        assert approval["sub"] == "user-1"
+
+    def test_the_subject_is_recorded_on_a_resolution_and_a_batch_approval(self, client, idp):
+        _sign_in(client, idp, groups=["sre"])
+        _pending("inc-sso-sub-resolve")
+
+        resolved = client.post(
+            "/api/incidents/inc-sso-sub-resolve/resolve",
+            json={"approver": "someone", "note": "done"},
+            headers=_csrf(client),
+        )
+        _pending("inc-sso-sub-batch")
+        batch = client.post("/api/incidents/batch/approve", json={"approver": "someone"}, headers=_csrf(client))
+
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["data"]["resolution"]["sub"] == "user-1"
+        assert batch.status_code == 200, batch.text
+        approval = client.get("/api/incidents/inc-sso-sub-batch").json()["data"]["approval"]
+        assert approval["sub"] == "user-1"
+        [entry] = _audit(client, "batch_approve")
+        assert entry["sub"] == "user-1"
 
     def test_the_role_limits_what_a_session_may_do(self, client, idp):
         _sign_in(client, idp, groups=["oncall"])

@@ -53,6 +53,7 @@ MAX_PENDING_LOGINS = 1024
 MAX_SESSIONS = 4096
 _UNSAFE_NAME_CHARACTERS = re.compile(r"[^A-Za-z0-9 ._@+-]")
 MAX_NAME_CHARS = 80 - len(NAME_PREFIX)
+NAME_TAG_CHARS = 8
 
 
 class OidcError(Exception):
@@ -102,6 +103,10 @@ def role_for_groups(groups: object, mapping: dict[str, Role], default: Role | No
     order = list(Role)
     granted = [mapping[group] for group in groups if isinstance(group, str) and group in mapping]
     return max(granted, key=order.index, default=default)
+
+
+def _clean_name(value: str) -> str:
+    return _UNSAFE_NAME_CHARACTERS.sub("_", value).strip(" ._+-")
 
 
 def _pkce_challenge(verifier: str) -> str:
@@ -313,13 +318,21 @@ class OidcClient:
         return session
 
     def _display_name(self, claims: dict[str, Any]) -> str:
-        """The audit name: the name claim reduced to safe characters, else the subject."""
-        for candidate in (claims.get(self.settings.oidc_name_claim), claims["sub"]):
-            if isinstance(candidate, str):
-                name = _UNSAFE_NAME_CHARACTERS.sub("_", candidate).strip(" ._+-")[:MAX_NAME_CHARS]
-                if name:
-                    return f"{NAME_PREFIX}{name}"
-        return f"{NAME_PREFIX}unknown"
+        """
+        The audit name: the name claim when it is already safe, so a name that is unique at the IdP
+        stays readable. Anything else (cleaned, cut short, or the subject) ends in `~` and a hash
+        of the subject. Cleaning never emits `~`, so no claim can spell another account's suffixed name.
+        """
+        claim = claims.get(self.settings.oidc_name_claim)
+        if isinstance(claim, str) and claim:
+            cleaned = _clean_name(claim)
+            if cleaned == claim and len(claim) <= MAX_NAME_CHARS:
+                return f"{NAME_PREFIX}{claim}"
+        else:
+            cleaned = ""
+        tag = f"~{hashlib.sha256(claims['sub'].encode()).hexdigest()[:NAME_TAG_CHARS]}"
+        base = (cleaned or _clean_name(claims["sub"]) or "unknown")[: MAX_NAME_CHARS - len(tag)]
+        return f"{NAME_PREFIX}{base}{tag}"
 
     def session(self, session_id: str | None) -> OidcSession | None:
         """The live session behind a cookie value, or None; an expired one is forgotten."""

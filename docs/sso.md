@@ -59,7 +59,7 @@ Other providers work the same way: use their issuer URL (the one in their discov
 
 Roles come from the groups in the ID token **at sign-in**; a change at the IdP applies after the user signs in again. A group name must match exactly; a user matching none is refused unless a default role is set. When a user is in several mapped groups the most privileged role wins. Mapping a group to `admin` lets its members manage principals and settings, so keep that group small.
 
-The name in the audit log is `oidc:<name claim>`, reduced to letters, digits and `. _ @ + -`. Use a claim that your IdP sets and users cannot edit. Every sign-in is also audited (`oidc_login`) with the immutable `sub`, so a name can always be traced back to one account. Failed sign-ins are audited as `oidc_login_failed` with a reason that never contains a token.
+The name in the audit log is `oidc:<name claim>` when the claim is already made of letters, digits and `. _ @ + -` and fits in 80 characters. Otherwise (a character replaced or trimmed, the name cut short, or the `sub` used because the claim is missing) it ends in `~` and eight hex digits of a hash of the `sub`, so two accounts cannot end up with the same cleaned name. Use a claim that your IdP keeps unique and users cannot edit: two accounts with the same clean claim still share a name. Every sign-in is audited (`oidc_login`) with the immutable `sub`, and so are the audit entries and approval, batch approval and resolution records made through a session, so a name can always be traced back to one account. Failed sign-ins are audited as `oidc_login_failed` with a reason that never contains a token.
 
 ## Behaviour to know
 
