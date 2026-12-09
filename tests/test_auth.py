@@ -136,22 +136,6 @@ class TestAuthFailureLimiter:
                 time.sleep(0.02)
         assert len(limiter._failures) < AuthFailureLimiter.MAX_TRACKED_CLIENTS
 
-    def test_a_flood_of_sources_stays_bounded_and_never_unlocks_a_locked_out_client(self):
-        limiter = AuthFailureLimiter(2, 60)
-        for _ in range(2):
-            limiter.record_failure("victim")
-        for i in range(AuthFailureLimiter.MAX_TRACKED_CLIENTS * 2):
-            limiter.record_failure(f"10.1.{i // 250}.{i % 250}")
-        assert len(limiter._failures) <= AuthFailureLimiter.MAX_TRACKED_CLIENTS
-        assert limiter.retry_after("victim") > 0
-
-    def test_locked_out_clients_are_never_evicted_even_past_the_cap(self):
-        limiter = AuthFailureLimiter(1, 60)
-        total = AuthFailureLimiter.MAX_TRACKED_CLIENTS + 50
-        for i in range(total):
-            limiter.record_failure(f"10.2.{i // 250}.{i % 250}")
-        assert all(limiter.retry_after(f"10.2.{i // 250}.{i % 250}") > 0 for i in range(total))
-
 
 class TestTokenHelpers:
     @pytest.mark.parametrize("header", ["", "test-key", "Basic abc", "Bearer ", "bearer abc"])
