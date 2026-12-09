@@ -137,6 +137,15 @@ class TestAuthFailureLimiter:
         assert len(limiter._failures) < AuthFailureLimiter.MAX_TRACKED_CLIENTS
 
 
+    def test_many_sources_each_guessing_in_turn_are_still_locked_out(self):
+        limiter = AuthFailureLimiter(3, 60)
+        sources = [f"10.3.{i // 250}.{i % 250}" for i in range(AuthFailureLimiter.MAX_TRACKED_CLIENTS + 10)]
+        for _ in range(3):
+            for source in sources:
+                limiter.record_failure(source)
+        assert all(limiter.retry_after(source) > 0 for source in sources)
+
+
 class TestTokenHelpers:
     @pytest.mark.parametrize("header", ["", "test-key", "Basic abc", "Bearer ", "bearer abc"])
     def test_no_bearer_token_is_presented(self, header):
