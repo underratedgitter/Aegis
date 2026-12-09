@@ -60,6 +60,15 @@ def test_ci_runs_on_every_push_not_just_main():
     assert "pull_request" in triggers
 
 
+def test_every_workflow_declares_its_token_permissions():
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        assert "permissions" in yaml.safe_load(path.read_text()), path.name
+
+
+def test_the_test_workflow_token_is_read_only():
+    assert WORKFLOW["permissions"] == {"contents": "read"}
+
+
 def test_ci_validates_the_compose_file_and_builds_the_image():
     commands = " ".join(
         step.get("run", "") for job in WORKFLOW["jobs"].values() for step in job["steps"]
