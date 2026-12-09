@@ -91,6 +91,8 @@ That is a complete catalog. Signals, liveness checks, dependency correlation, ru
 - **Memory.** An investigation reads finished incidents with the same root cause and says what fixed them last time.
 - **Postmortems for free.** Every resolved incident downloads as a Markdown postmortem with its timeline, evidence, fix and verification.
 - **Notifications.** Signed webhooks, Slack and PagerDuty for opened, resolved and escalated incidents, with per-destination quiet hours. Email and mobile push are not included.
+- **Roles and sign-in.** Named principals with four roles (viewer, responder, approver, admin), and optional OIDC single sign-on that maps IdP groups onto them ([Single sign-on](docs/sso.md)).
+- **Your existing alerts.** An Alertmanager webhook receiver turns the alerts you already run into tracked, notified incidents, with findings only and no automated fix ([API reference](docs/api.md#alertmanager)).
 - **History.** Incidents, events and the audit trail live in SQLite, with MTTR on the overview.
 
 ## Safety built in
@@ -159,7 +161,7 @@ The executor only talks to explicit service admin endpoints from the catalog and
 
 ## Status
 
-Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run against services that implement the Aegis admin API, and the demo uses simulated faults and scaling. Named principals with four roles arrived in 2.3.0, and optional OIDC single sign-on ([docs/sso.md](docs/sso.md)) maps IdP groups onto them, but there is no user account model, and the SQLite store and one control-plane process suit a self-hosted team rather than a multi-tenant service. Fixes still run only against services that implement the Aegis admin API. Changes are listed in the [changelog](CHANGELOG.md).
+Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run only against services that implement the Aegis admin API, and the demo uses simulated faults and scaling. Named principals with four roles arrived in 2.3.0, and optional OIDC single sign-on ([docs/sso.md](docs/sso.md)) maps IdP groups onto them, but there is no user account model, and the SQLite store and one control-plane process suit a self-hosted team rather than a multi-tenant service. Changes are listed in the [changelog](CHANGELOG.md).
 
 ## License
 

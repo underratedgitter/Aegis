@@ -55,6 +55,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--no-deps --no-build-isolation`, so a build downloads nothing unpinned, and
   CI fails when the lock no longer matches `pyproject.toml`.
 
+- The Helm chart gains an optional `ServiceMonitor` (`serviceMonitor.enabled`), an optional
+  `NetworkPolicy` (`networkPolicy.enabled`) and a `secrets.existingMetricsSecret` reference that
+  sets `AEGIS_METRICS_TOKEN` on the pod and authorizes the scrape. `prometheusRule.job` now
+  defaults to the release's Service name instead of `control`. `deploy/k8s/networkpolicy` is the
+  matching optional policy for the Kustomize base. Pods no longer mount a ServiceAccount token
+  (Helm chart and `deploy/k8s/base`).
+- A `helm chart` CI job that runs `helm lint --strict` and `helm template` with every optional
+  piece on, and `tests/test_helm_chart.py` with `AEGIS_REQUIRE_HELM` so a missing `helm` fails
+  instead of skipping.
 - A `browser smoke` CI job that installs Playwright's own Chromium and runs
   `tests/test_browser_smoke.py`; a runner without a browser now fails that job
   instead of letting the smoke test skip.
@@ -134,7 +143,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-
+- `/metrics` no longer answers 400 to a Prometheus that scrapes the pod by IP: it skips the
+  Host-header allowlist (and only that; `AEGIS_METRICS_TOKEN` still applies) while every
+  other route stays checked.
 - Notification delivery runs one queue and worker per destination. A hung webhook no
   longer delays Slack or PagerDuty, and a full queue drops only its own destination's
   events (it used to drop the rest of that event's destinations too). `GET
