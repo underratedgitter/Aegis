@@ -150,13 +150,13 @@ class TestAuditWriteFailure:
         control_plane.logger.addHandler(handler)
         monkeypatch.setattr(control_plane.store, "add_audit", fail)
         try:
-            control_plane._audit("incident_resolve", {"note": "done\nFAKE log line"})
+            control_plane._audit("incident_resolve\nFAKE log line", {"note": "done"})
         finally:
             control_plane.logger.removeHandler(handler)
 
         assert len(messages) == 1
         assert "\n" not in messages[0]
-        assert "done\\nFAKE log line" in messages[0]
+        assert "incident_resolve\\nFAKE log line" in messages[0]
 
 
 class TestEraseAuditIdentity:
