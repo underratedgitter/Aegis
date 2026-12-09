@@ -47,7 +47,8 @@ class AuthFailureLimiter:
     A client that fails ``max_failures`` times within ``window_seconds`` is refused
     until its oldest failure ages out, even when it then presents the right key;
     otherwise an attacker could keep guessing at full speed. State is in memory
-    and per process, and is bounded: idle clients are evicted.
+    and per process, and is bounded: idle clients are evicted, then clients under the limit,
+    but never one that is locked out.
     """
 
     MAX_TRACKED_CLIENTS = 1024
@@ -74,8 +75,26 @@ class AuthFailureLimiter:
             recent.append(now)
             self._failures[client] = recent
             if len(self._failures) > self.MAX_TRACKED_CLIENTS:
-                for name in [k for k in self._failures if not self._recent(k, now)]:
-                    del self._failures[name]
+                self._evict(now)
+
+    def _evict(self, now: float) -> None:
+        """Bring the table back under its cap without ever unlocking a locked-out client.
+
+        Idle clients go first, then clients still under the limit, least recently failed
+        first. A client at the limit is kept even past the cap: dropping it would let an
+        attacker lift a lockout by flooding the table with other sources.
+        """
+        for name in [k for k in self._failures if not self._recent(k, now)]:
+            del self._failures[name]
+        excess = len(self._failures) - self.MAX_TRACKED_CLIENTS
+        if excess <= 0:
+            return
+        unlocked = sorted(
+            (k for k in self._failures if len(self._recent(k, now)) < self.max_failures),
+            key=lambda k: self._failures[k][-1],
+        )
+        for name in unlocked[:excess]:
+            del self._failures[name]
 
     def reset(self) -> None:
         with self._lock:
