@@ -40,7 +40,7 @@ def _duration(start: Any, end: Any) -> str:
             0.0,
             (datetime.fromisoformat(str(end)) - datetime.fromisoformat(str(start))).total_seconds(),
         )
-    except ValueError:
+    except (ValueError, TypeError):  # unparseable, or one end has a timezone and the other not
         return "—"
     if seconds < 60:
         return f"{seconds:.0f}s"
