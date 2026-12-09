@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aegis.catalog import Catalog, CatalogError, demo_catalog, load_catalog
 from aegis.models import RemediationAction
+from aegis.rbac import Role
 
 MAX_PORT = 65535
 # The engine's stop() waits grace + 5 s; with uvicorn's 10 s drain that must fit Compose's 30 s.
@@ -29,6 +30,7 @@ DEFAULT_REMEDIATION_ALLOWED = ",".join(
 # Host headers always accepted: local access, and the Compose service names that Prometheus,
 # the health checks and the services themselves use to reach each other.
 DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "control", "checkout", "inventory")
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 # Loki tenant IDs; | joins several tenants for a federated query.
 _TENANT_PATTERN = re.compile(r"[A-Za-z0-9!_.*'()|-]{1,150}")
@@ -38,6 +40,20 @@ _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def oidc_url_problem(value: str) -> str | None:
+    """Why this is not an https URL (http is allowed on loopback, for local development)."""
+    try:
+        parts = urlsplit(value)
+        parts.port  # noqa: B018 - raises ValueError on a malformed port
+    except ValueError:
+        return "must be a valid https URL"
+    if not parts.hostname or parts.fragment:
+        return "must be an https URL without a fragment"
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
+        return None
+    return "must use https (http is only accepted for localhost)"
 
 
 def _duration_seconds(value: str) -> int:
@@ -260,6 +276,26 @@ class Settings:
     # loopback-only default.
     forwarded_allow_ips: str = _env("AEGIS_FORWARDED_ALLOW_IPS", "")
 
+    # Single sign-on for the control room (OIDC authorization code flow with PKCE). Off until
+    # AEGIS_OIDC_ISSUER is set; API tokens keep working either way.
+    oidc_issuer: str = _env("AEGIS_OIDC_ISSUER", "")
+    oidc_client_id: str = _env("AEGIS_OIDC_CLIENT_ID", "")
+    oidc_client_secret: str = _secret_env("AEGIS_OIDC_CLIENT_SECRET")
+    # The absolute URL of /auth/callback as the browser reaches it, registered with the IdP.
+    oidc_redirect_uri: str = _env("AEGIS_OIDC_REDIRECT_URI", "")
+    oidc_scopes: str = _env("AEGIS_OIDC_SCOPES", "openid profile email")
+    oidc_groups_claim: str = _env("AEGIS_OIDC_GROUPS_CLAIM", "groups")
+    # The claim shown as the user's name in audit entries; it must be unique and set by the IdP.
+    oidc_name_claim: str = _env("AEGIS_OIDC_NAME_CLAIM", "preferred_username")
+    # "group=role,group=role": anyone in no mapped group is refused a session, unless a default
+    # role is set (empty: deny).
+    oidc_role_mapping_raw: str = _env("AEGIS_OIDC_ROLE_MAPPING", "")
+    oidc_default_role_raw: str = _env("AEGIS_OIDC_DEFAULT_ROLE", "")
+    oidc_session_ttl_seconds: int = _env_int("AEGIS_OIDC_SESSION_TTL_SECONDS", 28800)
+    # The token endpoint (which receives the client secret) and the JWKS URI must sit on the
+    # issuer's host or a subdomain of it, unless this is set (Google uses other hosts).
+    oidc_allow_cross_host_endpoints: bool = _env_bool("AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS", False)
+
     # Detection
     detection_cycles: int = _env_int("AEGIS_DETECTION_CYCLES", 2)
     blind_seconds: int = _env_int("AEGIS_BLIND_SECONDS", 300)
@@ -335,6 +371,7 @@ class Settings:
                 "the control plane's admin key"
             )
         problems.extend(self._backend_credential_problems())
+        problems.extend(self._oidc_problems())
         problems.extend(self._pause_window_problems())
         problems.extend(self._forwarded_allow_ips_problems())
         problems.extend(self._notification_timezone_problems())
@@ -447,6 +484,65 @@ class Settings:
             raise SettingsError(
                 "Invalid configuration:\n" + "\n".join(f"  - {item}" for item in problems)
             )
+
+    def _oidc_problems(self) -> list[str]:
+        """Describe what is missing or unsafe once AEGIS_OIDC_ISSUER turns single sign-on on."""
+        if not self.oidc_issuer.strip():
+            return []
+        problems = []
+        for env_name, value in (
+            ("AEGIS_OIDC_ISSUER", self.oidc_issuer),
+            ("AEGIS_OIDC_REDIRECT_URI", self.oidc_redirect_uri),
+        ):
+            if problem := oidc_url_problem(value):
+                problems.append(f"{env_name} {problem}")
+        if not self.oidc_client_id.strip():
+            problems.append("AEGIS_OIDC_CLIENT_ID is required when AEGIS_OIDC_ISSUER is set")
+        if not self.api_key.strip():
+            problems.append("AEGIS_API_KEY is required when AEGIS_OIDC_ISSUER is set")
+        if not isinstance(self.oidc_session_ttl_seconds, int) or self.oidc_session_ttl_seconds <= 0:
+            problems.append(
+                f"AEGIS_OIDC_SESSION_TTL_SECONDS must be a positive integer, got {self.oidc_session_ttl_seconds!r}"
+            )
+        try:
+            self.oidc_role_mapping  # noqa: B018 - raises ValueError on a malformed mapping
+        except ValueError as exc:
+            problems.append(f"AEGIS_OIDC_ROLE_MAPPING {exc}")
+        if not isinstance(self.oidc_allow_cross_host_endpoints, bool):
+            problems.append(
+                "AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS must be true or false, "
+                f"got {self.oidc_allow_cross_host_endpoints!r}"
+            )
+        try:
+            self.oidc_default_role  # noqa: B018 - raises ValueError on an unknown role
+        except ValueError:
+            roles = ", ".join(role.value for role in Role)
+            problems.append(f"AEGIS_OIDC_DEFAULT_ROLE must be empty or one of {roles}, got {self.oidc_default_role_raw!r}")
+        return problems
+
+    @property
+    def oidc_default_role(self) -> Role | None:
+        """The role for a user in no mapped group, or None to refuse them; raises ValueError for an unknown role."""
+        value = self.oidc_default_role_raw.strip()
+        return Role(value) if value else None
+
+    @property
+    def oidc_role_mapping(self) -> dict[str, Role]:
+        """The role each IdP group grants; raises ValueError for an entry that is not group=role."""
+        mapping: dict[str, Role] = {}
+        for entry in self.oidc_role_mapping_raw.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            group, separator, role = (part.strip() for part in entry.partition("="))
+            try:
+                if not group or not separator:
+                    raise ValueError
+                mapping[group] = Role(role)
+            except ValueError:
+                roles = ", ".join(role.value for role in Role)
+                raise ValueError(f"entries must look like group=role with a role of {roles}, got {entry!r}") from None
+        return mapping
 
     def _backend_credential_problems(self) -> list[str]:
         """Credentials become HTTP headers, so they must be well-formed and unambiguous."""

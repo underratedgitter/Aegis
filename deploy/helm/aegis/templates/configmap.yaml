@@ -1,0 +1,36 @@
+{{- $fixed := dict "PROMETHEUS_URL" .Values.prometheusUrl "LOKI_URL" .Values.lokiUrl "AEGIS_DB_PATH" "/data/aegis.db" "AEGIS_LOG_DIR" "/var/log/aegis" "AEGIS_RUNBOOK_DIR" "/app/runbooks" -}}
+{{- $hosts := .Values.allowedHosts -}}
+{{- if .Values.ingress.enabled -}}
+{{- range .Values.ingress.hosts -}}
+{{- $hosts = append $hosts .host -}}
+{{- end -}}
+{{- end -}}
+{{- if $hosts -}}
+{{- $_ := set $fixed "AEGIS_ALLOWED_HOSTS" (join "," $hosts) -}}
+{{- end -}}
+{{- if .Values.catalog.content -}}
+{{- $_ := set $fixed "AEGIS_CATALOG_PATH" "/etc/aegis/catalog/catalog.toml" -}}
+{{- end -}}
+{{- $data := merge $fixed .Values.config -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aegis.fullname" . }}-config
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+data:
+  {{- range $key, $value := $data }}
+  {{ $key }}: {{ $value | toString | quote }}
+  {{- end }}
+{{- if .Values.catalog.content }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aegis.fullname" . }}-catalog
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+data:
+  catalog.toml: |
+    {{- .Values.catalog.content | nindent 4 }}
+{{- end }}

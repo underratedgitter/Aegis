@@ -29,6 +29,7 @@ dependencies = [
   "prometheus-client>=0.26,<1",
   "pydantic>=2.14.4,<3",
   "openai>=3.65.0,<4",
+  "pyjwt[crypto]>=2.10,<3",
 ]
 
 [project.scripts]

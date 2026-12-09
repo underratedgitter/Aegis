@@ -1,0 +1,151 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aegis.fullname" . }}
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+spec:
+  # The incident engine and the SQLite writer live in this process. Two replicas would
+  # both evaluate and write; keep one and replace it rather than rolling a second.
+  # This is not a value on purpose.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" . "component" "control") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aegis.labels" . | nindent 8 }}
+        app.kubernetes.io/component: control
+      annotations:
+        # A changed ConfigMap restarts the pod; the environment is only read at startup.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # hostPath-based provisioners (local-path, kind) do not apply fsGroup, so the
+        # claim can arrive root-owned and SQLite cannot create the database.
+        - name: fix-data-ownership
+          image: {{ include "aegis.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["chown", "-R", "10001:10001", "/data"]
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: control
+          image: {{ include "aegis.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: PORT
+              value: "8000"
+          envFrom:
+            - configMapRef:
+                name: {{ include "aegis.fullname" . }}-config
+            {{- with .Values.secrets.existingSecret }}
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
+            # AEGIS_SERVICE_KEY, sent to the services' admin APIs; must differ from AEGIS_API_KEY.
+            {{- with .Values.secrets.existingServiceSecret }}
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
+            {{- range .Values.secrets.extra }}
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
+          # kubelet HTTP probes run from the node and would send the pod IP as the
+          # Host header, which Aegis rejects. Exec probes run inside the container,
+          # so they can use loopback, which is in the default allowed hosts.
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/readyz').raise_for_status()"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import httpx; httpx.get('http://127.0.0.1:8000/healthz').raise_for_status()"
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: logs
+              mountPath: /var/log/aegis
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.catalog.content }}
+            - name: catalog
+              mountPath: /etc/aegis/catalog
+              readOnly: true
+            {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "aegis.fullname" . }}-data
+        - name: logs
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.catalog.content }}
+        - name: catalog
+          configMap:
+            name: {{ include "aegis.fullname" . }}-catalog
+        {{- end }}

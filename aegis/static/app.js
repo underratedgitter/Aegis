@@ -260,6 +260,8 @@ class ApiError extends Error {
 function authHeaders(headers = {}) {
   const key = getApiKey();
   if (key) headers.Authorization = `Bearer ${key}`;
+  // A single sign-on session is a cookie, so writes must also echo its CSRF token.
+  if (state.session?.csrf_token) headers["X-CSRF-Token"] = state.session.csrf_token;
   return headers;
 }
 
@@ -293,6 +295,8 @@ async function getJson(url, options) {
       storageSet("aegis-api-key", "");
       updateKeyChip();
     }
+    // Only a control plane with single sign-on configured says so; otherwise the link stays hidden.
+    if (response.headers.get("X-Aegis-SSO")) $("sso-login").hidden = false;
     throw new ApiError("API key required. Add the AEGIS_API_KEY in Settings.", 401);
   }
   if (response.status === 429) {
@@ -1456,6 +1460,7 @@ async function setPrincipalDisabled(id, disabled) {
 
 function renderSettings() {
   setText("session-role", roleText());
+  $("sign-out").hidden = state.session?.source !== "oidc";
   setDisabled("run-once", state.busy !== null);
   // A detection cycle is an engine action, so only a role that may run engines sees it.
   $("run-once").hidden = !can("engine:run");
@@ -1581,6 +1586,18 @@ function saveSettings(event) {
   syncSettingsForm();
   if (stored) toast("Settings saved for this tab.");
   else toast("Could not store settings in this browser.", "error");
+  refresh();
+}
+
+async function signOut() {
+  try {
+    await post("/auth/logout");
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+  state.session = null;
+  toast("Signed out.");
   refresh();
 }
 
@@ -1793,6 +1810,7 @@ const ACTIONS = {
   "disable-principal": ({id}) => setPrincipalDisabled(Number(id), true),
   "enable-principal": ({id}) => setPrincipalDisabled(Number(id), false),
   "clear-key": () => clearKey(),
+  "sign-out": () => signOut(),
   "prompt-key": async () => {
     if (await askForKey("The control plane requires an API key for this view.")) refresh();
   },

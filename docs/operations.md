@@ -228,6 +228,31 @@ drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real ser
 Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
 DaemonSet, so Loki receives the JSONL access and fault logs.
 
+### Helm chart
+
+[`deploy/helm/aegis`](../deploy/helm/aegis) deploys the same control plane as the Kustomize base, without the
+demo services, from `values.yaml`: the Deployment (fixed at one replica with `Recreate`, for the reason
+above, so there is no replica value), Service, ConfigMap, data claim, the nightly backup CronJob with its
+own claim, an optional Ingress and an optional PrometheusRule carrying the alerts from
+`deploy/k8s/monitoring`. The chart never creates Secrets: create `aegis-secrets` and
+`aegis-service-secrets` as in the commands above and name them in `secrets.existingSecret` and
+`secrets.existingServiceSecret`.
+
+```bash
+kubectl create namespace aegis   # then create the two Secrets in it, as above
+helm install aegis deploy/helm/aegis --namespace aegis \
+  --set ingress.enabled=true --set 'ingress.hosts[0].host=aegis.example.com' \
+  --set prometheusUrl=http://prometheus.monitoring.svc.cluster.local:9090 \
+  --set lokiUrl=http://loki.monitoring.svc.cluster.local:3100
+```
+
+Ingress hosts are added to `AEGIS_ALLOWED_HOSTS` for you; any other `AEGIS_*` setting goes under
+`config` (see [Configuration](configuration.md)), and `catalog.content` mounts a
+[service catalog](catalog.md). The image defaults to the chart's `appVersion`, which
+`tests/test_helm_chart.py` keeps equal to the package version. Set `prometheusRule.enabled=true` only where the
+PrometheusRule CRD exists. Check a change with `helm lint --strict deploy/helm/aegis` and `helm template`;
+the test suite does both when `helm` is installed.
+
 ### Monitoring
 
 With kube-prometheus-stack installed, `kubectl apply -k deploy/k8s/monitoring` adds a

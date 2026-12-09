@@ -8,6 +8,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A Helm chart at `deploy/helm/aegis` for the control plane (Deployment fixed at one replica,
+  Service, ConfigMap, data claim, backup CronJob with its own claim, optional Ingress and
+  PrometheusRule). It references the existing `aegis-secrets` and `aegis-service-secrets`
+  Secrets instead of creating any, and everything optional is off by default. See
+  `docs/operations.md`.
+- Optional OIDC single sign-on for the control room (`AEGIS_OIDC_ISSUER` and the other
+  `AEGIS_OIDC_*` settings; off by default, nothing changes without them). Authorization
+  code flow with PKCE and issuer discovery; ID tokens are checked for signature, issuer,
+  audience, expiry and nonce; IdP groups map to roles (a user in no mapped group is refused unless `AEGIS_OIDC_DEFAULT_ROLE` is set); the session cookie
+  is `HttpOnly`, `Secure`, `SameSite=Lax`, writes need an `X-CSRF-Token`, and approvals
+  made through it are recorded with `actor_verified: true`. The token and JWKS endpoints must be on
+  the issuer's host unless `AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS` is set (Google needs it).
+  API tokens keep working. Adds the
+  `pyjwt[crypto]` dependency. See `docs/sso.md`.
 
 - `POST /api/v1/alertmanager`: an Alertmanager webhook receiver. Firing alerts open or
   refresh one incident per `alertname` and service, resolved alerts close it, and

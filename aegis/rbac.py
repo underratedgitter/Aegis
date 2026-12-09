@@ -62,9 +62,14 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
 }
 
 
+# Credentials that identify one person, so the name they act under is proven rather than typed:
+# a named principal's token, or a single sign-on session (the shared key can be anyone).
+VERIFIED_SOURCES = frozenset({"token", "oidc"})
+
+
 @dataclass(frozen=True)
 class Principal:
-    """An authenticated caller; ``source`` distinguishes a named token from the shared key."""
+    """An authenticated caller; ``source`` is a named token, a single sign-on session or the shared key."""
 
     name: str
     role: Role
