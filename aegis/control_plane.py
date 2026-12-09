@@ -901,6 +901,8 @@ def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, 
     pending = [i for i in store.active_incidents() if i["status"] == "recommendation_pending"]
     approved = []
     for inc in pending:
+        if no_remediation_reason(inc, settings.catalog):
+            continue
         rec = inc["data"].get("recommendation") or {}
         try:
             remediation.ensure_permitted(rec)
