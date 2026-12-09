@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aegis-backups
+spec:
+  resources:
+    requests:
+      # Room for BACKUP_RETENTION_DAYS full copies of the 2Gi data claim at its worst.
+      storage: 10Gi

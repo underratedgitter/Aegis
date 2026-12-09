@@ -21,6 +21,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
+from starlette.concurrency import run_in_threadpool
 
 from aegis import __version__
 from aegis.agent import LLM_BREAKER_COOLDOWN_SECONDS, LLM_BREAKER_FAILURES, AgentInvestigator
@@ -172,15 +173,32 @@ RATE_LIMIT_EXEMPT_PREFIX = "/static/"
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
+def _rate_limit_key(principal: Principal | None, client_ip: str) -> str:
+    """
+    Whose budget a request spends.
+
+    A named principal has one budget wherever it connects from, so people behind one NAT
+    or proxy address, and one person with several tabs, do not trip each other. The shared
+    key is one credential for any number of people, so it stays per address; so does
+    everything unauthenticated or failing authentication, which keeps guessed tokens on
+    the address budget instead of giving each guess a fresh one.
+    """
+    if principal is None:
+        return client_ip
+    if principal.source == "token":
+        return f"principal:{principal.id}"
+    return f"{principal.source}:{client_ip}"
+
+
 def _check_rate_limit(client_ip: str, mutation: bool = False) -> None:
     """
     Allow at most RATE_LIMIT_MAX_REQUESTS reads or RATE_LIMIT_MUTATION_MAX_REQUESTS
-    mutations per client per window.
+    mutations per client per window; `client_ip` is the key from `_rate_limit_key`.
 
     Reads and mutations have separate budgets, so a few tabs polling the API cannot
     lock an operator out of Approve and Execute. Buckets that fall empty are dropped
-    so a long-running control plane does not accumulate one list per source address
-    it has ever seen. The window is measured on the monotonic clock: a wall-clock
+    so a long-running control plane does not accumulate one list per client it has
+    ever seen. The window is measured on the monotonic clock: a wall-clock
     step must not unlock or lock out clients.
     """
     limit = RATE_LIMIT_MUTATION_MAX_REQUESTS if mutation else RATE_LIMIT_MAX_REQUESTS
@@ -241,7 +259,7 @@ async def verify_api_key(request: Request) -> None:
             headers={"Retry-After": str(retry_after)},
         )
     token = presented_token(request.headers.get("Authorization", ""))
-    principal = _principal_for_token(token) if token is not None else None
+    principal = await _token_principal(request, token)
     if principal is not None:
         request.state.principal = principal
         _audit_principal.set(principal.name)
@@ -250,6 +268,22 @@ async def verify_api_key(request: Request) -> None:
     if token is not None:
         _auth_failures.record_failure(client)
     raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+async def _token_principal(request: Request, token: str | None) -> Principal | None:
+    """
+    The principal behind the presented token, looked up once per request.
+
+    The rate-limit middleware resolves it first, to key the budget on who is calling; this
+    reuses that answer. The lookup takes the store lock, so it runs off the event loop: a
+    slow or busy database must delay this request, not every request.
+    """
+    if token is None:
+        return None
+    if not hasattr(request.state, "token_principal"):
+        request.state.token_principal = await run_in_threadpool(_principal_for_token, token)
+    principal: Principal | None = request.state.token_principal
+    return principal
 
 
 def _principal_for_token(token: str) -> Principal | None:
@@ -393,6 +427,20 @@ app.mount("/static", StaticFiles(directory=static_dir), name="static")
 app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
 
 
+async def _caller_for_rate_limit(request: Request, client_ip: str) -> Principal | None:
+    """
+    The authenticated principal to bill, or None to bill the address.
+
+    A client in the failed-key lockout is not looked up: `verify_api_key` refuses it
+    with 429 before touching the database, and so does this.
+    """
+    if not API_KEY or _auth_failures.retry_after(client_ip):
+        return None
+    return await _token_principal(
+        request, presented_token(request.headers.get("Authorization", ""))
+    )
+
+
 def _rate_limit_exempt(path: str) -> bool:
     return path in RATE_LIMIT_EXEMPT_PATHS or path.startswith(RATE_LIMIT_EXEMPT_PREFIX)
 
@@ -406,7 +454,10 @@ async def request_middleware(
     client_ip = request.client.host if request.client else "unknown"
     try:
         if not _rate_limit_exempt(request.url.path):
-            _check_rate_limit(client_ip, mutation=request.method not in READ_METHODS)
+            principal = await _caller_for_rate_limit(request, client_ip)
+            _check_rate_limit(
+                _rate_limit_key(principal, client_ip), mutation=request.method not in READ_METHODS
+            )
     except HTTPException as exc:
         # Middleware runs outside FastAPI's exception handlers, so a raised
         # HTTPException here surfaced as a 500 instead of the intended 429.
@@ -456,7 +507,18 @@ def index() -> FileResponse:
 
 
 @app.get("/healthz", response_model=HealthResponse)
-def healthz() -> HealthResponse:
+async def healthz() -> HealthResponse | JSONResponse:
+    """
+    Liveness: 503 only when the engine is wedged, so the orchestrator restarts it.
+
+    Async so it needs no thread-pool slot, and it touches neither the database nor the
+    backends: a telemetry outage must not restart a healthy process.
+    """
+    if (reason := engine.wedged()) is not None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "service": "aegis-control-plane", "reason": reason},
+        )
     return HealthResponse(status="ok", service="aegis-control-plane")
 
 
@@ -466,6 +528,7 @@ def readyz() -> ReadyResponse | JSONResponse:
     Readiness: 503 if the database is broken or the engine is stopped or stalled.
 
     A failing engine with a fresh heartbeat, and Prometheus/Loki outages, only degrade it.
+    It makes no outbound calls: backend health is the circuit breakers' last verdict.
     """
     engine_status = engine.status()
     checks: dict[str, str] = {"database": "ok", "engine": engine_status.state}
@@ -476,8 +539,10 @@ def readyz() -> ReadyResponse | JSONResponse:
     except sqlite3.Error:
         logger.exception("readiness: database check failed")
         checks["database"] = "error"
-    checks["prometheus"] = "ok" if _prometheus_status().available else "unavailable"
-    checks["loki"] = "ok" if telemetry.loki_status().available else "unavailable"
+    # Cached state only: a probe that queried the backends would outlast the kubelet's
+    # timeout exactly when they hang. The breakers record what the engine and API saw.
+    checks["prometheus"] = _breaker_check(telemetry.prometheus_breaker)
+    checks["loki"] = _breaker_check(telemetry.loki_breaker)
     if checks["database"] != "ok" or engine_status.state in {"stopped", "stalled"}:
         status = "unavailable"
     elif "unavailable" in checks.values() or engine_status.state == "degraded":
@@ -488,6 +553,10 @@ def readyz() -> ReadyResponse | JSONResponse:
     if status == "unavailable":
         return JSONResponse(status_code=503, content=body.model_dump())
     return body
+
+
+def _breaker_check(breaker: CircuitBreaker) -> str:
+    return "ok" if breaker.snapshot().state == "closed" else "unavailable"
 
 
 @app.get("/api/engine/status", response_model=EngineStatus, dependencies=READ)
@@ -646,8 +715,35 @@ def prometheus_metrics() -> Response:
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
+# The overview polls Prometheus, Loki and every service's admin API as well as the
+# database, and every open dashboard asks for it each poll interval. One answer is
+# shared for a poll interval, and dropped as soon as anything is written to the store.
+_overview_cache: dict[str, tuple[float, int, OverviewResponse]] = {}
+_overview_lock = threading.Lock()
+
+
 @app.get("/api/overview", response_model=OverviewResponse, dependencies=READ)
 def overview() -> OverviewResponse:
+    # One caller computes while the rest wait for its answer, instead of all of them
+    # querying the backends at once.
+    with _overview_lock:
+        # Read before building, so a write that lands during the build invalidates the answer.
+        changes = store.change_count
+        cached = _overview_cache.get("overview")
+        if (
+            cached
+            and cached[1] == changes
+            and time.monotonic() - cached[0] < settings.poll_seconds
+        ):
+            return cached[2]
+        fresh = _build_overview()
+        # Stamped after the build: a slow backend must not hand back an answer that is
+        # already a poll interval old, which would make every waiting caller rebuild it.
+        _overview_cache["overview"] = (time.monotonic(), changes, fresh)
+        return fresh
+
+
+def _build_overview() -> OverviewResponse:
     recent, _ = store.query_incidents(limit=12)
     counts = store.incident_status_counts()
     total = sum(counts.values())

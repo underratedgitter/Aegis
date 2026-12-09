@@ -59,6 +59,48 @@ def version(path):
         db.close()
 
 
+def database_at_version(path, level):
+    """A database exactly as release `level` left it: that many migrations applied, then data."""
+    db = sqlite3.connect(path)
+    for statements in MIGRATIONS[:level]:
+        for statement in statements:
+            db.execute(statement)
+    db.execute(f"PRAGMA user_version = {level}")
+    rows = [
+        ("inc-1", "resolved", "service:a", '{"investigation": {"hypothesis": "h"}}'),
+        ("inc-2", "open", "service:a", '{"evidence": []}'),
+        ("inc-3", "open", "service:b", '{"investigation": {"hypothesis": "g"}}'),
+    ]
+    for incident_id, status, root, data in rows:
+        db.execute(
+            "INSERT INTO incidents(id,title,severity,status,root_cause_key,first_seen,last_seen,"
+            "data_json) VALUES(?,?,?,?,?,'t0','t1',?)",
+            (incident_id, "T", "high", status, root, data),
+        )
+    db.commit()
+    db.close()
+
+
+def test_a_version_7_database_gains_the_scale_indexes_and_keeps_its_rows(tmp_path):
+    path = str(tmp_path / "aegis.db")
+    database_at_version(path, 7)
+
+    store = Store(path)
+    try:
+        names = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert {"incidents_root_cause_idx", "incidents_investigated_idx"} <= names
+        assert version(path) == len(MIGRATIONS) == 8
+        # The partial index was built over the rows that already existed.
+        assert store.investigated_count() == 2
+        assert store.find_active_by_root("service:a")["id"] == "inc-2"
+        plan = " ".join(
+            row[3] for row in store.db.execute("EXPLAIN QUERY PLAN " + storage._INVESTIGATED_COUNT_SQL)
+        )
+        assert "incidents_investigated_idx" in plan
+    finally:
+        store.close()
+
+
 def test_a_fresh_database_is_created_at_the_latest_version(tmp_path):
     path = str(tmp_path / "aegis.db")
     Store(path).close()

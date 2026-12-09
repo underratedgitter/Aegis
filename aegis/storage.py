@@ -22,6 +22,16 @@ SIGNAL_LOOKBACK = 200
 # Delivery history is for the Settings view, not an audit trail; keep it small.
 NOTIFICATION_HISTORY_LIMIT = 200
 
+# Incidents the agent has investigated. The same text appears in the partial index of
+# migration 8 and in the count below: SQLite only uses the index for a matching expression.
+_INVESTIGATED = "json_type(data_json, '$.investigation') IS NOT NULL"
+_INVESTIGATED_COUNT_SQL = f"SELECT COUNT(*) FROM incidents WHERE {_INVESTIGATED}"
+_FIND_ACTIVE_BY_ROOT_SQL = (
+    "SELECT * FROM incidents WHERE root_cause_key = ? "
+    "AND status NOT IN ('resolved', 'closed') "
+    "ORDER BY last_seen DESC LIMIT 1"
+)
+
 # Ordered schema migrations. Entry N takes the database from user_version N-1 to N and holds
 # single SQL statements; each entry is applied in one transaction. Never edit a released
 # entry: append a new one.
@@ -115,6 +125,14 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
           disabled INTEGER NOT NULL DEFAULT 0
         )""",
     ),
+    # 8: the engine looks an incident up by root cause on every signal, and the overview
+    # counts investigated incidents. Without these each is a full scan that parses every
+    # row's JSON under the store lock. The partial index holds only investigated rows and
+    # is maintained by SQLite on every write path, so there is no counter to keep in sync.
+    (
+        "CREATE INDEX incidents_root_cause_idx ON incidents(root_cause_key, last_seen)",
+        f"CREATE INDEX incidents_investigated_idx ON incidents(id) WHERE {_INVESTIGATED}",
+    ),
 )
 
 
@@ -182,6 +200,11 @@ class Store:
         self.db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.execute("PRAGMA synchronous = NORMAL")
+
+    @property
+    def change_count(self) -> int:
+        """Rows this connection has inserted, updated or deleted; a cheap "did anything change"."""
+        return int(self.db.total_changes)
 
     def ping(self) -> None:
         """Raise sqlite3.Error if the database cannot be queried."""
@@ -335,12 +358,7 @@ class Store:
     def investigated_count(self) -> int:
         """Number of incidents the agent has investigated."""
         with self.lock:
-            return int(
-                self.db.execute(
-                    "SELECT COUNT(*) FROM incidents "
-                    "WHERE json_type(data_json, '$.investigation') IS NOT NULL"
-                ).fetchone()[0]
-            )
+            return int(self.db.execute(_INVESTIGATED_COUNT_SQL).fetchone()[0])
 
     def get_incident(self, incident_id: str) -> dict[str, Any] | None:
         """Get a single incident by ID."""
@@ -354,12 +372,7 @@ class Store:
     def find_active_by_root(self, root_cause_key: str) -> dict[str, Any] | None:
         """Find the most recent active incident with a given root cause key."""
         with self.lock:
-            row = self.db.execute(
-                "SELECT * FROM incidents WHERE root_cause_key = ? "
-                "AND status NOT IN ('resolved', 'closed') "
-                "ORDER BY last_seen DESC LIMIT 1",
-                (root_cause_key,),
-            ).fetchone()
+            row = self.db.execute(_FIND_ACTIVE_BY_ROOT_SQL, (root_cause_key,)).fetchone()
             return self._row(row)
 
     def similar_incidents(

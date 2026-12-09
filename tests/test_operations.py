@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -145,6 +146,9 @@ class TestControlPlaneReadiness:
         monkeypatch.setattr(type(control_plane.engine), "is_running", True)
         # Signal states left by tests that ran the shared engine against no Prometheus.
         monkeypatch.setattr(control_plane.engine, "_signal_states", {})
+        # Breakers opened by tests that ran the shared telemetry against no backend.
+        control_plane.telemetry.prometheus_breaker.record_success()
+        control_plane.telemetry.loki_breaker.record_success()
         return TestClient(control_plane.app)
 
     def test_ready_when_everything_is_up(self, client):
@@ -156,16 +160,55 @@ class TestControlPlaneReadiness:
             "checks": {"database": "ok", "engine": "ok", "prometheus": "ok", "loki": "ok"},
         }
 
-    def test_degraded_but_ready_when_telemetry_backends_are_down(self, client, monkeypatch):
-        monkeypatch.setattr(
-            control_plane.telemetry, "prometheus_query", lambda q: {"value": None, "error": "down"}
-        )
+    @pytest.fixture
+    def breakers(self):
+        """The shared backend breakers, closed again after a test opens them."""
+        telemetry = control_plane.telemetry
+        yield telemetry
+        telemetry.prometheus_breaker.record_success()
+        telemetry.loki_breaker.record_success()
+
+    def test_degraded_but_ready_when_telemetry_backends_are_down(self, client, breakers):
+        breakers.prometheus_breaker.record_failure("down")
         response = client.get("/readyz")
         assert response.status_code == 200
         body = response.json()
         assert body["status"] == "degraded"
         assert body["checks"]["prometheus"] == "unavailable"
         assert body["checks"]["database"] == "ok"
+
+    def test_degraded_when_loki_is_down(self, client, breakers):
+        breakers.loki_breaker.record_failure("down")
+
+        body = client.get("/readyz").json()
+
+        assert body["status"] == "degraded"
+        assert body["checks"]["loki"] == "unavailable"
+        assert body["checks"]["prometheus"] == "ok"
+
+    def test_hung_backends_neither_delay_nor_receive_a_readiness_probe(self, client, monkeypatch):
+        calls: list[str] = []
+
+        def hang(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            time.sleep(3)
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+
+        monkeypatch.undo()  # the fixture's stubs would hide a live call
+        monkeypatch.setattr(control_plane.engine, "start", lambda: None)
+        monkeypatch.setattr(control_plane.engine, "stop", lambda: None)
+        monkeypatch.setattr(type(control_plane.engine), "is_running", True)
+        monkeypatch.setattr(control_plane.engine, "_signal_states", {})
+        monkeypatch.setattr(
+            control_plane.telemetry, "_client", httpx.Client(transport=httpx.MockTransport(hang))
+        )
+
+        started = time.monotonic()
+        response = client.get("/readyz")
+
+        assert time.monotonic() - started < 1
+        assert response.status_code == 200
+        assert calls == []
 
     def test_unavailable_when_the_database_fails(self, client, monkeypatch):
         def broken() -> None:
@@ -184,6 +227,21 @@ class TestControlPlaneReadiness:
         response = client.get("/readyz")
         assert response.status_code == 503
         assert response.json()["checks"]["engine"] == "stopped"
+
+    def test_liveness_fails_when_the_engine_is_wedged(self, client, monkeypatch):
+        monkeypatch.setattr(control_plane.engine, "wedged", lambda: "no cycle finished for 999s")
+
+        response = client.get("/healthz")
+
+        assert response.status_code == 503
+        assert response.json()["status"] == "unhealthy"
+        assert "no cycle finished for 999s" in response.json()["reason"]
+
+    def test_liveness_survives_a_telemetry_outage(self, client, breakers):
+        breakers.prometheus_breaker.record_failure("down")
+        breakers.loki_breaker.record_failure("down")
+
+        assert client.get("/healthz").status_code == 200
 
     def test_liveness_does_not_touch_the_database(self, client, monkeypatch):
         def broken() -> None:

@@ -25,6 +25,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `docs/onboarding.md`: the rollout order for adopting Aegis on your own
   services (dry run first, a small catalog, one principal per person, a written
   approval policy, notifications, turning fixes on) plus a handover checklist.
+- A `backup` CronJob and `aegis-backups` claim in the Kubernetes base. Every night it runs
+  `python -m aegis.backup_main` into a claim separate from the data volume (the
+  entrypoint's own default, `backups/` beside the database, would share it) and prunes
+  copies older than `BACKUP_RETENTION_DAYS` (14). The production overlay sizes the claim
+  at 10 Gi. `docs/operations.md` gains a restore procedure, and `tests/test_backup_restore.py`
+  backs a database up, restores it over a crashed copy with a stale WAL and reads the rows
+  and principals back.
 
 ### Security
 
@@ -45,12 +52,55 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when the shared `AEGIS_API_KEY` (or the open demo) recorded a typed name. The
   shared key could previously record any name, including a real principal's, with
   nothing to tell it apart from a token-backed approval.
+- **Breaking:** the control plane refuses to start on a non-loopback `AEGIS_HOST` (the
+  default is `0.0.0.0`) while `AEGIS_API_KEY` is unset. It used to start with every
+  `/api` route open and only log a warning, so a bare `docker compose up` or an image
+  run without a Secret exposed incident data and Approve/Execute to the network.
+  **Upgrading:** set `AEGIS_API_KEY` (`make start` generates one; the Kubernetes
+  `aegis-secrets` Secret already carries it), bind `AEGIS_HOST=127.0.0.1`, or set
+  `AEGIS_ALLOW_UNAUTHENTICATED=1` to keep an open demo on purpose. Compose passes the new
+  variable through; the e2e and Kubernetes smoke runs already set a key.
 
 ### Changed
 
 - Audit entries for `principal_create`, `principal_rotate`, `principal_disable`
   and `principal_enable` also name the affected principal and its role, and the
   audit log's action filter offers all four.
+- `/healthz` on the control plane returns 503 when the incident engine is wedged (its
+  loop died, or no cycle finished within `AEGIS_ENGINE_STALE_INTERVALS` x the longer of
+  the poll interval and the backoff cap, plus the cycle timeout), so the Kubernetes
+  liveness probe restarts a stuck process. Failing cycles from a Prometheus or Loki
+  outage do not count: they degrade readiness only.
+- Rate limits are keyed on the authenticated principal instead of the client address, so
+  people behind one NAT or proxy address, and one person with several tabs, no longer
+  share a budget. The shared `AEGIS_API_KEY`, requests with no token and requests with a
+  wrong token stay per address, so guessed tokens cannot get a fresh budget each and the
+  failed-key lockout is unchanged. The default read budget `AEGIS_RATE_LIMIT_MAX` rises
+  from 100 to 600 per window: each control-room tab polls about 60 requests a minute, so
+  two tabs used to exceed 100. Mutations stay at 30. Set `AEGIS_RATE_LIMIT_MAX=100` to
+  keep the old figure.
+
+### Fixed
+
+- The control plane no longer looks up a named principal's token on the event loop.
+  The lookup takes the store lock, so one slow or busy database call used to hold
+  up every request, `/healthz` included. It now runs in the thread pool.
+- `docs/operations.md` pointed at `deploy/k8s/configmap.yaml` and `deploy/k8s/ingress.yaml`;
+  both live under `deploy/k8s/base/`. A test now checks that every manifest path in the
+  guide exists.
+- `/readyz` no longer queries Prometheus and Loki: with both hanging it took about
+  10.8 s against the probe's 5 s timeout. It reports the engine heartbeat and the
+  circuit breakers' last verdict, with no outbound calls (about 20 ms with the same
+  hung backends).
+- The dashboard overview no longer parses every incident's JSON under the global store
+  lock. `investigated_count` read the whole `data_json` column (165 ms at 20,000
+  incidents on the benchmark database; `/api/overview` about 260 ms) and
+  `find_active_by_root`, which the engine runs per signal, was a full table scan (17 ms).
+  Migration 8 adds an index on `(root_cause_key, last_seen)` and a partial index over
+  investigated incidents that SQLite maintains on every write; both lookups now take
+  about 0.3 ms. The overview itself is cached for one poll interval and dropped on any
+  write to the database (about 3 ms for a cached poll). The migration builds the indexes
+  at first start, which takes a moment on a large database.
 
 ## [2.3.0] - 2026-12-08
 

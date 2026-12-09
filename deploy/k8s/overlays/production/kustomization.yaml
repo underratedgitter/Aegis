@@ -10,5 +10,6 @@ resources:
 patches:
   - path: configmap-patch.yaml
   - path: pvc-patch.yaml
+  - path: backup-pvc-patch.yaml
   - path: ingress-patch.yaml
   - path: resources-patch.yaml

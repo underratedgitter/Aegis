@@ -46,8 +46,10 @@ Fault injection, approval, and execution are protected by a shared `AEGIS_API_KE
 `make start` generates one and appends it to `.env`. Paste it into the control room's **API key**
 box before using the action buttons; the key is kept in the browser's session storage. `make start`
 also generates a separate `AEGIS_SERVICE_KEY`, which the control plane sends to the demo services'
-admin routes; the services never receive `AEGIS_API_KEY`. For a plain `docker compose up`, set both
-to different values. Without them, `/api/chaos` and the service admin routes return 503.
+admin routes; the services never receive `AEGIS_API_KEY`. For a plain `docker compose up` (or `make up`), set both
+to different values. Without `AEGIS_API_KEY` the control plane refuses to start, because the container listens on
+`0.0.0.0`; for a throwaway demo with no key, set `AEGIS_ALLOW_UNAUTHENTICATED=1`. Without `AEGIS_SERVICE_KEY`,
+`/api/chaos` and the service admin routes return 503.
 
 The control room is the recommended demo surface. If you want traffic before injecting a fault:
 

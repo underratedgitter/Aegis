@@ -6,7 +6,7 @@
 
 - The image runs as the unprivileged user `aegis` (uid 10001), installs runtime dependencies only, and has a built-in `HEALTHCHECK` on `/healthz`.
 - Compose runs the Aegis containers with a read-only root filesystem (`/tmp` is a tmpfs), all Linux capabilities dropped, `no-new-privileges`, an init process, rotated container logs (10 MB x 3), and `restart: unless-stopped`. Every Aegis module logs JSON (INFO and above, with exception text and the process's service name); the demo services also write `LOG_PATH` as JSONL, rotated at 10 MB with 3 backups. Promtail keeps its read positions on the `promtail-data` volume, so recreating the container does not re-ship old logs to Loki. Checkout waits for a healthy inventory; the control plane waits for healthy checkout, inventory and Prometheus, and for Loki to start (the Loki image is distroless and has no health check; `/readyz` reports it).
-- Compose passes `AEGIS_CORS_ORIGINS`, `AEGIS_ALLOWED_HOSTS`, `AEGIS_AUTH_FAIL_MAX`, `AEGIS_AUTH_FAIL_WINDOW` and `AEGIS_MAX_BODY_BYTES` to all three Aegis containers and `AEGIS_SIGNAL_EVENT_INTERVAL`, `AEGIS_RETENTION_DAYS`, `AEGIS_DETECTION_CYCLES`, `AEGIS_BLIND_SECONDS`, `AEGIS_REOPEN_COOLDOWN_SECONDS`, `AEGIS_CYCLE_TIMEOUT_SECONDS`, `AEGIS_ENGINE_STALE_INTERVALS`, `AEGIS_ENGINE_MAX_BACKOFF_SECONDS` and `AEGIS_SHUTDOWN_GRACE_SECONDS` plus the `AEGIS_REMEDIATION_*` settings to the control plane, as well as `AEGIS_MAX_EVIDENCE`, `AEGIS_RATE_LIMIT_MAX`, `AEGIS_RATE_LIMIT_MUTATION_MAX` and `AEGIS_RATE_LIMIT_WINDOW`, each with the default from `aegis/settings.py`; set them in the shell or `.env`. `tests/test_compose_env.py` derives the expected list from the `Settings` fields, so a new setting without a passthrough fails the suite.
+- Compose passes `AEGIS_ALLOW_UNAUTHENTICATED` (default `false`: the control plane will not start on `0.0.0.0` without `AEGIS_API_KEY`) to the control plane, and `AEGIS_CORS_ORIGINS`, `AEGIS_ALLOWED_HOSTS`, `AEGIS_AUTH_FAIL_MAX`, `AEGIS_AUTH_FAIL_WINDOW` and `AEGIS_MAX_BODY_BYTES` to all three Aegis containers and `AEGIS_SIGNAL_EVENT_INTERVAL`, `AEGIS_RETENTION_DAYS`, `AEGIS_DETECTION_CYCLES`, `AEGIS_BLIND_SECONDS`, `AEGIS_REOPEN_COOLDOWN_SECONDS`, `AEGIS_CYCLE_TIMEOUT_SECONDS`, `AEGIS_ENGINE_STALE_INTERVALS`, `AEGIS_ENGINE_MAX_BACKOFF_SECONDS` and `AEGIS_SHUTDOWN_GRACE_SECONDS` plus the `AEGIS_REMEDIATION_*` settings to the control plane, as well as `AEGIS_MAX_EVIDENCE`, `AEGIS_RATE_LIMIT_MAX`, `AEGIS_RATE_LIMIT_MUTATION_MAX` and `AEGIS_RATE_LIMIT_WINDOW`, each with the default from `aegis/settings.py`; set them in the shell or `.env`. `tests/test_compose_env.py` derives the expected list from the `Settings` fields, so a new setting without a passthrough fails the suite.
 - Third-party images are pinned to explicit versions in `docker-compose.yml`; bump them deliberately.
 - Upgrading an existing stack: volumes created by an earlier (root) image are not writable by uid 10001. Fix ownership once:
 
@@ -23,6 +23,8 @@ On `SIGTERM` (`docker compose stop`/`down`) uvicorn drains open requests for up 
 The engine loop cannot silently die or stall. Each evaluation cycle runs under a timeout (`AEGIS_CYCLE_TIMEOUT_SECONDS`, default 60); a cycle that raises or overruns is logged and counted as a failure, and the loop carries on. A cycle that overran is abandoned, and no new cycle starts until it ends, so two cycles never run at once. After consecutive failures the pause between cycles doubles each time, from `AEGIS_POLL_SECONDS` up to `AEGIS_ENGINE_MAX_BACKOFF_SECONDS` (default 60), and returns to the poll interval after one success.
 
 The heartbeat is the time of the last successful cycle. The engine is `degraded` while cycles are failing, and `stalled` (readiness 503) when there has been no success for `AEGIS_ENGINE_STALE_INTERVALS` poll intervals plus one cycle timeout (default 3 x 5 s + 60 s = 75 s). The top-bar engine pill and the Settings view show the state, the reason, the last error and the breakers.
+
+Liveness is stricter about what it blames. `/healthz` returns 503 (and the Kubernetes liveness probe restarts the pod) only when the engine is wedged: its loop thread died, no cycle finished, success or failure, within `AEGIS_ENGINE_STALE_INTERVALS` x max(`AEGIS_POLL_SECONDS`, `AEGIS_ENGINE_MAX_BACKOFF_SECONDS`) plus one cycle timeout (default 3 x 60 s + 60 s = 240 s), or an abandoned cycle has stayed alive past that limit. A Prometheus or Loki outage fails or times out cycles but never wedges the loop, so it degrades readiness and does not restart anything. `/readyz` makes no outbound calls: it reports the engine heartbeat and the Prometheus and Loki circuit breakers. Loki's breaker moves when Loki is used (log reads and the overview), so `checks.loki` reflects the last use, not a probe made at that moment.
 
 ### Fault-injection proof
 
@@ -52,6 +54,60 @@ docker compose run --rm --no-deps -v "$PWD/backups:/restore:ro" control sh -c \
   'rm -f /data/aegis.db-wal /data/aegis.db-shm && cp /restore/aegis-<timestamp>.db /data/aegis.db'
 docker compose start control
 ```
+
+### Backups and restore on Kubernetes
+
+`deploy/k8s/base/backup.yaml` adds a `backup` CronJob and an `aegis-backups` claim, separate from the `aegis-data` claim: a copy kept on the volume it protects is lost with it. Every night at 02:17 UTC the job runs `python -m aegis.backup_main /backups/aegis-<UTC timestamp>.db` (SQLite's online backup API, integrity-checked, safe while the control plane writes) and then deletes `aegis-*.db` files older than `BACKUP_RETENTION_DAYS` (default 14). The job passes the destination explicitly because the entrypoint's own default, `backups/` next to the database, would sit on the data claim. Edit the schedule and `BACKUP_RETENTION_DAYS` in the CronJob; the claim is 2 GiB (10 GiB in the production overlay), so size it for the retention you keep. The job is scheduled onto the control plane's node, because the data claim is `ReadWriteOnce` and WAL readers need the same host, and `concurrencyPolicy: Forbid` stops runs stacking up. Backups carry principals' token hashes, so protect the claim like a credential store.
+
+```bash
+kubectl -n aegis create job --from=cronjob/backup backup-now   # take one immediately
+kubectl -n aegis logs job/backup-now                           # prints the file it wrote
+```
+
+Check that backups are arriving (a failed job stays visible for three runs: `kubectl -n aegis get jobs`), and rehearse the restore below on a scratch namespace before you need it.
+
+#### Restore on Kubernetes
+
+Stop the control plane first, so nothing holds the database open, then restore from a throwaway pod that mounts both claims:
+
+```bash
+kubectl -n aegis scale deploy/control --replicas=0
+kubectl -n aegis wait --for=delete pod -l app.kubernetes.io/component=control --timeout=120s
+
+# Helper pod with both claims (use the image tag you run).
+kubectl -n aegis apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: aegis-restore}
+spec:
+  restartPolicy: Never
+  securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+  containers:
+    - name: restore
+      image: ghcr.io/underratedgitter/aegis:2.3.0
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: backups, mountPath: /backups, readOnly: true}
+  volumes:
+    - {name: data, persistentVolumeClaim: {claimName: aegis-data}}
+    - {name: backups, persistentVolumeClaim: {claimName: aegis-backups}}
+EOF
+kubectl -n aegis wait --for=condition=Ready pod/aegis-restore --timeout=120s
+
+kubectl -n aegis exec aegis-restore -- ls -l /backups          # pick a file
+kubectl -n aegis exec aegis-restore -- sh -ec '
+  cp /data/aegis.db /data/aegis.db.before-restore              # keep what is there, just in case
+  rm -f /data/aegis.db-wal /data/aegis.db-shm
+  cp /backups/aegis-<timestamp>.db /data/aegis.db
+  python -c "import sqlite3; print(sqlite3.connect(\"/data/aegis.db\").execute(\"PRAGMA integrity_check\").fetchone()[0])"'
+
+kubectl -n aegis delete pod aegis-restore
+kubectl -n aegis scale deploy/control --replicas=1
+kubectl -n aegis rollout status deploy/control
+```
+
+Removing `aegis.db-wal` and `aegis.db-shm` matters: a write-ahead log left over from the old database would be applied on top of the restored file. The integrity check should print `ok`. The control plane applies any migrations the backup is missing when it starts, and refuses a backup written by a newer release than the image you run. Delete `/data/aegis.db.before-restore` once the restored state looks right. `tests/test_backup_restore.py` exercises these steps (backup, restore over a crashed database with a stale WAL, read the rows and principals back).
 
 ### Principals in production
 
@@ -147,7 +203,7 @@ kubectl -n aegis create secret generic aegis-secrets \
 # A different value: the control plane sends it to the services, which never see AEGIS_API_KEY.
 kubectl -n aegis create secret generic aegis-service-secrets \
   --from-literal=AEGIS_SERVICE_KEY="$(openssl rand -hex 32)"
-# Set your host in both deploy/k8s/configmap.yaml and deploy/k8s/ingress.yaml first.
+# Set your host in both deploy/k8s/base/configmap.yaml and deploy/k8s/base/ingress.yaml first.
 kubectl apply -k deploy/k8s/base
 kubectl -n aegis rollout status deploy/control
 ```

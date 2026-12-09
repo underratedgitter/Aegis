@@ -1,3 +1,4 @@
+import ipaddress
 import os
 from typing import Any
 
@@ -23,14 +24,45 @@ def proxy_options(settings: Settings) -> dict[str, Any]:
     return {"proxy_headers": True, "forwarded_allow_ips": settings.trusted_proxies}
 
 
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def exposure_problem(host: str, settings: Settings) -> str | None:
+    """
+    Why this process must not start, or None.
+
+    Without AEGIS_API_KEY every /api route (incidents, logs, approve, execute, audit) is
+    open to whoever can reach the port. That is fine on loopback, so a local demo needs no
+    configuration; on any other address it is refused unless the operator opts out
+    explicitly with AEGIS_ALLOW_UNAUTHENTICATED.
+    """
+    if settings.api_key or settings.allow_unauthenticated or _is_loopback(host):
+        return None
+    return (
+        f"Refusing to start: AEGIS_HOST={host} is reachable from other machines, but "
+        "AEGIS_API_KEY is not set, so every /api endpoint (incidents, logs, approve, "
+        "execute, audit) would be open to anyone who can reach it. Set AEGIS_API_KEY, bind "
+        "AEGIS_HOST=127.0.0.1, or set AEGIS_ALLOW_UNAUTHENTICATED=1 for a throwaway demo."
+    )
+
+
 def main() -> None:
     try:
         settings = Settings()
     except SettingsError as exc:
         raise SystemExit(str(exc)) from exc
+    host = os.getenv("AEGIS_HOST", "0.0.0.0")
+    if problem := exposure_problem(host, settings):
+        raise SystemExit(problem)
     uvicorn.run(
         "aegis.control_plane:app",
-        host=os.getenv("AEGIS_HOST", "0.0.0.0"),
+        host=host,
         port=settings.port,
         timeout_graceful_shutdown=SHUTDOWN_TIMEOUT_SECONDS,
         **proxy_options(settings),
