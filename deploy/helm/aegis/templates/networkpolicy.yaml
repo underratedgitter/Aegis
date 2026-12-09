@@ -1,0 +1,26 @@
+{{- if .Values.networkPolicy.enabled }}
+# Limits what can reach the control plane to its HTTP port, from the peers listed in
+# networkPolicy.ingressFrom (any source when the list is empty). Egress is not restricted:
+# the control plane calls Prometheus, Loki, services' admin APIs and notification receivers.
+# Needs a CNI that enforces NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "aegis.fullname" . }}
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "aegis.selector" (dict "ctx" . "component" "control") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8000
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

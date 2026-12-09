@@ -1,0 +1,30 @@
+# Limits what can open a connection to an Aegis pod (the control plane and the demo services,
+# all on port 8000) to pods in the same namespace, Prometheus and Alertmanager (the "monitoring"
+# namespace) and an ingress controller (the "ingress-nginx" namespace). Edit the namespace
+# selectors to match your cluster. Egress is not restricted: the control plane calls Prometheus,
+# Loki, the services' admin APIs and notification receivers, and the backup job needs none of it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aegis-ingress
+  labels:
+    app.kubernetes.io/name: aegis
+    app.kubernetes.io/part-of: aegis
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aegis
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8000
+      from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx

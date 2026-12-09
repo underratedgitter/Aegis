@@ -125,6 +125,34 @@ def test_every_container_is_hardened_like_the_compose_stack():
             assert container["resources"]["limits"]["memory"].endswith("i")
 
 
+def test_no_pod_mounts_a_service_account_token():
+    # Nothing in Aegis calls the Kubernetes API, so a stolen token would only be a liability.
+    cronjob = next(iter(_documents("CronJob")))
+    pods = [d["spec"]["template"]["spec"] for d in _documents("Deployment")]
+    pods.append(cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"])
+
+    assert len(pods) == 4
+    assert all(pod["automountServiceAccountToken"] is False for pod in pods)
+
+
+def test_the_optional_network_policy_admits_only_the_http_port():
+    kustomization = yaml.safe_load((K8S_DIR / "networkpolicy/kustomization.yaml").read_text())
+    policy = yaml.safe_load((K8S_DIR / "networkpolicy/networkpolicy.yaml").read_text())
+
+    # Optional: the base the smoke test applies must not carry it.
+    assert not _documents("NetworkPolicy")
+    assert kustomization["resources"] == ["networkpolicy.yaml"]
+    assert kustomization["namespace"] == KUSTOMIZATION["namespace"]
+    assert policy["spec"]["policyTypes"] == ["Ingress"]
+    [rule] = policy["spec"]["ingress"]
+    assert rule["ports"] == [{"protocol": "TCP", "port": 8000}]
+    # Everything the policy selects is an Aegis pod, and each of them is reachable by the others.
+    assert {"podSelector": {}} in rule["from"]
+    selected = policy["spec"]["podSelector"]["matchLabels"]
+    for deployment in _documents("Deployment"):
+        assert selected.items() <= deployment["spec"]["template"]["metadata"]["labels"].items()
+
+
 def test_the_control_plane_gets_a_writable_log_and_tmp_volume():
     control = _deployment("control")
     volumes = {volume["name"] for volume in control["spec"]["template"]["spec"]["volumes"]}

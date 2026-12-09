@@ -1,10 +1,12 @@
 """The Helm chart mirrors deploy/k8s/base, so it is held to the same contract.
 
 The structural checks always run. The rendering checks need the helm binary (CI's Ubuntu
-runners have it) and are skipped where it is missing; they run `helm lint` and `helm template`.
+runners have it) and are skipped where it is missing, unless AEGIS_REQUIRE_HELM is set, as the
+helm CI job does; they run `helm lint` and `helm template`.
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,6 +26,12 @@ CHART_YAML = yaml.safe_load((CHART / "Chart.yaml").read_text())
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
 HELM = shutil.which("helm")
 needs_helm = pytest.mark.skipif(HELM is None, reason="helm is not installed")
+
+
+def test_ci_does_not_skip_the_rendering_checks():
+    """AEGIS_REQUIRE_HELM is set by the helm CI job, so a runner that loses helm fails instead of skipping."""
+    if os.environ.get("AEGIS_REQUIRE_HELM") and HELM is None:
+        pytest.fail("AEGIS_REQUIRE_HELM is set but the helm binary was not found")
 
 
 def _base(kind: str, name: str) -> dict:
@@ -54,14 +62,20 @@ class TestChartFiles:
             "configmap.yaml",
             "deployment.yaml",
             "ingress.yaml",
+            "networkpolicy.yaml",
             "prometheusrule.yaml",
             "pvc.yaml",
             "service.yaml",
+            "servicemonitor.yaml",
         }
 
     def test_the_defaults_are_safe(self):
         assert VALUES["ingress"]["enabled"] is False
         assert VALUES["prometheusRule"]["enabled"] is False
+        assert VALUES["serviceMonitor"]["enabled"] is False
+        assert VALUES["networkPolicy"]["enabled"] is False
+        assert VALUES["secrets"]["existingMetricsSecret"] == ""
+        assert VALUES["prometheusRule"]["job"] == ""
         assert VALUES["backup"]["enabled"] is True
         assert VALUES["image"]["tag"] == ""
         assert VALUES["service"]["type"] == "ClusterIP"
@@ -157,7 +171,7 @@ class TestRendering:
         rendered = _pod(_one(_template(), "Deployment"))
         base = _pod(_base("Deployment", "control"))
 
-        for field in ("securityContext", "terminationGracePeriodSeconds"):
+        for field in ("securityContext", "terminationGracePeriodSeconds", "automountServiceAccountToken"):
             assert rendered[field] == base[field]
         assert rendered["initContainers"][0]["command"] == base["initContainers"][0]["command"]
         assert rendered["initContainers"][0]["securityContext"] == base["initContainers"][0]["securityContext"]
@@ -214,6 +228,7 @@ class TestRendering:
         pod = _job_pod(rendered)
         expected = _job_pod(base)
         assert pod["securityContext"] == expected["securityContext"]
+        assert pod["automountServiceAccountToken"] is expected["automountServiceAccountToken"] is False
         assert pod["containers"][0]["command"] == expected["containers"][0]["command"]
         assert pod["containers"][0]["securityContext"] == expected["containers"][0]["securityContext"]
         assert pod["containers"][0]["env"] == expected["containers"][0]["env"]
@@ -292,6 +307,7 @@ class TestRendering:
 
         documents = _template("--set", "prometheusRule.enabled=true", "--set", "prometheusRule.job=aegis")
         rule = _one(documents, "PrometheusRule")
+        default_job = _one(_template("--set", "prometheusRule.enabled=true", release="prod"), "PrometheusRule")
         shipped = yaml.safe_load((K8S / "monitoring/base/prometheusrule.yaml").read_text())
 
         groups = {group["name"]: group["rules"] for group in rule["spec"]["groups"]}
@@ -301,8 +317,70 @@ class TestRendering:
         assert rule["metadata"]["labels"]["release"] == "kube-prometheus-stack"
         expressions = {r["alert"]: r["expr"] for rules in groups.values() for r in rules}
         assert 'up{job="aegis"}' in expressions["AegisControlPlaneDown"]
+        # Unset, the job is the Service name, which is what a ServiceMonitor labels the scrape with.
+        default_expr = default_job["spec"]["groups"][0]["rules"][0]["expr"]
+        assert default_expr == 'up{job="prod-aegis"} == 0'
         assert 'persistentvolumeclaim="aegis-data"' in expressions["AegisDataVolumeFilling"]
         assert 'cronjob="aegis-backup"' in expressions["AegisBackupStale"]
         descriptions = json.dumps([r["annotations"]["description"] for rules in groups.values() for r in rules])
         assert "{{ $value | humanizeDuration }}" in descriptions
         assert "{{ $labels.destination }}" in descriptions
+
+    def test_the_pods_get_no_service_account_token(self):
+        documents = _template()
+
+        assert _pod(_one(documents, "Deployment"))["automountServiceAccountToken"] is False
+        assert _job_pod(_one(documents, "CronJob"))["automountServiceAccountToken"] is False
+
+    def test_the_service_monitor_is_off_by_default_and_selects_the_control_service(self):
+        assert "ServiceMonitor" not in {d["kind"] for d in _template()}
+
+        documents = _template("--set", "serviceMonitor.enabled=true", release="prod")
+        monitor = _one(documents, "ServiceMonitor")
+        service = _one(documents, "Service")
+
+        assert monitor["metadata"]["labels"]["release"] == "kube-prometheus-stack"
+        assert monitor["spec"]["selector"]["matchLabels"].items() <= service["metadata"]["labels"].items()
+        [endpoint] = monitor["spec"]["endpoints"]
+        assert endpoint["port"] == service["spec"]["ports"][0]["name"]
+        assert endpoint["path"] == "/metrics"
+        assert "authorization" not in endpoint
+        env = _pod(_one(documents, "Deployment"))["containers"][0]["env"]
+        assert [e["name"] for e in env] == ["PORT"]
+
+    def test_a_metrics_token_secret_is_referenced_by_the_pod_and_the_scraper(self):
+        documents = _template(
+            "--set", "serviceMonitor.enabled=true",
+            "--set", "secrets.existingMetricsSecret=aegis-metrics",
+            "--set", "secrets.metricsSecretKey=token",
+        )  # fmt: skip
+        [endpoint] = _one(documents, "ServiceMonitor")["spec"]["endpoints"]
+        env = _pod(_one(documents, "Deployment"))["containers"][0]["env"]
+
+        reference = {"name": "aegis-metrics", "key": "token"}
+        assert endpoint["authorization"] == {"credentials": reference}
+        assert {"name": "AEGIS_METRICS_TOKEN", "valueFrom": {"secretKeyRef": reference}} in env
+        assert "Secret" not in {d["kind"] for d in documents}
+
+    def test_the_network_policy_is_off_by_default_and_guards_the_control_pod_port(self):
+        assert "NetworkPolicy" not in {d["kind"] for d in _template()}
+
+        documents = _template("--set", "networkPolicy.enabled=true")
+        policy = _one(documents, "NetworkPolicy")["spec"]
+        labels = _one(documents, "Deployment")["spec"]["template"]["metadata"]["labels"]
+        container_port = _pod(_one(documents, "Deployment"))["containers"][0]["ports"][0]["containerPort"]
+
+        assert policy["podSelector"]["matchLabels"].items() <= labels.items()
+        assert policy["policyTypes"] == ["Ingress"]
+        [rule] = policy["ingress"]
+        assert rule["ports"] == [{"protocol": "TCP", "port": container_port}]
+        assert {peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] for peer in rule["from"]} == {
+            "monitoring",
+            "ingress-nginx",
+        }
+
+    def test_an_empty_peer_list_allows_any_source_on_the_port(self):
+        documents = _template("--set", "networkPolicy.enabled=true", "--set-json", "networkPolicy.ingressFrom=[]")
+
+        [rule] = _one(documents, "NetworkPolicy")["spec"]["ingress"]
+        assert "from" not in rule

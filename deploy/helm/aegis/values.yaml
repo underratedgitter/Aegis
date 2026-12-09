@@ -26,6 +26,11 @@ secrets:
   existingServiceSecret: aegis-service-secrets
   # Further Secret names to load into the control plane's environment.
   extra: []
+  # Optional Secret holding the bearer token that /metrics requires (AEGIS_METRICS_TOKEN). Set
+  # it and the control plane reads the token from it, and an enabled serviceMonitor sends it.
+  # Empty leaves /metrics open, as it is by default.
+  existingMetricsSecret: ""
+  metricsSecretKey: AEGIS_METRICS_TOKEN
 
 # Where Aegis reads signals. The defaults match a kube-prometheus-stack / Loki install in a
 # "monitoring" namespace.
@@ -90,8 +95,34 @@ prometheusRule:
   # kube-prometheus-stack only selects rules carrying its release label; match your ruleSelector.
   labels:
     release: kube-prometheus-stack
-  # The Prometheus job name the control plane is scraped as.
-  job: control
+  # The Prometheus job name the control plane is scraped as. Empty uses the Service name, which
+  # is the job a ServiceMonitor gives it (the release's full name).
+  job: ""
+
+# Scrapes /metrics through the Service. Off by default: it needs the ServiceMonitor CRD from
+# kube-prometheus-stack. Prometheus scrapes by pod IP; Aegis skips its Host-header check for
+# /metrics alone, so no allowedHosts entry is needed.
+serviceMonitor:
+  enabled: false
+  # kube-prometheus-stack only selects ServiceMonitors carrying its release label; match your
+  # serviceMonitorSelector.
+  labels:
+    release: kube-prometheus-stack
+  interval: 15s
+  scrapeTimeout: 10s
+
+# Limits ingress to the control plane's port, from the peers below. Off by default: it needs a
+# CNI that enforces NetworkPolicy, and the peers must match where your Prometheus, Alertmanager
+# and ingress controller run. Egress is left open. An empty list allows any source on the port.
+networkPolicy:
+  enabled: false
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
 
 resources:
   requests:
