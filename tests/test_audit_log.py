@@ -132,6 +132,33 @@ class TestAuditApi:
         assert not hasattr(control_plane, "_audit_log")
 
 
+class TestAuditWriteFailure:
+    def test_a_failed_audit_write_is_logged_on_one_line(self, monkeypatch):
+        import logging
+        import sqlite3
+
+        def fail(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        messages = []
+
+        class Capture(logging.Handler):
+            def emit(self, record):
+                messages.append(record.getMessage())
+
+        handler = Capture()
+        control_plane.logger.addHandler(handler)
+        monkeypatch.setattr(control_plane.store, "add_audit", fail)
+        try:
+            control_plane._audit("incident_resolve", {"note": "done\nFAKE log line"})
+        finally:
+            control_plane.logger.removeHandler(handler)
+
+        assert len(messages) == 1
+        assert "\n" not in messages[0]
+        assert "done\\nFAKE log line" in messages[0]
+
+
 class TestEraseAuditIdentity:
     def test_only_the_principals_client_addresses_are_removed(self, tmp_path):
         local = Store(str(tmp_path / "aegis.db"))

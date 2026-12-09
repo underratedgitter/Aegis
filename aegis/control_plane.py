@@ -47,7 +47,7 @@ from aegis.http_security import (
     internal_error_response,
     request_id,
 )
-from aegis.logging_utils import QueryRedactingFilter, configure_logging
+from aegis.logging_utils import QueryRedactingFilter, configure_logging, log_safe
 from aegis.models import (
     AlertmanagerWebhook,
     ApprovalRequest,
@@ -184,7 +184,7 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     try:
         store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
     except sqlite3.Error:
-        logger.exception("audit entry %s could not be written: %s", action, detail)
+        logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
 
 
 remediation = RemediationExecutor(

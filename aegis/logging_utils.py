@@ -18,6 +18,15 @@ LOG_FILE_MAX_BYTES = 10 * 1024 * 1024
 LOG_FILE_BACKUPS = 3
 
 
+def log_safe(value: object) -> str:
+    """`value` as text that cannot start a new log line: CR and LF become visible escapes.
+
+    The JSON formatter already escapes them in what it writes; this keeps request-supplied
+    text single-line for any other handler too.
+    """
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
+
 class JsonFormatter(logging.Formatter):
     def __init__(self, service: str = "aegis") -> None:
         super().__init__()
