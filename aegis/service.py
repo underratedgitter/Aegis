@@ -23,7 +23,7 @@ from aegis.http_security import (
     internal_error_response,
     request_id,
 )
-from aegis.logging_utils import configure_logging, log_safe
+from aegis.logging_utils import configure_logging
 from aegis.settings import Settings
 
 if TYPE_CHECKING:
@@ -398,7 +398,7 @@ async def clear_fault(payload: FaultClearRequest | None = None) -> dict[str, Any
     fault = payload.fault if payload else None
     faults.clear(fault)
     logger.warning(
-        "faults_cleared", extra={"service": SERVICE, "fault": log_safe(fault or "all")}
+        "faults_cleared", extra={"service": SERVICE, "fault": fault or "all"}
     )
     return {"service": SERVICE, "faults": faults.snapshot(), "status": "cleared"}
 
