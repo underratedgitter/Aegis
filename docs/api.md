@@ -80,7 +80,7 @@ curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
 Other control-plane routes:
 - `POST /api/incidents/{id}/resolve` (requires key): Close an incident by hand with `{"approver": "...", "note": "why"}` (note required, 3 to 500 characters). Allowed from `open`, `investigating`, `recommendation_pending` and `approved`; refused with 409 for `executing` (a remediation owns the incident until it finishes) and for incidents already resolved or closed. It records a `resolved` event, an `incident_resolve` audit entry and `data.resolution`. The Resolve button in the incident detail does the same after a confirmation that asks for the note. If the signal is still firing the incident reopens within `AEGIS_REOPEN_COOLDOWN_SECONDS`.
 - `POST /api/v1/alertmanager` (requires a key with the `ingest` permission, held by `responder` and above): Alertmanager webhook receiver; see [Alertmanager](#alertmanager) below.
-- `POST /api/incidents/batch/approve` (requires key): Batch-approve all incidents in `recommendation_pending`.
+- `POST /api/incidents/batch/approve` (requires key): Batch-approve the incidents in `recommendation_pending` that can be approved one by one; those with no automated fix or a recommendation the allowlist refuses are skipped.
 - `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
 - `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
 - `GET /api/engine/status`: Engine heartbeat (last success, last error, consecutive failures, cycle counts) and the state of the Prometheus, Loki and LLM circuit breakers.
