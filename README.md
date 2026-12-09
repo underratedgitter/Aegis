@@ -147,6 +147,7 @@ The executor only talks to explicit service admin endpoints from the catalog and
 | Guide | Covers |
 |---|---|
 | [Getting started](docs/getting-started.md) | Running the demo, local development, troubleshooting |
+| [Onboarding a team](docs/onboarding.md) | Rolling Aegis out to your services, roles and approval policy |
 | [Service catalog](docs/catalog.md) | Watching your own services, Loki logs, backend credentials |
 | [Configuration](docs/configuration.md) | Every environment variable, HTTP hardening, startup checks |
 | [API reference](docs/api.md) | Control-plane and demo-service calls |
@@ -157,7 +158,7 @@ The executor only talks to explicit service admin endpoints from the catalog and
 
 ## Status
 
-Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run against services that implement the Aegis admin API, and the demo uses simulated faults and scaling. Single-key access, the SQLite store and one control-plane process suit a self-hosted team; user accounts, roles and fixes on real infrastructure such as Kubernetes are not built yet. Changes are listed in the [changelog](CHANGELOG.md).
+Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run against services that implement the Aegis admin API, and the demo uses simulated faults and scaling. Named principals with four roles arrived in 2.3.0, but there is no SSO or user account model, and the SQLite store and one control-plane process suit a self-hosted team rather than a multi-tenant service. Fixes still run only against services that implement the Aegis admin API. Changes are listed in the [changelog](CHANGELOG.md).
 
 ## License
 

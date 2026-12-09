@@ -1295,7 +1295,8 @@ const KNOWN_AUDIT_ACTIONS = [
   "approve", "batch_approve", "execute", "execute_replayed", "execute_dry_run", "execute_failed",
   "execute_refused", "remediation_verified", "remediation_escalated", "chaos_inject", "investigate",
   "engine_run_once", "incident_resolve", "notification_test", "notification_pause", "notification_resume",
-  "notification_resume_all", "notification_history_clear",
+  "notification_resume_all", "notification_history_clear", "principal_create",
+  "principal_rotate", "principal_disable", "principal_enable",
 ];
 
 function syncAuditActions(entries) {
