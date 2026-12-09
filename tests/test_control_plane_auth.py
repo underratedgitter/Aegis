@@ -118,6 +118,15 @@ class TestAuthEnforced:
         )
         assert response.status_code == 200
 
+    def test_the_service_key_is_not_a_control_plane_credential(
+        self, client, with_api_key, monkeypatch
+    ):
+        monkeypatch.setattr(control_plane, "SERVICE_KEY", "service-key")
+        headers = {"Authorization": "Bearer service-key"}
+
+        assert client.get("/api/incidents", headers=headers).status_code == 401
+        assert client.post("/api/engine/run-once", headers=headers).status_code == 401
+
     @pytest.mark.parametrize("method,path", PROTECTED_READS)
     def test_reads_need_the_key(self, client, with_api_key, method, path):
         assert _call(client, method, path).status_code == 401

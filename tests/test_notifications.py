@@ -782,7 +782,7 @@ def test_an_escalation_notifies(tmp_path):
         db_path=str(tmp_path / "db.sqlite"),
         checkout_url="http://checkout",
         inventory_url="http://inventory",
-        api_key="k",
+        service_key="k",
         remediation_backoff_ms=0,
     )
     store = Store(settings.db_path)

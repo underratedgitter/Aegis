@@ -63,8 +63,9 @@ spec:
           envFrom:
             - configMapRef:
                 name: aegis-config
+            # Only the service key: the services must never hold AEGIS_API_KEY.
             - secretRef:
-                name: aegis-secrets
+                name: aegis-service-secrets
           readinessProbe:
             exec:
               command:
@@ -173,8 +174,9 @@ spec:
           envFrom:
             - configMapRef:
                 name: aegis-config
+            # Only the service key: the services must never hold AEGIS_API_KEY.
             - secretRef:
-                name: aegis-secrets
+                name: aegis-service-secrets
           readinessProbe:
             exec:
               command:

@@ -133,14 +133,22 @@ def test_the_control_plane_gets_a_writable_log_and_tmp_volume():
     assert {"logs", "tmp"} <= mounts
 
 
+def _secret_refs(deployment: dict) -> set[str]:
+    sources = _containers(deployment)[0]["envFrom"]
+    return {source["secretRef"]["name"] for source in sources if "secretRef" in source}
+
+
 def test_credentials_come_from_a_secret_that_is_not_committed():
     assert _documents("Secret") == []
-    for deployment in _documents("Deployment"):
-        sources = deployment["spec"]["template"]["spec"]["containers"][0]["envFrom"]
-        assert {"secretRef": {"name": "aegis-secrets"}} in sources
+    # The control plane holds the admin key and the key it sends to services.
+    assert _secret_refs(_deployment("control")) == {"aegis-secrets", "aegis-service-secrets"}
+    # The demo services hold only the service key: never the control plane's admin key.
+    for component in ("checkout", "inventory"):
+        assert _secret_refs(_deployment(component)) == {"aegis-service-secrets"}
 
     config = next(iter(_documents("ConfigMap")))["data"]
     assert "AEGIS_API_KEY" not in config
+    assert "AEGIS_SERVICE_KEY" not in config
 
 
 def test_the_ingress_terminates_tls_for_the_allowed_host():

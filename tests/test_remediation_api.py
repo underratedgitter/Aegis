@@ -29,7 +29,7 @@ def client(monkeypatch):
     # Live settings for the shared executor, with verification off so no thread outlives a test.
     live = dataclasses.replace(
         control_plane.remediation.settings,
-        api_key="test-key",
+        service_key="test-key",
         remediation_verify_seconds=0,
         remediation_backoff_ms=0,
         remediation_max_attempts=2,

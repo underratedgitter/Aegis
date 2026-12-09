@@ -280,3 +280,73 @@ def test_managing_principals_requires_the_shared_key(client, monkeypatch):
         ).status_code
         == 503
     )
+
+
+def _audit_entries(client, incident_id: str, action: str) -> list[dict]:
+    response = client.get(
+        "/api/audit", params={"incident_id": incident_id, "action": action}, headers=ADMIN
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["entries"]
+
+
+def test_shared_key_approval_is_marked_unverified(client):
+    """The shared key cannot prove who typed the approver name, so the record says so."""
+    _pending("inc-rbac-unverified")
+
+    response = client.post(
+        "/api/incidents/inc-rbac-unverified/approve",
+        json={"approver": "ada"},
+        headers=ADMIN,
+    )
+
+    assert response.status_code == 200
+    approval = response.json()["data"]["approval"]
+    assert approval["approver"] == "ada"
+    assert approval["actor_verified"] is False
+    [event] = [e for e in response.json()["events"] if e["kind"] == "approval"]
+    assert event["data"]["actor_verified"] is False
+    [entry] = _audit_entries(client, "inc-rbac-unverified", "approve")
+    assert entry["approver"] == "ada"
+    assert entry["actor_verified"] is False
+    assert entry["principal"] == "operator"
+
+
+def test_token_approval_is_marked_verified(client):
+    token, principal = _create(client, "approver-verified", "approver")
+    _pending("inc-rbac-verified")
+
+    response = client.post(
+        "/api/incidents/inc-rbac-verified/approve",
+        json={"approver": "someone-else"},
+        headers=_auth(token),
+    )
+
+    assert response.status_code == 200
+    approval = response.json()["data"]["approval"]
+    assert approval["approver"] == principal["name"]
+    assert approval["actor_verified"] is True
+    [entry] = _audit_entries(client, "inc-rbac-verified", "approve")
+    assert entry["actor_verified"] is True
+
+
+def test_shared_key_resolution_and_execution_are_marked_unverified(client):
+    store.upsert_incident("inc-rbac-res", "RBAC", "high", "service:rbac-res", {"n": 0})
+
+    response = client.post(
+        "/api/incidents/inc-rbac-res/resolve",
+        json={"approver": "ada", "note": "fixed by hand"},
+        headers=ADMIN,
+    )
+    refused = client.post(
+        "/api/incidents/inc-rbac-res/execute", json={"approver": "ada"}, headers=ADMIN
+    )
+
+    assert response.status_code == 200
+    assert store.get_incident("inc-rbac-res")["data"]["resolution"]["actor_verified"] is False
+    [entry] = _audit_entries(client, "inc-rbac-res", "incident_resolve")
+    assert entry["actor_verified"] is False
+    assert refused.status_code == 409
+    [execute] = _audit_entries(client, "inc-rbac-res", "execute_refused")
+    assert execute["approver"] == "ada"
+    assert execute["actor_verified"] is False

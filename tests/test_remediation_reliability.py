@@ -23,7 +23,7 @@ def _executor(tmp_path):
         db_path=str(tmp_path / "db.sqlite"),
         checkout_url="http://checkout",
         inventory_url="http://inventory",
-        api_key="test-key",
+        service_key="test-key",
     )
     store = Store(settings.db_path)
     store.upsert_incident("inc-1", "t", "high", "dependency:inventory", {"n": 0})

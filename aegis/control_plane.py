@@ -120,6 +120,9 @@ _audit_origin: ContextVar[tuple[str | None, str | None]] = ContextVar(
 # The principal behind the current request, so an audit entry names it even when the
 # endpoint does not mention the actor in its detail.
 _audit_principal: ContextVar[str | None] = ContextVar("audit_principal", default=None)
+# How the current request authenticated ("token" or "shared_key"), so an audit entry that
+# names an approver can say whether that name was proven by the credential.
+_audit_source: ContextVar[str | None] = ContextVar("audit_source", default=None)
 
 
 async def _bind_audit_origin(request: Request) -> None:
@@ -142,6 +145,8 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     principal = _audit_principal.get()
     if principal is not None and "principal" not in detail:
         detail = {**detail, "principal": principal}
+    if "approver" in detail and "actor_verified" not in detail:
+        detail = {**detail, "actor_verified": _audit_source.get() == "token"}
     try:
         store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
     except sqlite3.Error:
@@ -198,6 +203,8 @@ def _check_rate_limit(client_ip: str, mutation: bool = False) -> None:
 # ─── Authentication ───────────────────────────────────────────────────────────
 
 API_KEY = settings.api_key
+# What the control plane presents to services' admin APIs; services never see API_KEY.
+SERVICE_KEY = settings.service_key
 _auth_failures = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_window)
 # The shared key authenticates as this admin principal; named principals live in SQLite.
 SHARED_KEY_PRINCIPAL = "operator"
@@ -238,6 +245,7 @@ async def verify_api_key(request: Request) -> None:
     if principal is not None:
         request.state.principal = principal
         _audit_principal.set(principal.name)
+        _audit_source.set(principal.source)
         return
     if token is not None:
         _auth_failures.record_failure(client)
@@ -289,14 +297,20 @@ def require(permission: Permission) -> Callable[[Request], Principal | None]:
     return dependency
 
 
-def _actor(http_request: Request, requested: str) -> str:
-    """Who is acting; a named principal's token is authoritative over the request body."""
+def _actor(http_request: Request, requested: str) -> tuple[str, bool]:
+    """
+    Who is acting, and whether the credential proves it.
+
+    A named principal's token is authoritative over the request body. The shared key
+    (and the open demo) cannot tell operators apart, so the typed name is kept but
+    marked unverified.
+    """
     principal: Principal | None = getattr(http_request.state, "principal", None)
     if principal is None:
-        return requested
+        return requested, False
     if principal.source == "token":
-        return principal.name
-    return requested or principal.name
+        return principal.name, True
+    return requested or principal.name, False
 
 
 # Reads expose incident history, logs and metrics, so they need at least the viewer role.
@@ -675,7 +689,7 @@ def export_incidents(
 
 @app.post("/api/incidents/batch/approve", dependencies=APPROVE)
 def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, Any]:
-    approver = _actor(http_request, request.approver)
+    approver, verified = _actor(http_request, request.approver)
     pending = [i for i in store.active_incidents() if i["status"] == "recommendation_pending"]
     approved = []
     for inc in pending:
@@ -684,7 +698,12 @@ def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, 
             remediation.ensure_permitted(rec)
         except RemediationError:
             continue
-        approval = {"approver": approver, "approved_at": utc_now(), "recommendation": rec}
+        approval = {
+            "approver": approver,
+            "actor_verified": verified,
+            "approved_at": utc_now(),
+            "recommendation": rec,
+        }
         # Atomic: skips an incident that left recommendation_pending since the listing.
         if not store.merge_incident(
             inc["id"], {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
@@ -764,8 +783,13 @@ def approve(
         remediation.ensure_permitted(recommendation)
     except RemediationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    approver = _actor(http_request, request.approver)
-    approval = {"approver": approver, "approved_at": utc_now(), "recommendation": recommendation}
+    approver, verified = _actor(http_request, request.approver)
+    approval = {
+        "approver": approver,
+        "actor_verified": verified,
+        "approved_at": utc_now(),
+        "recommendation": recommendation,
+    }
     # Atomic: a concurrent approval, or evidence appended since the read above, is not overwritten.
     if not store.merge_incident(
         incident_id, {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
@@ -799,9 +823,10 @@ def resolve_incident(
             status_code=409, detail="A remediation is executing; wait for it to finish"
         )
     resolved_at = utc_now()
-    approver = _actor(http_request, request.approver)
+    approver, verified = _actor(http_request, request.approver)
     resolution = {
         "approver": approver,
+        "actor_verified": verified,
         "note": request.note,
         "resolved_at": resolved_at,
         "previous_status": previous,
@@ -846,7 +871,8 @@ def execute(
     incident_id: str, request: ApprovalRequest, http_request: Request
 ) -> ExecuteResponse:
     try:
-        result = remediation.execute(incident_id, _actor(http_request, request.approver))
+        approver, _ = _actor(http_request, request.approver)
+        result = remediation.execute(incident_id, approver)
     except RemediationError as exc:
         # 409 refused, 429 over the limit, 502 the service did not accept the action.
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
@@ -996,6 +1022,11 @@ def chaos(request: ChaosRequest) -> ChaosResponse:
             status_code=503,
             detail="Fault injection disabled: set AEGIS_API_KEY.",
         )
+    if not SERVICE_KEY.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Fault injection disabled: set AEGIS_SERVICE_KEY for the services' admin API.",
+        )
     target = settings.catalog.remediation_targets.get(request.service)
     if target is None:
         raise HTTPException(status_code=404, detail=f"{request.service} is not in the service catalog")
@@ -1003,7 +1034,7 @@ def chaos(request: ChaosRequest) -> ChaosResponse:
         response = httpx.post(
             f"{target.rstrip('/')}/admin/faults",
             json=request.model_dump(exclude={"service"}),
-            headers=bearer_header(API_KEY),
+            headers=bearer_header(SERVICE_KEY),
             timeout=5,
         )
         response.raise_for_status()

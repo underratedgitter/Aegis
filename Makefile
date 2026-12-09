@@ -1,4 +1,4 @@
-.PHONY: start up down logs backup build check test test-cov lint format typecheck chaos e2e-reliability webhook-receiver clean help
+.PHONY: start up down logs backup build lock check test test-cov lint format typecheck chaos e2e-reliability webhook-receiver clean help
 
 # Default target
 help:
@@ -10,6 +10,7 @@ help:
 	@echo "  make logs      - View logs for control, checkout, and inventory"
 	@echo "  make backup    - Save a consistent copy of the incident database to ./backups"
 	@echo "  make build     - Build the wheel and sdist into ./dist"
+	@echo "  make lock      - Pin runtime and build dependencies with hashes in requirements.lock"
 	@echo "  make check     - Run lint, type-check and tests (the release gate)"
 	@echo "  make test      - Run tests"
 	@echo "  make test-cov  - Run tests with a coverage report (terminal and htmlcov/)"
@@ -44,6 +45,14 @@ backup:
 
 build:
 	python -m build
+
+# The image installs exactly this file with --require-hashes. Existing pins are kept unless
+# pyproject.toml needs new ones; UV_FLAGS=--upgrade refreshes them all.
+UV ?= uv
+lock:
+	python3 -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))' \
+	  | $(UV) pip compile pyproject.toml - --universal --python-version 3.11 --generate-hashes \
+	    --custom-compile-command "make lock" --quiet $(UV_FLAGS) -o requirements.lock
 
 check: lint typecheck test
 

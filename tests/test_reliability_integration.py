@@ -179,7 +179,7 @@ def test_no_remediation_reason_covers_blind_and_down_incidents():
 def client(monkeypatch):
     live = dataclasses.replace(
         control_plane.remediation.settings,
-        api_key="test-key",
+        service_key="test-key",
         remediation_verify_seconds=0,
         remediation_backoff_ms=0,
     )
@@ -293,7 +293,7 @@ def test_metrics_count_dry_runs_verifications_and_escalations():
 
 
 def test_the_executor_refuses_a_down_checkout_directly(tmp_path):
-    settings = Settings(db_path=str(tmp_path / "db.sqlite"), api_key="k")
+    settings = Settings(db_path=str(tmp_path / "db.sqlite"), service_key="k")
     store = Store(settings.db_path)
     executor = RemediationExecutor(settings, store)
     store.upsert_incident("inc-1", "t", "high", "service:checkout", {"rule": DOWN})

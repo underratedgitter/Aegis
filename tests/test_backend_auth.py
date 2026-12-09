@@ -107,10 +107,16 @@ def test_secrets_never_appear_in_the_settings_repr(tmp_path):
     settings = Settings(
         db_path=str(tmp_path / "db"),
         api_key="api-secret-value",
+        service_key="service-secret-value",
         prometheus_bearer_token="prom-secret-value",
         loki_username="aegis",
         loki_password="loki-secret-value",
     )
     text = repr(settings)
-    for secret in ("api-secret-value", "prom-secret-value", "loki-secret-value"):
+    for secret in (
+        "api-secret-value",
+        "service-secret-value",
+        "prom-secret-value",
+        "loki-secret-value",
+    ):
         assert secret not in text

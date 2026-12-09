@@ -47,7 +47,9 @@ def test_execute_uses_the_approved_recommendation_snapshot(tmp_path, monkeypatch
         db_path=db_path,
         checkout_url="http://checkout",
         inventory_url="http://inventory",
-        api_key="test-key",
+        # The admin key must never leave the control plane; services get their own key.
+        api_key="admin-key",
+        service_key="test-key",
     )
     store = Store(db_path)
     incident, _ = store.upsert_incident(
@@ -93,12 +95,13 @@ def test_execute_uses_the_approved_recommendation_snapshot(tmp_path, monkeypatch
     ]
 
 
-def test_execute_requires_admin_key(tmp_path):
+def test_execute_requires_the_service_key(tmp_path):
     db_path = str(tmp_path / "db.sqlite")
     settings = Settings(
         db_path=db_path,
         checkout_url="http://checkout",
         inventory_url="http://inventory",
+        api_key="admin-key",
     )
     store = Store(db_path)
     incident, _ = store.upsert_incident(
@@ -116,7 +119,7 @@ def test_execute_requires_admin_key(tmp_path):
     )
     executor = RemediationExecutor(settings, store)
 
-    with pytest.raises(RemediationError, match="AEGIS_API_KEY"):
+    with pytest.raises(RemediationError, match="AEGIS_SERVICE_KEY"):
         executor.execute(incident["id"], "operator")
 
 
@@ -148,7 +151,7 @@ def _approved_executor(tmp_path):
         db_path=db_path,
         checkout_url="http://checkout",
         inventory_url="http://inventory",
-        api_key="test-key",
+        service_key="test-key",
     )
     store = Store(db_path)
     store.upsert_incident("inc-race", "t", "high", "dependency:inventory", {"value": 1})

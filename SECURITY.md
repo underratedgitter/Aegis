@@ -4,10 +4,11 @@
 
 | Version | Supported |
 |---|---|
-| 1.x | Yes |
+| 2.x | Yes |
+| 1.x | No |
 | 0.x | No |
 
-Security fixes land on the latest 1.x release. Upgrade by pulling the new image
+Security fixes land on the latest 2.x release. Upgrade by pulling the new image
 or installing the new wheel; the SQLite schema migrates in place on startup.
 
 ## Reporting a vulnerability
@@ -34,15 +35,19 @@ direct exposure to the public internet. Before running it anywhere shared:
   who can reach the port. Startup logs a `SECURITY WARNING` when it is unset.
 - **Keep `AEGIS_BIND_ADDR=127.0.0.1`** unless a reverse proxy sits in front.
   That proxy should terminate TLS, enforce its own authentication and apply
-  per-client rate limits, because Aegis's failed-key lockout is keyed on the
-  TCP peer address and sees every proxied client as the proxy.
+  per-client rate limits. Set `AEGIS_FORWARDED_ALLOW_IPS` to the proxy's
+  addresses: without it, Aegis's failed-key lockout and rate limits are keyed
+  on the TCP peer and see every proxied client as the proxy.
 - **Set `AEGIS_ALLOWED_HOSTS`** to the hostnames clients use, and
   `AEGIS_CORS_ORIGINS` only if a separate web origin must call the API.
 - **Protect the backup.** `make backup` copies the whole incident database,
   including audit entries and operator names; store it like any other
   operational record.
+- **Give services their own key.** The control plane sends `AEGIS_SERVICE_KEY`
+  to services' admin APIs; never give a service `AEGIS_API_KEY`, which is an
+  admin credential on the control plane. Startup fails if the two are equal.
 - **Rotate credentials** for the Slack webhook, PagerDuty routing key,
-  `AEGIS_WEBHOOK_SECRET` and `AEGIS_API_KEY` if they may have leaked. The
+  `AEGIS_WEBHOOK_SECRET`, `AEGIS_API_KEY` and `AEGIS_SERVICE_KEY` if they may have leaked. The
   notification endpoints are never returned by the API.
 - **Never commit `.env`.** It holds the API key and optional provider keys; it
   is git-ignored.

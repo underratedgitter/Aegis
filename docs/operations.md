@@ -144,6 +144,9 @@ certificate.
 kubectl create namespace aegis
 kubectl -n aegis create secret generic aegis-secrets \
   --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
+# A different value: the control plane sends it to the services, which never see AEGIS_API_KEY.
+kubectl -n aegis create secret generic aegis-service-secrets \
+  --from-literal=AEGIS_SERVICE_KEY="$(openssl rand -hex 32)"
 # Set your host in both deploy/k8s/configmap.yaml and deploy/k8s/ingress.yaml first.
 kubectl apply -k deploy/k8s/base
 kubectl -n aegis rollout status deploy/control
@@ -154,9 +157,15 @@ that process, so the Deployment uses `replicas: 1` with `strategy: Recreate`. Th
 `deploy/k8s/base/kustomization.yaml` is kept equal to the package version by
 `tests/test_k8s_manifests.py`. Add `OPENAI_API_KEY`, `AEGIS_WEBHOOK_URL`/`AEGIS_WEBHOOK_SECRET`,
 Slack or PagerDuty credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
+demo services import only `aegis-service-secrets`, so they never hold the admin key; keep it that way
+for any service you point `admin_url` at. The
 manifests use `exec` probes that call `127.0.0.1` inside the container, because kubelet HTTP probes
 run from the node and Aegis rejects unknown `Host` headers; keep the ingress hostname in
-`AEGIS_ALLOWED_HOSTS`. The demo services are included for a self-contained demo;
+`AEGIS_ALLOWED_HOSTS`. Behind the ingress every request comes from an ingress controller pod, so set
+`AEGIS_FORWARDED_ALLOW_IPS` in the ConfigMap to the network those pods run in (the commented example
+in `configmap.yaml`); otherwise one client's failed keys lock every user out and the audit log
+records the ingress address. Do not use `*` while anything other than the ingress can reach the
+`control` Service. The demo services are included for a self-contained demo;
 drop `demo-services.yaml` and point `CHECKOUT_URL` / `INVENTORY_URL` at real services otherwise.
 Container logs go to stdout; ship them with your cluster's log collector, or run Promtail as a
 DaemonSet, so Loki receives the JSONL access and fault logs.

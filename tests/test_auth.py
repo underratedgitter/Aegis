@@ -30,8 +30,9 @@ class FakeResponse:
         return {"status": "injected"}
 
 
-def test_control_plane_chaos_forwards_the_configured_key(monkeypatch):
+def test_control_plane_chaos_forwards_the_service_key_not_the_admin_key(monkeypatch):
     monkeypatch.setattr(control_plane, "API_KEY", "test-key")
+    monkeypatch.setattr(control_plane, "SERVICE_KEY", "service-key")
     calls = []
 
     def fake_post(url, json=None, headers=None, timeout=None):
@@ -50,15 +51,30 @@ def test_control_plane_chaos_forwards_the_configured_key(monkeypatch):
         (
             "http://localhost:8081/admin/faults",
             {"fault": "dependency", "duration_seconds": 60.0, "intensity": 1.0},
-            {"Authorization": "Bearer test-key"},
+            {"Authorization": "Bearer service-key"},
         )
     ]
 
 
+def test_control_plane_chaos_needs_the_service_key(monkeypatch):
+    monkeypatch.setattr(control_plane, "API_KEY", "test-key")
+    monkeypatch.setattr(control_plane, "SERVICE_KEY", "")
+
+    response = TestClient(control_app).post(
+        "/api/chaos",
+        json={"service": "inventory", "fault": "dependency"},
+        headers={"Authorization": "Bearer test-key"},
+    )
+
+    assert response.status_code == 503
+    assert "AEGIS_SERVICE_KEY" in response.json()["detail"]
+
+
 def test_demo_admin_route_accepts_the_key_the_control_plane_forwards(monkeypatch):
     """End-to-end: control-plane chaos -> demo service admin route, no 401."""
-    monkeypatch.setenv("AEGIS_API_KEY", "test-key")
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", "service-key")
     monkeypatch.setattr(control_plane, "API_KEY", "test-key")
+    monkeypatch.setattr(control_plane, "SERVICE_KEY", "service-key")
     service_client = TestClient(service_app)
 
     def post_to_service(url, json=None, headers=None, timeout=None):

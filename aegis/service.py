@@ -210,12 +210,17 @@ def _fault_latency() -> float:
 
 
 def require_admin_key(request: Request) -> None:
-    """Require the shared admin key before any fault or scale control."""
-    expected = os.getenv("AEGIS_API_KEY", "")
+    """
+    Require the service key before any fault or scale control.
+
+    Only AEGIS_SERVICE_KEY is accepted. The control plane's AEGIS_API_KEY is an admin
+    credential there, so a service never needs it and must not accept it.
+    """
+    expected = os.getenv("AEGIS_SERVICE_KEY", "")
     if not expected:
         raise HTTPException(
             status_code=503,
-            detail="Admin API disabled: set AEGIS_API_KEY to enable fault injection.",
+            detail="Admin API disabled: set AEGIS_SERVICE_KEY to enable fault injection.",
         )
     client = request.client.host if request.client else "unknown"
     retry_after = _auth_failures.retry_after(client)

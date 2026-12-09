@@ -8,12 +8,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `AEGIS_FORWARDED_ALLOW_IPS` names the reverse proxies whose `X-Forwarded-For`
+  the control plane believes, so the failed-key lockout, rate limits and audit
+  client address see the real client behind an ingress instead of one shared
+  proxy address. Unset keeps the previous behaviour (only loopback is trusted).
+  The Kubernetes ConfigMap carries a commented example.
+- `requirements.lock` pins every runtime dependency and the build backend with
+  SHA-256 hashes (`make lock`). The image installs it with
+  `pip install --require-hashes` and then installs Aegis itself with
+  `--no-deps --no-build-isolation`, so a build downloads nothing unpinned, and
+  CI fails when the lock no longer matches `pyproject.toml`.
+
 - A `browser smoke` CI job that installs Playwright's own Chromium and runs
   `tests/test_browser_smoke.py`; a runner without a browser now fails that job
   instead of letting the smoke test skip.
 - `docs/onboarding.md`: the rollout order for adopting Aegis on your own
   services (dry run first, a small catalog, one principal per person, a written
   approval policy, notifications, turning fixes on) plus a handover checklist.
+
+### Security
+
+- `SECURITY.md` lists 2.x as the supported release line; it still named 1.x.
+- **Breaking:** the control plane no longer sends `AEGIS_API_KEY` to services'
+  admin APIs. It sends the new `AEGIS_SERVICE_KEY`, the demo services accept only
+  that key, and Aegis refuses to start when the two keys are equal. A compromised
+  service used to hold a credential that was admin on the control plane.
+  **Upgrading:** generate a second key and set `AEGIS_SERVICE_KEY` on the control
+  plane and on every service with an `admin_url`; remove `AEGIS_API_KEY` from the
+  services. Compose passes it to all three containers (`make start` generates it).
+  In Kubernetes create the `aegis-service-secrets` Secret holding
+  `AEGIS_SERVICE_KEY`: the control plane imports it next to `aegis-secrets`, and
+  the demo services import only it. Until it is set, Execute and fault injection
+  are refused with a message naming `AEGIS_SERVICE_KEY`.
+- Approvals, resolutions, their events and every audit entry that names an approver
+  carry `actor_verified`: `true` when a principal's token proved the name, `false`
+  when the shared `AEGIS_API_KEY` (or the open demo) recorded a typed name. The
+  shared key could previously record any name, including a real principal's, with
+  nothing to tell it apart from a token-backed approval.
 
 ### Changed
 

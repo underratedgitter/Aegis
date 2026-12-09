@@ -39,6 +39,8 @@ services:
       AEGIS_RATE_LIMIT_MAX: ${AEGIS_RATE_LIMIT_MAX:-100}
       AEGIS_RATE_LIMIT_MUTATION_MAX: ${AEGIS_RATE_LIMIT_MUTATION_MAX:-30}
       AEGIS_RATE_LIMIT_WINDOW: ${AEGIS_RATE_LIMIT_WINDOW:-60}
+      # Proxies whose X-Forwarded-For is believed; empty trusts only loopback.
+      AEGIS_FORWARDED_ALLOW_IPS: ${AEGIS_FORWARDED_ALLOW_IPS:-}
       AEGIS_RESOLUTION_CYCLES: ${AEGIS_RESOLUTION_CYCLES:-2}
       AEGIS_SIGNAL_EVENT_INTERVAL: ${AEGIS_SIGNAL_EVENT_INTERVAL:-60}
       AEGIS_RETENTION_DAYS: ${AEGIS_RETENTION_DAYS:-30}
@@ -69,6 +71,7 @@ services:
       AEGIS_RUNBOOK_DIR: /app/runbooks
       AEGIS_CATALOG_PATH: ${AEGIS_CATALOG_PATH:-}
       AEGIS_API_KEY: ${AEGIS_API_KEY:-}
+      AEGIS_SERVICE_KEY: ${AEGIS_SERVICE_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
       AEGIS_REMEDIATION_DRY_RUN: ${AEGIS_REMEDIATION_DRY_RUN:-false}
@@ -130,7 +133,8 @@ services:
       SERVICE_NAME: checkout
       DEPENDENCY_URL: http://inventory:8000
       LOG_PATH: /var/log/aegis/checkout.jsonl
-      AEGIS_API_KEY: ${AEGIS_API_KEY:-}
+      # The services' admin key, never the control plane's AEGIS_API_KEY.
+      AEGIS_SERVICE_KEY: ${AEGIS_SERVICE_KEY:-}
     volumes:
       - aegis-logs:/var/log/aegis
     ports:
@@ -159,7 +163,8 @@ services:
       <<: *aegis-security-env
       SERVICE_NAME: inventory
       LOG_PATH: /var/log/aegis/inventory.jsonl
-      AEGIS_API_KEY: ${AEGIS_API_KEY:-}
+      # The services' admin key, never the control plane's AEGIS_API_KEY.
+      AEGIS_SERVICE_KEY: ${AEGIS_SERVICE_KEY:-}
     volumes:
       - aegis-logs:/var/log/aegis
     ports:

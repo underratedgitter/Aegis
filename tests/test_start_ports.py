@@ -118,6 +118,12 @@ select_port CHECKOUT_PORT 65534 ""
     assert result.returncode != 0
 
 
+@pytest.mark.parametrize("name", ["AEGIS_API_KEY", "AEGIS_SERVICE_KEY"])
+def test_start_script_generates_each_key_separately(name):
+    # The services get AEGIS_SERVICE_KEY only; it must never be a copy of the admin key.
+    assert f"ensure_key {name}" in START_SH.read_text()
+
+
 @pytest.mark.parametrize("name", ["CHECKOUT_PORT", "GRAFANA_PORT"])
 def test_start_script_uses_the_shared_selection(name):
     text = START_SH.read_text()

@@ -57,8 +57,8 @@ def _gauge(gauge, *labels):
     return gauge.labels(*labels)._value.get()
 
 
-def test_admin_routes_require_the_shared_key(monkeypatch):
-    monkeypatch.setenv("AEGIS_API_KEY", "test-key")
+def test_admin_routes_require_the_service_key(monkeypatch):
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", "test-key")
     client = TestClient(app)
 
     assert client.get("/admin/faults").status_code == 401
@@ -77,12 +77,23 @@ def test_admin_routes_require_the_shared_key(monkeypatch):
 
 
 def test_admin_routes_fail_closed_without_a_key(monkeypatch):
-    monkeypatch.delenv("AEGIS_API_KEY", raising=False)
+    monkeypatch.delenv("AEGIS_SERVICE_KEY", raising=False)
     client = TestClient(app)
 
     response = client.get("/admin/faults")
     assert response.status_code == 503
-    assert "AEGIS_API_KEY" in response.json()["detail"]
+    assert "AEGIS_SERVICE_KEY" in response.json()["detail"]
+
+
+def test_admin_routes_refuse_the_control_plane_admin_key(monkeypatch):
+    """A service holding only its own key cannot be driven with the control plane's admin key."""
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", "service-key")
+    monkeypatch.setenv("AEGIS_API_KEY", "admin-key")
+    client = TestClient(app)
+
+    response = client.get("/admin/faults", headers={"Authorization": "Bearer admin-key"})
+
+    assert response.status_code == 401
 
 
 def test_cpu_fault_expires_and_resets_gauges():
@@ -129,7 +140,7 @@ def test_repeated_cpu_injection_replaces_the_previous_burner():
 
 
 def test_admin_routes_reject_a_non_ascii_token_with_401(monkeypatch):
-    monkeypatch.setenv("AEGIS_API_KEY", "test-key")
+    monkeypatch.setenv("AEGIS_SERVICE_KEY", "test-key")
     client = TestClient(app)
 
     response = client.get(

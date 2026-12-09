@@ -22,6 +22,13 @@ data:
   # Must include the ingress host below, or Aegis answers 400 to every request through it.
   AEGIS_ALLOWED_HOSTS: aegis.example.com
 
+  # Behind the ingress every request arrives from an ingress controller pod, so the
+  # failed-key lockout, rate limits and audit log see one shared address. Set this to
+  # the network the ingress controller pods run in (your cluster's pod CIDR) so Aegis
+  # believes their X-Forwarded-For. Leave it unset if anything else can reach the
+  # control Service directly, and never use "*" unless only the proxy can reach it.
+  # AEGIS_FORWARDED_ALLOW_IPS: 10.244.0.0/16
+
   AEGIS_POLL_SECONDS: "5"
   AEGIS_DETECTION_CYCLES: "2"
   AEGIS_RESOLUTION_CYCLES: "2"

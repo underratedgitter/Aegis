@@ -44,8 +44,10 @@ written. Ports used by the other services (8000, 8081, 9091, 3100) are never aut
 
 Fault injection, approval, and execution are protected by a shared `AEGIS_API_KEY`. If none is set,
 `make start` generates one and appends it to `.env`. Paste it into the control room's **API key**
-box before using the action buttons; the key is kept in the browser's session storage. Without a
-key, `/api/chaos` and the service admin routes return 503.
+box before using the action buttons; the key is kept in the browser's session storage. `make start`
+also generates a separate `AEGIS_SERVICE_KEY`, which the control plane sends to the demo services'
+admin routes; the services never receive `AEGIS_API_KEY`. For a plain `docker compose up`, set both
+to different values. Without them, `/api/chaos` and the service admin routes return 503.
 
 The control room is the recommended demo surface. If you want traffic before injecting a fault:
 

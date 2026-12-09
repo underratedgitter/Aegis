@@ -82,6 +82,9 @@ spec:
                 name: aegis-config
             - secretRef:
                 name: aegis-secrets
+            # AEGIS_SERVICE_KEY, sent to the services' admin APIs; must differ from AEGIS_API_KEY.
+            - secretRef:
+                name: aegis-service-secrets
           # kubelet HTTP probes run from the node and would send the pod IP as the
           # Host header, which Aegis rejects. Exec probes run inside the container,
           # so they can use loopback, which is in the default allowed hosts.

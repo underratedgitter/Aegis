@@ -47,6 +47,8 @@ CONTROL="http://127.0.0.1:$CONTROL_PORT"
 CHECKOUT="http://127.0.0.1:$CHECKOUT_PORT"
 INVENTORY="http://127.0.0.1:$INVENTORY_PORT"
 KEY="${E2E_API_KEY:-$(LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c 32)}"
+# The services' admin key; distinct from KEY, which the services never receive.
+SERVICE_KEY="$(LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c 32)"
 
 WORK="$(mktemp -d)"
 EMPTY_ENV="$WORK/empty.env"
@@ -108,7 +110,7 @@ services:
 EOF
 
 dc() {
-  AEGIS_API_KEY="$KEY" docker compose -p "$PROJECT" --env-file "$EMPTY_ENV" \
+  AEGIS_API_KEY="$KEY" AEGIS_SERVICE_KEY="$SERVICE_KEY" docker compose -p "$PROJECT" --env-file "$EMPTY_ENV" \
     -f docker-compose.yml -f "$OVERRIDE" "$@"
 }
 
@@ -149,7 +151,7 @@ get() { curl -sS -m 10 -H "Authorization: Bearer $KEY" "$CONTROL$1" 2>/dev/null;
 inc() { get "/api/incidents/$1"; }
 incf() { inc "$1" | jq -r "$2" 2>/dev/null; }
 service_admin() { # URL PATH JSON
-  curl -sS -m 10 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$3" "$1$2" >/dev/null 2>&1
+  curl -sS -m 10 -X POST -H "Authorization: Bearer $SERVICE_KEY" -H 'Content-Type: application/json' -d "$3" "$1$2" >/dev/null 2>&1
 }
 clear_faults() {
   service_admin "$CHECKOUT" /admin/faults/clear '{}'
