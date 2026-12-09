@@ -15,7 +15,7 @@ spec:
     - name: aegis
       rules:
         - alert: AegisControlPlaneDown
-          expr: up{job="{{ .Values.prometheusRule.job }}"} == 0
+          expr: up{job="{{ .Values.prometheusRule.job | default (include "aegis.fullname" .) }}"} == 0
           for: 2m
           labels:
             severity: critical

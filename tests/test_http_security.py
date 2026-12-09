@@ -161,6 +161,22 @@ class TestHostHeader:
         assert client.get("/api/incidents", headers={"Host": "evil.example"}).status_code == 400
         assert client.get("/api/incidents", headers={"Host": "localhost:8000"}).status_code == 200
 
+    def test_metrics_is_scraped_by_pod_ip_but_every_other_route_is_host_checked(self, client):
+        # Prometheus scrapes a pod by IP, so its Host is the pod address, not a name.
+        pod = {"Host": "10.244.1.7:8000"}
+
+        assert client.get("/metrics", headers=pod).status_code == 200
+        for path in ("/healthz", "/readyz", "/api/incidents", "/metrics/x"):
+            assert client.get(path, headers=pod).status_code == 400, path
+
+    def test_metrics_skips_only_the_host_check_not_its_token(self, client, monkeypatch):
+        monkeypatch.setattr(control_plane, "METRICS_TOKEN", "scrape-credential-0123456789")
+        pod = {"Host": "10.244.1.7:8000"}
+
+        assert client.get("/metrics", headers=pod).status_code == 401
+        right = {**pod, "Authorization": "Bearer scrape-credential-0123456789"}
+        assert client.get("/metrics", headers=right).status_code == 200
+
     def test_the_demo_service_refuses_unknown_hosts(self):
         svc = TestClient(service.app)
         assert svc.get("/healthz", headers={"Host": "evil.example"}).status_code == 400

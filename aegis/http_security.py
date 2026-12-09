@@ -7,11 +7,12 @@ import uuid
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from starlette.requests import Request
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -98,6 +99,27 @@ async def internal_error_response(request: Request, _: Exception) -> JSONRespons
         status_code=500,
         headers=security_headers(API_CSP, request.url.scheme == "https"),
     )
+
+
+class HostCheckMiddleware(TrustedHostMiddleware):
+    """
+    The Host-header allowlist, except for the exact paths in ``exempt_paths``.
+
+    Prometheus scrapes a pod by IP, so its Host is the pod address, which no allowlist
+    can name in advance. Only the Host check is skipped; the route keeps its own auth.
+    """
+
+    def __init__(
+        self, app: ASGIApp, allowed_hosts: list[str], exempt_paths: Collection[str] = ()
+    ) -> None:
+        super().__init__(app, allowed_hosts=allowed_hosts)
+        self.exempt_paths = frozenset(exempt_paths)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"] in self.exempt_paths:
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 class SecurityHeadersMiddleware:

@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -43,6 +42,7 @@ from aegis.http_security import (
     DOCS_CSP,
     UI_CSP,
     BodyLimitMiddleware,
+    HostCheckMiddleware,
     SecurityHeadersMiddleware,
     internal_error_response,
     request_id,
@@ -570,13 +570,16 @@ def _install_hardening(application: FastAPI, cfg: Settings) -> None:
 
     Security headers wrap everything, so CORS preflights and 413s carry them too.
     The Host header is checked first of the guards: a page that DNS-rebinds its own
-    name to this address reaches the API with that name in Host, and is refused.
+    name to this address reaches the API with that name in Host, and is refused. Only
+    /metrics skips that check, because Prometheus scrapes a pod by IP; its token still applies.
     CORS sits outside the body limit so browsers can read a 413. With no
     AEGIS_CORS_ORIGINS there is no CORS middleware and browsers keep their
     same-origin default. Aegis authenticates with a bearer token, not cookies,
     so credentials stay off.
     """
-    application.add_middleware(TrustedHostMiddleware, allowed_hosts=list(cfg.allowed_hosts))
+    application.add_middleware(
+        HostCheckMiddleware, allowed_hosts=list(cfg.allowed_hosts), exempt_paths=("/metrics",)
+    )
     if cfg.cors_origins:
         application.add_middleware(
             CORSMiddleware,

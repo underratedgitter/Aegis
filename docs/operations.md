@@ -249,8 +249,13 @@ helm install aegis deploy/helm/aegis --namespace aegis \
 Ingress hosts are added to `AEGIS_ALLOWED_HOSTS` for you; any other `AEGIS_*` setting goes under
 `config` (see [Configuration](configuration.md)), and `catalog.content` mounts a
 [service catalog](catalog.md). The image defaults to the chart's `appVersion`, which
-`tests/test_helm_chart.py` keeps equal to the package version. Set `prometheusRule.enabled=true` only where the
-PrometheusRule CRD exists. Check a change with `helm lint --strict deploy/helm/aegis` and `helm template`;
+`tests/test_helm_chart.py` keeps equal to the package version. Set `prometheusRule.enabled=true` or `serviceMonitor.enabled=true` only where the
+PrometheusRule or ServiceMonitor CRD exists; `prometheusRule.job` defaults to the Service name, which is the
+job a ServiceMonitor gives the scrape. To require a token on `/metrics`, create a Secret holding it and set
+`secrets.existingMetricsSecret` (and `secrets.metricsSecretKey` if the key is not `AEGIS_METRICS_TOKEN`): the pod
+reads it as `AEGIS_METRICS_TOKEN` and the ServiceMonitor sends it. `networkPolicy.enabled=true` limits ingress to the
+control plane's port from `networkPolicy.ingressFrom` (the `monitoring` and `ingress-nginx` namespaces by default;
+needs a CNI that enforces NetworkPolicy). Pods mount no ServiceAccount token. Check a change with `helm lint --strict deploy/helm/aegis` and `helm template`;
 the test suite does both when `helm` is installed.
 
 ### Monitoring
@@ -258,7 +263,12 @@ the test suite does both when `helm` is installed.
 With kube-prometheus-stack installed, `kubectl apply -k deploy/k8s/monitoring` adds a
 ServiceMonitor that scrapes the control plane and demo services on `/metrics`. It carries
 `release: kube-prometheus-stack`; change that label to match your Prometheus
-`serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it.
+`serviceMonitorSelector`. The ServiceMonitor CRD must exist before you apply it. Prometheus scrapes a pod by its IP, which is not in
+`AEGIS_ALLOWED_HOSTS`; `/metrics` alone skips the Host-header check for that reason (its token, if set, still applies).
+
+`kubectl apply -k deploy/k8s/networkpolicy` is an optional NetworkPolicy for the Kustomize base: ingress to port 8000
+only, from the same namespace, `monitoring` and `ingress-nginx`. Edit its namespace selectors to match your cluster; it
+needs a CNI that enforces NetworkPolicy, and egress is left open.
 
 The same command adds a PrometheusRule with alerts about Aegis itself. It needs the
 PrometheusRule CRD, and its `release: kube-prometheus-stack` label must match your Prometheus

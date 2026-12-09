@@ -34,6 +34,8 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      # Aegis never calls the Kubernetes API, so the pod gets no ServiceAccount token.
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
@@ -70,6 +72,14 @@ spec:
           env:
             - name: PORT
               value: "8000"
+            {{- with .Values.secrets.existingMetricsSecret }}
+            # Only this key, not the whole Secret: it is the credential /metrics asks for.
+            - name: AEGIS_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.secrets.metricsSecretKey }}
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "aegis.fullname" . }}-config
