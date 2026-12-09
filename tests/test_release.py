@@ -16,8 +16,17 @@ HEALTH = yaml.safe_load((ROOT / ".github/workflows/weekly-health.yml").read_text
 DEPENDABOT = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
 
 
-def _commands() -> str:
-    return " ".join(step.get("run", "") for job in WORKFLOW["jobs"].values() for step in job["steps"])
+def _steps(job: str | None = None) -> list[dict]:
+    jobs = [WORKFLOW["jobs"][job]] if job else WORKFLOW["jobs"].values()
+    return [step for item in jobs for step in item["steps"]]
+
+
+def _commands(job: str | None = None) -> str:
+    return " ".join(step.get("run", "") for step in _steps(job))
+
+
+def _uses(prefix: str) -> list[dict]:
+    return [step for step in _steps() if step.get("uses", "").startswith(prefix + "@")]
 
 
 def _triggers() -> dict:
@@ -44,7 +53,7 @@ def test_the_image_label_names_the_same_license():
     assert 'org.opencontainers.image.licenses="BUSL-1.1"' in dockerfile
     # The published image takes its labels from the metadata step, which must not fall back to
     # GitHub's detected license (NOASSERTION for the BSL).
-    meta = next(step for job in WORKFLOW["jobs"].values() for step in job["steps"] if step.get("id") == "meta")
+    meta = next(step for step in _steps() if step.get("id") == "meta")
     assert "org.opencontainers.image.licenses=BUSL-1.1" in meta["with"]["labels"]
 
 
@@ -72,8 +81,72 @@ def test_release_runs_on_version_tags_only():
     triggers = _triggers()
 
     assert triggers["push"]["tags"] == ["v*.*.*"]
-    assert WORKFLOW["permissions"] == {"contents": "write", "packages": "write"}
-    assert WORKFLOW["jobs"]["publish"]["runs-on"] == "ubuntu-latest"
+    assert all(job["runs-on"] == "ubuntu-latest" for job in WORKFLOW["jobs"].values())
+
+
+def test_each_release_job_holds_only_the_permissions_it_uses():
+    jobs = WORKFLOW["jobs"]
+
+    # Nothing is granted by default; a job that forgets its own block gets no token scopes.
+    assert WORKFLOW["permissions"] == {}
+    assert jobs["verify"]["permissions"] == {"contents": "read"}
+    assert jobs["image"]["permissions"] == {"contents": "read", "packages": "write"}
+    assert jobs["release"]["permissions"] == {"contents": "write"}
+
+
+def test_the_release_stages_run_in_order():
+    jobs = WORKFLOW["jobs"]
+
+    assert "needs" not in jobs["verify"]
+    assert jobs["image"]["needs"] == "verify"
+    assert jobs["release"]["needs"] == "image"
+
+
+def test_the_changelog_is_checked_before_the_image_is_pushed():
+    # The notes are extracted in the job the image job waits for, so a tag without a changelog
+    # section fails before anything is published.
+    assert "CHANGELOG.md has no section for" in _commands("verify")
+    assert "CHANGELOG.md" not in _commands("image")
+    assert WORKFLOW["jobs"]["image"]["needs"] == "verify"
+
+
+def test_actions_are_pinned_to_commits_except_the_ones_named_in_the_note():
+    sha = re.compile(r"^[\w./-]+@[0-9a-f]{40}$")
+    # No commit for these could be resolved offline; the workflow says so and Dependabot's
+    # github-actions updates keep them current until they are pinned.
+    unresolved = {
+        "actions/setup-python",
+        "docker/setup-qemu-action",
+        "docker/metadata-action",
+        "aquasecurity/trivy-action",
+    }
+    text = (ROOT / ".github/workflows/release.yml").read_text()
+
+    for step in _steps():
+        if "uses" in step and not sha.match(step["uses"]):
+            assert step["uses"].split("@")[0] in unresolved, step["uses"]
+    assert "pin to a commit SHA" in text
+
+
+def test_release_builds_and_scans_the_image_before_it_publishes():
+    steps = _steps("image")
+    names = [step.get("name", "") for step in steps]
+    scan = next(step for step in steps if step.get("uses", "").startswith("aquasecurity/trivy-action@"))
+    push = next(step for step in steps if step.get("with", {}).get("push") is True)
+
+    assert scan["with"]["exit-code"] == "1"
+    assert scan["with"]["severity"] == "CRITICAL,HIGH"
+    assert steps.index(scan) < steps.index(push)
+    assert "Log in to GHCR" in names
+    assert names.index("Log in to GHCR") > steps.index(scan)  # no credentials until the scan passes
+
+
+def test_the_published_image_carries_an_sbom_and_provenance():
+    push = next(step for step in _steps("image") if step.get("with", {}).get("push") is True)
+
+    assert push["uses"].startswith("docker/build-push-action@")
+    assert push["with"]["sbom"] is True
+    assert push["with"]["provenance"] == "mode=max"
 
 
 def test_release_refuses_a_tag_that_does_not_match_the_package():
@@ -97,7 +170,7 @@ def test_release_checks_and_publishes_the_distributions():
 
 def test_release_pushes_a_multi_arch_image_to_ghcr():
     commands = _commands()
-    build = next(step for job in WORKFLOW["jobs"].values() for step in job["steps"] if step.get("uses") == "docker/build-push-action@v7")
+    build = next(step for step in _steps("image") if step.get("with", {}).get("push") is True)
 
     assert "ghcr.io/${GITHUB_REPOSITORY,,}" in commands
     assert build["with"]["platforms"] == "linux/amd64,linux/arm64"

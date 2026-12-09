@@ -2,7 +2,7 @@
 
 ## Webhook notifications
 
-Set `AEGIS_WEBHOOK_URL` and a secret of at least 16 characters to send signed notifications for `incident.opened`, `incident.resolved` and `incident.escalated`. Delivery runs on a bounded background queue: the engine and request path never wait for the receiver, at most 100 events are queued, and a failed delivery is retried up to `AEGIS_WEBHOOK_MAX_ATTEMPTS` times with exponential backoff for transport errors, HTTP 5xx and 429. A 4xx response is not retried.
+Set `AEGIS_WEBHOOK_URL` and a secret of at least 16 characters to send signed notifications for `incident.opened`, `incident.resolved` and `incident.escalated`. Each destination (webhook, Slack, PagerDuty) delivers on its own bounded background queue and thread: the engine and request path never wait for a receiver, a hung or slow receiver delays only its own destination, at most 100 events are queued per destination, and a failed delivery is retried up to `AEGIS_WEBHOOK_MAX_ATTEMPTS` times with exponential backoff for transport errors, HTTP 5xx and 429. A 4xx response is not retried.
 
 Every request has:
 

@@ -8,6 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+
+- `POST /api/v1/alertmanager`: an Alertmanager webhook receiver. Firing alerts open or
+  refresh one incident per `alertname` and service, resolved alerts close it, and
+  notifications work as for polled incidents. It needs the new `ingest` permission (held by
+  `responder` and above), caps untrusted label and annotation text, is audited, and the
+  incidents are findings-only (no automated fix, never auto-resolved by polling). See
+  `docs/api.md`.
+
+- `AEGIS_AUDIT_RETENTION_DAYS` prunes audit entries older than that many days in the
+  engine's hourly retention pass (default `0`: keep everything, as before). Admins can
+  also `POST /api/principals/{id}/audit-identity/erase` to remove a principal's client
+  addresses from the audit log for an erasure request; the entries stay and the erasure is
+  itself audited.
+
+- `AEGIS_METRICS_TOKEN` optionally protects `/metrics` with its own bearer token (which
+  opens that endpoint only, and `AEGIS_API_KEY` then no longer does). Unset keeps
+  `/metrics` open as before.
+
+- Prometheus alert rules for Aegis itself (`observability/aegis-alerts.yml`, loaded by the
+  Compose Prometheus, and a `PrometheusRule` in `deploy/k8s/monitoring`): control plane
+  down, engine stalled or not ok, notifications dropped, database size, and, on
+  Kubernetes, readiness, data volume and backup age. New gauge `aegis_database_size_bytes`.
 - `AEGIS_FORWARDED_ALLOW_IPS` names the reverse proxies whose `X-Forwarded-For`
   the control plane believes, so the failed-key lockout, rate limits and audit
   client address see the real client behind an ingress instead of one shared
@@ -35,6 +57,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+
+- Everything sent to the LLM investigator (the incident summary and every tool result) is
+  scrubbed first: email addresses, IP addresses, bearer and `Authorization` credentials, JWTs,
+  common API key formats, `password=`/`token=`-style values and long hex strings are replaced
+  with `[redacted:<kind>]`. Stored evidence is unchanged.
 - `SECURITY.md` lists 2.x as the supported release line; it still named 1.x.
 - **Breaking:** the control plane no longer sends `AEGIS_API_KEY` to services'
   admin APIs. It sends the new `AEGIS_SERVICE_KEY`, the demo services accept only
@@ -63,6 +90,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+
+- The engine reads a cycle's signals in parallel (at most 8 at a time, evaluated in catalog
+  order so results are unchanged) and runs investigations on a pool of 4 threads instead of
+  one thread per incident. Queued investigations are dropped at shutdown and resume on the
+  next start.
+
+- The release workflow is split into `verify`, `image` and `release` jobs with
+  per-job token scopes (nothing by default). The changelog section is required before
+  the image is built, the image is scanned with Trivy before any registry login, and the
+  published image carries an SBOM and SLSA provenance. Actions with a known commit are
+  pinned to it; four are still on version tags and the workflow says so.
 - Audit entries for `principal_create`, `principal_rotate`, `principal_disable`
   and `principal_enable` also name the affected principal and its role, and the
   audit log's action filter offers all four.
@@ -82,6 +120,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+
+- Notification delivery runs one queue and worker per destination. A hung webhook no
+  longer delays Slack or PagerDuty, and a full queue drops only its own destination's
+  events (it used to drop the rest of that event's destinations too). `GET
+  /api/notifications/status` reports `queue_depth` per destination.
 - The control plane no longer looks up a named principal's token on the event loop.
   The lookup takes the store lock, so one slow or busy database call used to hold
   up every request, `/healthz` included. It now runs in the thread pool.

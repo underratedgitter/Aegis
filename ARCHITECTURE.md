@@ -104,9 +104,11 @@ flowchart TB
 | `POST` | `/api/principals/{principal_id}/disable` | Stop a principal's token from authenticating | Yes |
 | `POST` | `/api/principals/{principal_id}/enable` | Re-enable a disabled principal | Yes |
 | `POST` | `/api/principals/{principal_id}/rotate` | Replace a principal's token | Yes |
+| `POST` | `/api/principals/{principal_id}/audit-identity/erase` | Delete the client addresses recorded in the audit log for a principal (admin) | Yes |
 | `POST` | `/api/engine/run-once` | Force engine cycle | Yes |
+| `POST` | `/api/v1/alertmanager` | Alertmanager webhook receiver: firing alerts open or refresh incidents, resolved ones close them | Yes |
 
-"Yes" means a bearer token is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The token is either the shared `AEGIS_API_KEY`, which authenticates as an admin, or a named principal's token, which grants only its role (`viewer`, `responder`, `approver` or `admin`). The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
+"Yes" means a bearer token is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The token is either the shared `AEGIS_API_KEY`, which authenticates as an admin, or a named principal's token, which grants only its role (`viewer`, `responder`, `approver` or `admin`). The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health; `AEGIS_METRICS_TOKEN` can require its own bearer token) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
 
 ## 🔄 Incident Lifecycle
 
@@ -194,7 +196,7 @@ Engine rule fires (checkout error rate > 15%, or SLO burn above its configured t
         ↓
 Incident Engine detects → Creates incident in SQLite
         ↓
-Agent Investigator runs in background thread
+Agent Investigator runs on a capped background pool (4 at once)
         ↓
   ┌─ Queries Prometheus (metrics)
   ├─ Reads JSONL logs
@@ -255,7 +257,7 @@ Status: resolved (after 2 healthy cycles)
 
 ## 🔔 Alert Rules
 
-The incident engine evaluates these in-process with the queries in `aegis/queries.py`; there are no Prometheus alerting rules. HTTP rules count only `/api/*` routes, so scrapes and health probes do not dilute them.
+The incident engine evaluates these in-process with the queries in `aegis/queries.py`; they are not Prometheus alerting rules. Separate Prometheus alerts about Aegis itself (engine stalled, notifications dropped, database size, backup age) are in `observability/aegis-alerts.yml`. HTTP rules count only `/api/*` routes, so scrapes and health probes do not dilute them.
 
 | Rule | Condition | Severity |
 |------|-----------|----------|

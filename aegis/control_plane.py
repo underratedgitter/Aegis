@@ -38,6 +38,7 @@ from aegis.http_security import (
 )
 from aegis.logging_utils import configure_logging
 from aegis.models import (
+    AlertmanagerWebhook,
     ApprovalRequest,
     ApprovalResponse,
     ChaosRequest,
@@ -223,6 +224,8 @@ def _check_rate_limit(client_ip: str, mutation: bool = False) -> None:
 API_KEY = settings.api_key
 # What the control plane presents to services' admin APIs; services never see API_KEY.
 SERVICE_KEY = settings.service_key
+# Optional credential for /metrics only; empty leaves the scrape open, as before.
+METRICS_TOKEN = settings.metrics_token.strip()
 _auth_failures = AuthFailureLimiter(settings.auth_fail_max, settings.auth_fail_window)
 # The shared key authenticates as this admin principal; named principals live in SQLite.
 SHARED_KEY_PRINCIPAL = "operator"
@@ -250,14 +253,8 @@ async def verify_api_key(request: Request) -> None:
     """
     if not API_KEY:
         return
-    client = request.client.host if request.client else "unknown"
-    retry_after = _auth_failures.retry_after(client)
-    if retry_after:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many failed authentication attempts.",
-            headers={"Retry-After": str(retry_after)},
-        )
+    client = _client_address(request)
+    _refuse_locked_out(client)
     token = presented_token(request.headers.get("Authorization", ""))
     principal = await _token_principal(request, token)
     if principal is not None:
@@ -268,6 +265,20 @@ async def verify_api_key(request: Request) -> None:
     if token is not None:
         _auth_failures.record_failure(client)
     raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+def _client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _refuse_locked_out(client: str) -> None:
+    retry_after = _auth_failures.retry_after(client)
+    if retry_after:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed authentication attempts.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 async def _token_principal(request: Request, token: str | None) -> Principal | None:
@@ -359,6 +370,11 @@ RESOLVE = [
     Depends(_bind_audit_origin),
     Depends(verify_api_key),
     Depends(require(Permission.RESOLVE)),
+]
+INGEST = [
+    Depends(_bind_audit_origin),
+    Depends(verify_api_key),
+    Depends(require(Permission.INGEST)),
 ]
 ENGINE_RUN = [
     Depends(_bind_audit_origin),
@@ -710,8 +726,20 @@ def resume_notification(destination: str) -> dict[str, Any]:
 
 
 @app.get("/metrics", include_in_schema=False)
-def prometheus_metrics() -> Response:
+def prometheus_metrics(request: Request) -> Response:
     """Prometheus exposition of the control plane's own health."""
+    if METRICS_TOKEN:
+        client = _client_address(request)
+        _refuse_locked_out(client)
+        token = presented_token(request.headers.get("Authorization", ""))
+        if token is None or not token_matches(token, METRICS_TOKEN):
+            if token is not None:
+                _auth_failures.record_failure(client)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing metrics token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
@@ -1109,6 +1137,25 @@ def rotate_principal(principal_id: int) -> dict[str, Any]:
     return {"principal": principal, "token": token}
 
 
+@app.post("/api/principals/{principal_id}/audit-identity/erase", dependencies=PRINCIPALS)
+def erase_principal_audit_identity(principal_id: int) -> dict[str, Any]:
+    """Remove a principal's client addresses from the audit log, keeping the entries.
+
+    For a data-subject erasure request: the audit trail of what was approved stays intact,
+    but the addresses the principal acted from are deleted.
+    """
+    _principals_configured()
+    principal = next((p for p in store.list_principals() if p["id"] == principal_id), None)
+    if principal is None:
+        raise HTTPException(status_code=404, detail="Principal not found")
+    erased = store.erase_audit_identity(principal["name"])
+    _audit(
+        "principal_audit_identity_erase",
+        {"principal_id": principal_id, "name": principal["name"], "entries": erased},
+    )
+    return {"principal": principal, "erased": erased}
+
+
 # ─── Chaos & Telemetry ────────────────────────────────────────────────────────
 
 @app.post("/api/chaos", response_model=ChaosResponse, dependencies=CHAOS)
@@ -1166,6 +1213,14 @@ def logs(service: str | None = Query(None, max_length=64), limit: int = 40) -> l
 def runbooks() -> list[Runbook]:
     directory = Path(settings.runbook_dir)
     return [Runbook(slug=path.stem, title=path.stem.replace("-", " ").title()) for path in sorted(directory.glob("*.md"))]
+
+
+@app.post("/api/v1/alertmanager", dependencies=INGEST)
+def alertmanager_webhook(body: AlertmanagerWebhook) -> dict[str, int]:
+    """Receive an Alertmanager webhook: firing alerts open or refresh incidents, resolved ones close them."""
+    counts = engine.ingest_alerts(body.alerts)
+    _audit("alertmanager_ingest", dict(counts))
+    return counts
 
 
 @app.post("/api/engine/run-once", dependencies=ENGINE_RUN)

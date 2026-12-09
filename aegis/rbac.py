@@ -34,6 +34,7 @@ class Permission(StrEnum):
     INVESTIGATE = "investigate"
     RESOLVE = "resolve"
     ENGINE_RUN = "engine:run"
+    INGEST = "ingest"
     APPROVE = "approve"
     EXECUTE = "execute"
     AUDIT_READ = "audit:read"
@@ -43,7 +44,13 @@ class Permission(StrEnum):
 
 
 _RESPONDER_PERMISSIONS = frozenset(
-    {Permission.READ, Permission.INVESTIGATE, Permission.RESOLVE, Permission.ENGINE_RUN}
+    {
+        Permission.READ,
+        Permission.INVESTIGATE,
+        Permission.RESOLVE,
+        Permission.ENGINE_RUN,
+        Permission.INGEST,
+    }
 )
 
 ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {

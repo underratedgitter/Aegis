@@ -211,6 +211,14 @@ class Store:
         with self.lock:
             self.db.execute("SELECT 1").fetchone()
 
+    def size_bytes(self) -> int:
+        """Size of the main database file (the write-ahead log is not counted)."""
+        with self.lock:
+            pages, page_size = self.db.execute(
+                "SELECT page_count, page_size FROM pragma_page_count, pragma_page_size"
+            ).fetchone()
+        return int(pages * page_size)
+
     def _schema_version(self) -> int:
         return int(self.db.execute("PRAGMA user_version").fetchone()[0])
 
@@ -1052,6 +1060,30 @@ class Store:
                     entry[column] = row[column]
             entries.append(entry)
         return entries, total
+
+    def prune_audit(self, *, older_than_days: int) -> int:
+        """Delete audit entries recorded more than `older_than_days` ago; returns how many."""
+        cutoff = (datetime.now(UTC) - timedelta(days=older_than_days)).isoformat()
+        with self.lock:
+            removed = self.db.execute("DELETE FROM audit_log WHERE at < ?", (cutoff,)).rowcount
+            self.db.commit()
+        return int(removed)
+
+    def erase_audit_identity(self, name: str) -> int:
+        """Drop the client address from every audit entry a principal made or was approver of.
+
+        The entries themselves stay: the record of what happened is not personal data, the
+        address it was done from is. Names match case-insensitively, as principal names do.
+        """
+        with self.lock:
+            erased = self.db.execute(
+                "UPDATE audit_log SET client_ip = NULL WHERE client_ip IS NOT NULL AND ("
+                "json_extract(detail_json, '$.principal') = ?1 COLLATE NOCASE"
+                " OR approver = ?1 COLLATE NOCASE)",
+                (name,),
+            ).rowcount
+            self.db.commit()
+        return int(erased)
 
     def incident_status_counts(self) -> dict[str, int]:
         """Number of incidents in each status."""

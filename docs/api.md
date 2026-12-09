@@ -2,7 +2,7 @@
 
 ## Useful API calls
 
-Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_API_KEY` is configured, because incidents, logs and metrics are customer data. The token is the shared `AEGIS_API_KEY` (an admin credential) or a named principal's token; the UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open. The control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
+Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_API_KEY` is configured, because incidents, logs and metrics are customer data. The token is the shared `AEGIS_API_KEY` (an admin credential) or a named principal's token; the UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open (`/metrics` can be protected with `AEGIS_METRICS_TOKEN`). The control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
 
 ### Principals and roles
 
@@ -11,7 +11,7 @@ Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_A
 | Role | Allowed |
 |------|---------|
 | `viewer` | Read incidents, logs, metrics, catalog, engine status and notification health. |
-| `responder` | Viewer plus investigate and resolve incidents, and force an engine cycle. |
+| `responder` | Viewer plus investigate and resolve incidents, force an engine cycle, and send Alertmanager webhooks. |
 | `approver` | Responder plus approve and execute remediations, and read the audit log. |
 | `admin` | Everything, including principals, chaos injection and notification settings. |
 
@@ -31,6 +31,8 @@ curl http://localhost:8000/api/principals
 curl -X POST http://localhost:8000/api/principals/2/rotate -H "Authorization: Bearer $AEGIS_API_KEY"
 curl -X POST http://localhost:8000/api/principals/2/disable -H "Authorization: Bearer $AEGIS_API_KEY"
 curl -X POST http://localhost:8000/api/principals/2/enable -H "Authorization: Bearer $AEGIS_API_KEY"
+# Erasure request: drop the client addresses recorded for principal 2 in the audit log (entries stay)
+curl -X POST http://localhost:8000/api/principals/2/audit-identity/erase -H "Authorization: Bearer $AEGIS_API_KEY"
 ```
 
 Principal management needs `AEGIS_API_KEY` set and answers 503 without it, because an unauthenticated demo must not mint credentials. Named principals are also checked only while `AEGIS_API_KEY` is set; unsetting it returns to the open demo mode described above. Treat tokens like any bearer credential: keep them out of URLs and logs.
@@ -77,6 +79,7 @@ curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
 
 Other control-plane routes:
 - `POST /api/incidents/{id}/resolve` (requires key): Close an incident by hand with `{"approver": "...", "note": "why"}` (note required, 3 to 500 characters). Allowed from `open`, `investigating`, `recommendation_pending` and `approved`; refused with 409 for `executing` (a remediation owns the incident until it finishes) and for incidents already resolved or closed. It records a `resolved` event, an `incident_resolve` audit entry and `data.resolution`. The Resolve button in the incident detail does the same after a confirmation that asks for the note. If the signal is still firing the incident reopens within `AEGIS_REOPEN_COOLDOWN_SECONDS`.
+- `POST /api/v1/alertmanager` (requires a key with the `ingest` permission, held by `responder` and above): Alertmanager webhook receiver; see [Alertmanager](#alertmanager) below.
 - `POST /api/incidents/batch/approve` (requires key): Batch-approve all incidents in `recommendation_pending`.
 - `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
 - `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
@@ -89,7 +92,7 @@ Other control-plane routes:
 - `POST /api/notifications/test` (requires key): Queue a synthetic test delivery to configured, unpaused destinations (`{"destination": "all"|"webhook"|"slack"|"pagerduty"}`). The generic webhook receives `notification.test`; PagerDuty receives a resolve for an unused test dedup key, never a trigger.
 - `POST /api/notifications/{destination}/pause` and `/resume` (require key): Stop or restart new deliveries to one destination at runtime. Already-queued events still drain, and the pause is persisted in SQLite so it survives a restart.
 - `POST /api/notifications/{destination}/windows` (requires key): Save `{"windows": "22:00-07:00,12:00-12:30"}` or reset with `{"reset": true}` the daily quiet windows for one destination. An empty list means no scheduled pause; saved hours apply immediately, persist in SQLite, and override `AEGIS_*_PAUSE_WINDOWS` until reset.
-- `GET /metrics`: The control plane's own Prometheus metrics (not part of the OpenAPI schema; Compose Prometheus scrapes it as job `control`): `aegis_engine_cycle_seconds` (histogram), `aegis_engine_cycle_failures_total{reason}`, `aegis_engine_up`, `aegis_engine_consecutive_failures`, `aegis_engine_last_success_age_seconds`, `aegis_incidents_open`, `aegis_remediation_executions_total{result}`, `aegis_notification_deliveries_total{destination,result}`, `aegis_backend_errors_total{backend}` and `aegis_breaker_open{backend}`.
+- `GET /metrics`: The control plane's own Prometheus metrics (open unless `AEGIS_METRICS_TOKEN` is set, then it needs that bearer token and no other; not part of the OpenAPI schema; Compose Prometheus scrapes it as job `control`): `aegis_engine_cycle_seconds` (histogram), `aegis_engine_cycle_failures_total{reason}`, `aegis_engine_up`, `aegis_engine_consecutive_failures`, `aegis_engine_last_success_age_seconds`, `aegis_incidents_open`, `aegis_database_size_bytes`, `aegis_remediation_executions_total{result}`, `aegis_notification_deliveries_total{destination,result}`, `aegis_backend_errors_total{backend}` and `aegis_breaker_open{backend}`.
 - `GET /api/catalog`: What Aegis watches: whether it runs the bundled demo, each catalog service and whether it has an automated fix, and the availability SLO.
 - `GET /api/metrics`: Current Prometheus snapshot of the catalog's metrics (the demo's checkout and inventory metrics by default), each with the matching signal's title, threshold and direction.
 - `GET /api/logs`: Recent structured JSON logs (`?service=checkout|inventory&limit=40`).
@@ -98,6 +101,23 @@ Other control-plane routes:
 The control plane rate-limits each caller with two separate budgets per window (`AEGIS_RATE_LIMIT_WINDOW`, default 60 seconds): reads (`GET`) allow `AEGIS_RATE_LIMIT_MAX` requests (default 600) and mutations (`POST`) allow `AEGIS_RATE_LIMIT_MUTATION_MAX` (default 30), so a few tabs polling the API cannot block Approve or Execute. A control-room tab polls about 60 requests a minute, so the read default fits roughly ten tabs. A named principal has one budget wherever it connects from, so people sharing an office or proxy address do not use each other's budget. The shared `AEGIS_API_KEY` is one credential for any number of people, so it is limited per client address, as are requests with no token or a wrong one: guessed tokens spend the address budget, and the failed-key lockout stays per address and applies even to a valid token from a locked-out address. `/`, `/static/*`, `/healthz`, `/readyz` and `/metrics` are not counted. The window uses the monotonic clock.
 
 `GET /api/overview` is computed once per poll interval (`AEGIS_POLL_SECONDS`) and shared by every caller, because it queries Prometheus, Loki and each service's admin API besides the database. The shared answer is dropped as soon as anything is written to the database, so an approval or a new incident shows on the next poll; backend and service health can be up to one poll interval old.
+
+### Alertmanager
+
+Point an Alertmanager receiver at Aegis to have Aegis track and notify on alerts you already run, without rewriting them as catalog signals. Create a `responder` principal for it (see [Principals and roles](#principals-and-roles)) and give Alertmanager its token:
+
+```yaml
+receivers:
+  - name: aegis
+    webhook_configs:
+      - url: http://aegis-control:8000/api/v1/alertmanager
+        send_resolved: true
+        http_config:
+          authorization:
+            credentials: <principal token>
+```
+
+Each distinct `alertname` plus `service` label (or `job` when there is no `service`) is one incident with the root cause `alertmanager:<alertname>[:<service>]`. A firing alert opens it or adds evidence to the open one, notifies like any incident, and reopens a recently resolved one within `AEGIS_REOPEN_COOLDOWN_SECONDS`. The `severity` label maps `critical` to critical, `error`/`high` to high, `warning`/`medium` to medium and `info`/`low` to low; anything else is medium. The title is the `summary` annotation, or the alert name. A `resolved` alert resolves its incident (set `send_resolved: true`); the polling engine never closes these itself, since it does not read their signal, so an incident whose resolved notification is lost stays open until someone resolves it by hand. They are not correlated with the catalog's polled signals, and Aegis proposes no automated fix for them: the investigation records findings only and approval is refused. Labels and annotations are untrusted: at most 20 labels (values cut to 200 characters), a 1,000-character description and a 200-character title are kept, and bodies over `AEGIS_MAX_BODY_BYTES` (default 64 KiB) are refused. The response counts what happened (`received`, `opened`, `updated`, `resolved`, `ignored`), and each call is audited as `alertmanager_ingest`.
 
 ### Demo services (Checkout & Inventory)
 

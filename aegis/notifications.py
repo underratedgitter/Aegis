@@ -37,7 +37,8 @@ TIMESTAMP_HEADER = "X-Aegis-Timestamp"
 EVENT_HEADER = "X-Aegis-Event"
 DELIVERY_HEADER = "X-Aegis-Delivery"
 
-# The queue is bounded so a receiver that stops reading cannot grow the process without limit.
+# Each destination has its own bounded queue and worker, so a receiver that stops reading
+# fills only its own queue and cannot grow the process without limit or delay the others.
 QUEUE_SIZE = 100
 # Fields safe to send to an external receiver: no evidence history, logs, or approver notes.
 INCIDENT_FIELDS = (
@@ -113,7 +114,8 @@ def verify_signature(
 class WebhookNotifier:
     """Deliver incident events to a signed webhook, Slack, and/or PagerDuty.
 
-    Delivery happens on one bounded background thread. The generic webhook
+    Each destination delivers on its own bounded background thread, so a hung receiver
+    delays only itself. The generic webhook
     carries an ``X-Aegis-Timestamp`` and an ``X-Aegis-Signature`` over
     ``<timestamp>.<body>``, so a receiver can reject replays and verify the
     payload with the shared secret. Slack and PagerDuty use their own endpoint
@@ -155,8 +157,10 @@ class WebhookNotifier:
                 connect=min(2.0, float(settings.webhook_timeout_seconds)),
             )
         )
-        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=QUEUE_SIZE)
-        self._thread: threading.Thread | None = None
+        self._queues: dict[str, queue.Queue[dict[str, Any] | None]] = {
+            name: queue.Queue(maxsize=QUEUE_SIZE) for name in DESTINATIONS
+        }
+        self._threads: dict[str, threading.Thread] = {}
         self._stop = threading.Event()
         self._stats_lock = threading.Lock()
         self._paused: set[str] = set()
@@ -172,29 +176,41 @@ class WebhookNotifier:
         }
 
     def start(self) -> None:
-        """Start the delivery thread; a disabled notifier has nothing to start."""
+        """Start one delivery thread per configured destination; a disabled notifier has none."""
         if not self.enabled:
             return
-        if self._thread is not None and self._thread.is_alive():
-            return
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="aegis-webhook", daemon=True)
-        self._thread.start()
+        for name in DESTINATIONS:
+            thread = self._threads.get(name)
+            if not self.is_configured(name) or (thread is not None and thread.is_alive()):
+                continue
+            thread = threading.Thread(
+                target=self._run, args=(name,), name=f"aegis-notify-{name}", daemon=True
+            )
+            self._threads[name] = thread
+            thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
         """Flush queued events for a bounded time, then close the HTTP client."""
-        if self._thread is None:
+        if not self._threads:
             self.close()
             return
         self._stop.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            logger.warning("Webhook queue is full at shutdown; some events may not be delivered")
-        self._thread.join(timeout)
-        if self._thread.is_alive():
-            logger.warning("Webhook worker still delivering after %.0fs; shutting down anyway", timeout)
-        self._thread = None
+        for name in self._threads:
+            try:
+                self._queues[name].put_nowait(None)
+            except queue.Full:
+                logger.warning("Notification queue %s is full at shutdown; some events may not be delivered", name)
+        deadline = time.monotonic() + timeout
+        for name, thread in self._threads.items():
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                logger.warning(
+                    "Notification worker %s still delivering after %.0fs; shutting down anyway",
+                    name,
+                    timeout,
+                )
+        self._threads = {}
         self.close()
 
     def close(self) -> None:
@@ -305,10 +321,10 @@ class WebhookNotifier:
                 "payload": payload,
             }
             try:
-                self._queue.put_nowait(job)
+                self._queues[name].put_nowait(job)
             except queue.Full:
                 self._record(name, "dropped", payload, EVENT_TEST, incident_id)
-                break
+                continue
             queued.append(name)
         return queued
 
@@ -363,22 +379,15 @@ class WebhookNotifier:
                     "payload": self.build_pagerduty_payload(event, incident, **extra),
                 }
             )
-        for index, job in enumerate(jobs):
+        for job in jobs:
+            kind = str(job["kind"])
             try:
-                self._queue.put_nowait(job)
+                self._queues[kind].put_nowait(job)
             except queue.Full:
-                for dropped in jobs[index:]:
-                    self._record(
-                        str(dropped["kind"]),
-                        "dropped",
-                        dropped.get("payload"),
-                        str(dropped.get("event") or ""),
-                        dropped.get("incident_id"),
-                    )
+                self._record(kind, "dropped", job.get("payload"), event, incident_id)
                 logger.warning(
-                    "Notification queue full; dropping %s for %s", event, incident.get("id")
+                    "Notification queue for %s full; dropping %s for %s", kind, event, incident_id
                 )
-                return
 
     @staticmethod
     def build_payload(event: str, incident: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -548,6 +557,7 @@ class WebhookNotifier:
                     "active": configured[name]
                     and name not in self._paused
                     and not scheduled_pauses[name],
+                    "queue_depth": self._queues[name].qsize(),
                     **self._stats[name],
                 }
                 for name in DESTINATIONS
@@ -555,8 +565,9 @@ class WebhookNotifier:
         upcoming = [change for change in next_changes.values() if change is not None]
         return {
             "enabled": self.enabled,
-            "worker_running": bool(self._thread and self._thread.is_alive()),
-            "queue_depth": self._queue.qsize(),
+            "worker_running": bool(self._threads)
+            and all(thread.is_alive() for thread in self._threads.values()),
+            "queue_depth": sum(item.qsize() for item in self._queues.values()),
             "timezone": self.timezone_name,
             "scheduled_pause": any(scheduled_pauses.values()),
             "next_pause_change": min(upcoming).isoformat() if upcoming else None,
@@ -639,10 +650,11 @@ class WebhookNotifier:
         )
         return False
 
-    def _run(self) -> None:
+    def _run(self, destination: str) -> None:
+        jobs = self._queues[destination]
         while True:
             try:
-                job = self._queue.get(timeout=0.2)
+                job = jobs.get(timeout=0.2)
             except queue.Empty:
                 if self._stop.is_set():
                     return
@@ -654,4 +666,4 @@ class WebhookNotifier:
             except Exception:
                 logger.exception("Notification worker failed while delivering an event")
             finally:
-                self._queue.task_done()
+                jobs.task_done()

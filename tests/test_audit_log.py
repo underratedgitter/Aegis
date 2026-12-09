@@ -130,3 +130,20 @@ class TestAuditApi:
 
     def test_audit_entries_come_from_the_database_not_process_memory(self):
         assert not hasattr(control_plane, "_audit_log")
+
+
+class TestEraseAuditIdentity:
+    def test_only_the_principals_client_addresses_are_removed(self, tmp_path):
+        local = Store(str(tmp_path / "aegis.db"))
+        local.add_audit("approve", {"principal": "ada"}, client_ip="203.0.113.1")
+        local.add_audit("execute", {"principal": "Ada"}, client_ip="203.0.113.2")
+        local.add_audit("approve", {"approver": "ada", "incident_id": "inc-1"}, client_ip="203.0.113.3")
+        local.add_audit("approve", {"principal": "grace"}, client_ip="203.0.113.4")
+
+        erased = local.erase_audit_identity("ada")
+
+        entries = {e["principal"] if "principal" in e else e["approver"]: e for e in local.audit_entries()[0]}
+        local.close()
+        assert erased == 3
+        assert "client_ip" not in entries["ada"] and "client_ip" not in entries["Ada"]
+        assert entries["grace"]["client_ip"] == "203.0.113.4"

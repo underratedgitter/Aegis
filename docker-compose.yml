@@ -43,6 +43,7 @@ services:
       AEGIS_FORWARDED_ALLOW_IPS: ${AEGIS_FORWARDED_ALLOW_IPS:-}
       AEGIS_RESOLUTION_CYCLES: ${AEGIS_RESOLUTION_CYCLES:-2}
       AEGIS_SIGNAL_EVENT_INTERVAL: ${AEGIS_SIGNAL_EVENT_INTERVAL:-60}
+      AEGIS_AUDIT_RETENTION_DAYS: ${AEGIS_AUDIT_RETENTION_DAYS:-0}
       AEGIS_RETENTION_DAYS: ${AEGIS_RETENTION_DAYS:-30}
       AEGIS_DETECTION_CYCLES: ${AEGIS_DETECTION_CYCLES:-2}
       AEGIS_BLIND_SECONDS: ${AEGIS_BLIND_SECONDS:-300}
@@ -73,6 +74,7 @@ services:
       AEGIS_API_KEY: ${AEGIS_API_KEY:-}
       AEGIS_ALLOW_UNAUTHENTICATED: ${AEGIS_ALLOW_UNAUTHENTICATED:-false}
       AEGIS_SERVICE_KEY: ${AEGIS_SERVICE_KEY:-}
+      AEGIS_METRICS_TOKEN: ${AEGIS_METRICS_TOKEN:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
       AEGIS_REMEDIATION_DRY_RUN: ${AEGIS_REMEDIATION_DRY_RUN:-false}
@@ -191,6 +193,7 @@ services:
       - --storage.tsdb.retention.time=2d
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/aegis-alerts.yml:/etc/prometheus/aegis-alerts.yml:ro
       - prometheus-data:/prometheus
     ports:
       - "${AEGIS_BIND_ADDR:-127.0.0.1}:9091:9090"

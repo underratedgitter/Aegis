@@ -19,6 +19,7 @@ from aegis.models import (
     Recommendation,
     RemediationAction,
 )
+from aegis.redact import redact_text
 from aegis.remediation import RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import BACKEND_ERRORS
 from aegis.storage import Store, utc_now
@@ -346,12 +347,14 @@ class AgentInvestigator:
             },
             {
                 "role": "user",
-                "content": json.dumps(
-                    {
-                        "incident": self._prompt_incident(incident),
-                        "task": "Investigate and propose a bounded remediation.",
-                    },
-                    default=str,
+                "content": redact_text(
+                    json.dumps(
+                        {
+                            "incident": self._prompt_incident(incident),
+                            "task": "Investigate and propose a bounded remediation.",
+                        },
+                        default=str,
+                    )
                 ),
             },
         ]
@@ -401,7 +404,7 @@ class AgentInvestigator:
                     result: Any = {"error": "Too many tool calls in one round; call skipped"}
                 else:
                     result = self._run_llm_tool(call, incident["id"])
-                content = _clip(json.dumps(result, default=str), TOOL_RESULT_MAX_CHARS)
+                content = _clip(redact_text(json.dumps(result, default=str)), TOOL_RESULT_MAX_CHARS)
                 prompt_chars += len(content)
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
             if prompt_chars > PROMPT_MAX_CHARS:

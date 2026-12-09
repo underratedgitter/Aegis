@@ -17,6 +17,7 @@ from aegis.auth import bearer_header
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.models import (
+    ALERTMANAGER_ROOT_PREFIX,
     BLIND_ROOT,
     ExecutionState,
     RemediationAction,
@@ -51,6 +52,8 @@ def no_remediation_reason(incident: dict[str, Any], catalog: Catalog = DEFAULT_C
     """
     if incident["root_cause_key"] == BLIND_ROOT:
         return "Aegis cannot read its telemetry; there is no remediation to run, restore the telemetry first"
+    if incident["root_cause_key"].startswith(ALERTMANAGER_ROOT_PREFIX):
+        return "This incident comes from an Alertmanager alert; Aegis has no automated fix for it, an operator must act"
     latest = incident["data"].get("latest_evidence")
     rule = latest.get("rule") if isinstance(latest, dict) else None
     service = catalog.liveness.get(rule) if isinstance(rule, str) else None

@@ -166,11 +166,12 @@ class FakeClock:
 def engine_for(tmp_path):
     made = []
 
-    def build(retention_days):
+    def build(retention_days, audit_retention_days=0):
         settings = Settings(
             db_path=str(tmp_path / f"db{len(made)}.sqlite"),
             runbook_dir="runbooks",
             retention_days=retention_days,
+            audit_retention_days=audit_retention_days,
         )
         engine_store = Store(settings.db_path)
         made.append(engine_store)
@@ -237,4 +238,72 @@ class TestSetting:
     def test_negative_is_refused(self, monkeypatch):
         monkeypatch.setenv("AEGIS_RETENTION_DAYS", "-1")
         with pytest.raises(SettingsError, match="AEGIS_RETENTION_DAYS"):
+            Settings()
+
+
+def backdate_audit(target, action, age_days):
+    """Record an audit entry and make it `age_days` old."""
+    target.add_audit(action, {"incident_id": "inc-1"}, client_ip="203.0.113.7")
+    with target.lock:
+        target.db.execute(
+            "UPDATE audit_log SET at = ? WHERE id = (SELECT MAX(id) FROM audit_log)",
+            (days_ago(age_days),),
+        )
+        target.db.commit()
+
+
+class TestAuditPrune:
+    def test_old_audit_entries_are_deleted_and_recent_ones_kept(self, local):
+        backdate_audit(local, "old", 400)
+        backdate_audit(local, "recent", 5)
+
+        removed = local.prune_audit(older_than_days=90)
+
+        assert removed == 1
+        assert [e["action"] for e in local.audit_entries()[0]] == ["recent"]
+
+    def test_incident_pruning_still_leaves_the_audit_log_alone(self, local):
+        backdate_audit(local, "old", 400)
+
+        local.prune(older_than_days=1)
+
+        assert local.audit_entries()[1] == 1
+
+
+class TestEnginePrunesAudit:
+    def test_a_cycle_prunes_audit_older_than_its_own_retention(self, engine_for):
+        runner, engine_store = engine_for(0, audit_retention_days=90)
+        backdate_audit(engine_store, "old", 120)
+        backdate_audit(engine_store, "recent", 10)
+
+        runner._prune_history()
+
+        assert [e["action"] for e in engine_store.audit_entries()[0]] == ["recent"]
+
+    def test_zero_keeps_the_audit_log_whatever_the_incident_retention_is(self, engine_for):
+        runner, engine_store = engine_for(30, audit_retention_days=0)
+        backdate_audit(engine_store, "ancient", 4000)
+
+        runner._prune_history()
+
+        assert engine_store.audit_entries()[1] == 1
+
+    def test_a_failing_audit_prune_does_not_fail_the_cycle(self, engine_for, monkeypatch):
+        runner, engine_store = engine_for(30, audit_retention_days=90)
+
+        def broken(**_):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(engine_store, "prune_audit", broken)
+
+        runner._prune_history()  # does not raise
+
+
+class TestAuditSetting:
+    def test_default_keeps_everything_and_negative_is_refused(self, monkeypatch):
+        monkeypatch.delenv("AEGIS_AUDIT_RETENTION_DAYS", raising=False)
+        assert Settings().audit_retention_days == 0
+
+        monkeypatch.setenv("AEGIS_AUDIT_RETENTION_DAYS", "-1")
+        with pytest.raises(SettingsError, match="AEGIS_AUDIT_RETENTION_DAYS"):
             Settings()

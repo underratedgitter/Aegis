@@ -7,20 +7,24 @@ import math
 import threading
 import time
 import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from aegis.agent import AgentInvestigator
+from aegis.alertmanager import map_alert
 from aegis.anomaly import RollingZScoreDetector
 from aegis.catalog import DEFAULT_CATALOG
-from aegis.models import BLIND_ROOT, AlertRule, Severity
+from aegis.models import ALERTMANAGER_ROOT_PREFIX, BLIND_ROOT, AlertRule, Severity
 from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
 from aegis.storage import Store, utc_now
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Sequence
 
+    from aegis.models import AlertmanagerAlert
     from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.telemetry import Telemetry
@@ -28,6 +32,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SHUTDOWN_JOIN_SECONDS = 15.0
+
+# Signals are read in parallel, so a slow Prometheus costs one round trip per cycle instead of
+# one per rule; the bound keeps a large catalog from opening a flood of connections.
+READ_WORKERS = 8
+
+# Investigations (an LLM call can take a minute) run on this many threads; the rest queue, so a
+# burst of incidents cannot start a thread each.
+MAX_INVESTIGATIONS = 4
 
 # How many incidents to scan for a recently resolved one to reopen.
 RECENT_INCIDENT_LOOKBACK = 1000
@@ -92,6 +104,9 @@ class IncidentEngine:
         self.agent = AgentInvestigator(settings, store, telemetry)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Investigations wait here for one of at most MAX_INVESTIGATIONS daemon workers, which
+        # exist only while there is work, so an idle engine holds no threads.
+        self._investigation_queue: deque[str] = deque()
         self._investigations: set[threading.Thread] = set()
         self._investigations_lock = threading.Lock()
         self._misses: dict[str, int] = {}
@@ -127,13 +142,19 @@ class IncidentEngine:
         """
         self._stop.set()
         deadline = time.monotonic() + timeout
-        with self._investigations_lock:
-            workers = [*self._investigations]
+        # The loop goes first: it is the only thing that starts investigations.
         if self._thread:
-            workers.append(self._thread)
-        for worker in workers:
+            self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._investigations_lock:
+            # Queued investigations are dropped: their incidents are still "investigating", so
+            # the next start resumes them.
+            self._investigation_queue.clear()
+            running = [*self._investigations]
+        for worker in running:
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
-        if any(worker.is_alive() for worker in workers):
+        if any(worker.is_alive() for worker in running) or (
+            self._thread and self._thread.is_alive()
+        ):
             logger.warning("incident engine still busy after %.0fs; shutting down anyway", timeout)
 
     def _resume_interrupted_investigations(self) -> None:
@@ -247,7 +268,14 @@ class IncidentEngine:
         which is healthy. When that cannot be confirmed it is missing data, which says
         nothing about health.
         """
-        readings = {rule.name: self._read(rule) for rule in self.rules}
+        # map() yields in rule order, so the result does not depend on which read finishes first.
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(READ_WORKERS, len(self.rules))), thread_name_prefix="aegis-read"
+        ) as pool:
+            readings = {
+                rule.name: reading
+                for rule, reading in zip(self.rules, pool.map(self._read, self.rules), strict=True)
+            }
         resolved: dict[str, Reading] = {}
         for name, reading in readings.items():
             empty = reading.available and reading.value is None
@@ -371,6 +399,43 @@ class IncidentEngine:
             self._spawn_investigation(incident["id"])
         return incident
 
+    def ingest_alerts(self, alerts: Sequence[AlertmanagerAlert]) -> dict[str, int]:
+        """File Alertmanager alerts as incidents, and resolve the ones it says have resolved.
+
+        Each distinct alertname and service is one incident, opened or refreshed like a polled
+        signal (so notifications and reopening behave the same). The polling engine never reads
+        these signals, so Alertmanager's `resolved` is the only thing that closes them.
+        """
+        counts = {"received": len(alerts), "opened": 0, "updated": 0, "resolved": 0, "ignored": 0}
+        for alert in alerts:
+            mapped = map_alert(alert)
+            if mapped is None:
+                counts["ignored"] += 1
+            elif alert.status == "resolved":
+                counts["resolved" if self._resolve_external(mapped.root) else "ignored"] += 1
+            else:
+                existed = self.store.find_active_by_root(mapped.root) is not None
+                self._record(mapped.root, mapped.title, mapped.severity, mapped.evidence)
+                counts["updated" if existed else "opened"] += 1
+        return counts
+
+    def _resolve_external(self, root: str) -> bool:
+        """Resolve the active incident for an alert Alertmanager reports resolved."""
+        incident = self.store.find_active_by_root(root)
+        if incident is None:
+            return False
+        resolved = self.store.merge_incident(
+            incident["id"],
+            status="resolved",
+            resolved_at=utc_now(),
+            only_if_status=AUTO_RESOLVABLE | {"investigating"},
+        )
+        if not resolved:
+            return False
+        self.store.add_event(incident["id"], "resolved", "Alertmanager reports the alert resolved")
+        self._notify(EVENT_RESOLVED, resolved, resolution="alertmanager")
+        return True
+
     def _reopen_recent(self, root: str) -> bool:
         """Reopen the incident for this root cause if it resolved within the cooldown."""
         cooldown = self.settings.reopen_cooldown_seconds
@@ -420,19 +485,33 @@ class IncidentEngine:
         )
 
     def _spawn_investigation(self, incident_id: str) -> None:
-        """Investigate in a background thread that `stop()` can wait for."""
+        """Queue an investigation for the capped workers; `stop()` waits for the running ones.
 
-        def work() -> None:
-            try:
-                self._investigate(incident_id)
-            finally:
-                with self._investigations_lock:
-                    self._investigations.discard(threading.current_thread())
-
-        worker = threading.Thread(target=work, name=f"investigate-{incident_id}", daemon=True)
+        The workers are daemon threads, as they always were: an investigation stuck in a slow
+        LLM call must not hold the process open past the shutdown grace.
+        """
         with self._investigations_lock:
+            if len(self._investigations) >= MAX_INVESTIGATIONS:
+                self._investigation_queue.append(incident_id)
+                return
+            worker = threading.Thread(
+                target=self._investigation_worker,
+                args=(incident_id,),
+                name=f"aegis-investigate-{len(self._investigations)}",
+                daemon=True,
+            )
             self._investigations.add(worker)
-        worker.start()
+            worker.start()
+
+    def _investigation_worker(self, incident_id: str) -> None:
+        """Investigate `incident_id`, then take queued investigations until there are none."""
+        while True:
+            self._investigate(incident_id)
+            with self._investigations_lock:
+                if not self._investigation_queue:
+                    self._investigations.discard(threading.current_thread())
+                    return
+                incident_id = self._investigation_queue.popleft()
 
     def _investigate(self, incident_id: str) -> None:
         """Run agent investigation in a background thread; it never dies with the incident stuck."""
@@ -463,7 +542,12 @@ class IncidentEngine:
         accumulates misses nor resolves, so a Prometheus outage cannot close it.
         """
         active = self.store.active_incidents()
-        active_ids = {incident["id"] for incident in active}
+        # Alertmanager incidents are closed by Alertmanager, not by this engine's silence.
+        active_ids = {
+            incident["id"]
+            for incident in active
+            if not incident["root_cause_key"].startswith(ALERTMANAGER_ROOT_PREFIX)
+        }
 
         degraded = {
             incident["id"]
@@ -528,22 +612,35 @@ class IncidentEngine:
             self._misses.pop(incident_id, None)
 
     def _prune_history(self) -> None:
-        """Delete resolved history older than AEGIS_RETENTION_DAYS, at most hourly.
+        """Delete resolved history older than AEGIS_RETENTION_DAYS and audit entries older than
+        AEGIS_AUDIT_RETENTION_DAYS, at most hourly.
 
         Never raises: a failed prune is retried next hour and must not fail a cycle.
         """
         days = self.settings.retention_days
+        audit_days = self.settings.audit_retention_days
         now = self._clock()
-        if days <= 0 or (self._last_prune is not None and now - self._last_prune < PRUNE_INTERVAL_SECONDS):
+        if (days <= 0 and audit_days <= 0) or (
+            self._last_prune is not None and now - self._last_prune < PRUNE_INTERVAL_SECONDS
+        ):
             return
         self._last_prune = now
-        try:
-            removed = self.store.prune(older_than_days=days)
-        except Exception:
-            logger.exception("Pruning history older than %d days failed", days)
-            return
-        if removed["incidents"]:
-            logger.info("Pruned history older than %d days: %s", days, removed)
+        if days > 0:
+            try:
+                removed = self.store.prune(older_than_days=days)
+            except Exception:
+                logger.exception("Pruning history older than %d days failed", days)
+            else:
+                if removed["incidents"]:
+                    logger.info("Pruned history older than %d days: %s", days, removed)
+        if audit_days > 0:
+            try:
+                audit_removed = self.store.prune_audit(older_than_days=audit_days)
+            except Exception:
+                logger.exception("Pruning audit entries older than %d days failed", audit_days)
+            else:
+                if audit_removed:
+                    logger.info("Pruned %d audit entries older than %d days", audit_removed, audit_days)
 
     def _note_degraded(self, degraded: set[str]) -> None:
         """Record once per outage that an incident's signal cannot be read."""
