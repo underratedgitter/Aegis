@@ -82,6 +82,44 @@ jobs:
           AEGIS_REQUIRE_BROWSER: '1'
         run: pytest -q tests/test_browser_smoke.py
 
+  helm:
+    name: helm chart
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements.lock
+          pip install -e ".[dev]"
+
+      # The Ubuntu runners ship Helm; this fails loudly if that ever stops being true.
+      - name: Lint and render the chart
+        run: |
+          helm version --short
+          helm lint --strict deploy/helm/aegis
+          # Everything optional switched on, so each template is rendered and linted.
+          opts=(--set serviceMonitor.enabled=true --set prometheusRule.enabled=true
+                --set networkPolicy.enabled=true --set ingress.enabled=true
+                --set secrets.existingMetricsSecret=aegis-metrics)
+          helm lint --strict deploy/helm/aegis "${opts[@]}"
+          helm template aegis deploy/helm/aegis "${opts[@]}" > /dev/null
+
+      # AEGIS_REQUIRE_HELM turns a missing helm into a failure instead of the skip the
+      # unit suite uses.
+      - name: Run the chart tests
+        env:
+          AEGIS_REQUIRE_HELM: '1'
+        run: pytest -q tests/test_helm_chart.py
+
   docker:
     name: compose and image
     runs-on: ubuntu-latest
