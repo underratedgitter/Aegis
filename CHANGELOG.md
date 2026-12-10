@@ -143,6 +143,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A crashed investigation's timeline entry shows the error class (and Aegis's own messages)
+  instead of the raw exception text, which for library errors could carry URLs and credentials.
+- Batch approval skips incidents that have no automated fix (the service is not answering
+  scrapes, or the incident came from Alertmanager), as approving one by one already refused them.
 - `/metrics` no longer answers 400 to a Prometheus that scrapes the pod by IP: it skips the
   Host-header allowlist (and only that; `AEGIS_METRICS_TOKEN` still applies) while every
   other route stays checked.

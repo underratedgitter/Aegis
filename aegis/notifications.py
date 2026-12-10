@@ -108,7 +108,8 @@ def verify_signature(
         timestamp.encode("utf-8") + b"." + body,
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    # Compare bytes: compare_digest raises on a str that holds non-ASCII characters.
+    return hmac.compare_digest(expected.encode(), signature.encode())
 
 
 class WebhookNotifier:

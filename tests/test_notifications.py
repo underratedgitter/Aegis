@@ -241,6 +241,15 @@ def test_signature_verification_rejects_tampering_and_stale_timestamps():
     assert not verify_signature(secret, "soon", body, signature)
 
 
+def test_signature_verification_rejects_a_non_ascii_signature_header_instead_of_raising():
+    # HTTP servers hand header text to the receiver, so a forged value can hold any character.
+    timestamp = "1700000000"
+
+    assert not verify_signature(
+        "0123456789abcdef", timestamp, b"{}", "sha256=caf\u00e9", now=1700000000
+    )
+
+
 def test_slack_payload_escapes_mentions_and_includes_resolution_context():
     incident = {
         "id": "inc-1",

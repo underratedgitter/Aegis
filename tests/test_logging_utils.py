@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from aegis.logging_utils import JsonFormatter, QueryRedactingFilter, configure_logging
+from aegis.logging_utils import JsonFormatter, QueryRedactingFilter, configure_logging, log_safe
 
 
 @pytest.fixture
@@ -19,6 +19,15 @@ def restore_aegis_logger():
     logger.handlers[:] = saved[0]
     logger.setLevel(saved[1])
     logger.propagate = saved[2]
+
+
+class TestLogSafe:
+    def test_line_breaks_become_visible_escapes(self):
+        assert log_safe("a\r\nb\nc") == "a\\r\\nb\\nc"
+
+    def test_other_values_are_stringified_and_plain_text_is_unchanged(self):
+        assert log_safe({"note": "ok"}) == "{'note': 'ok'}"
+        assert log_safe(None) == "None"
 
 
 class TestJsonFormatter:

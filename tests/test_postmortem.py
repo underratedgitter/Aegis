@@ -83,6 +83,19 @@ def test_postmortem_includes_the_timeline_evidence_and_outcome():
     assert "Confirm the dependency error rate" in markdown
 
 
+def test_postmortem_shows_no_duration_when_the_timestamps_cannot_be_compared():
+    incident = {
+        "id": "inc-mixed-zones",
+        "title": "Imported incident",
+        "first_seen": "2026-01-01T00:00:00",
+        "resolved_at": "2026-01-01T00:01:00+00:00",
+    }
+
+    markdown = render_postmortem(incident, [])
+
+    assert "| Duration | — |" in markdown
+
+
 def test_postmortem_quotes_manual_resolution_notes():
     incident = _finish("inc-postmortem-manual")
     store.merge_incident(

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from aegis.breaker import CircuitBreaker
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
+from aegis.logging_utils import log_safe
 from aegis.models import (
     Evidence,
     Investigation,
@@ -124,7 +125,7 @@ class AgentInvestigator:
                         result["recommendation"], self.catalog.faults_by_target
                     )
             except Exception as exc:
-                logger.warning("LLM investigation of %s failed: %s", incident_id, exc)
+                logger.warning("LLM investigation of %s failed: %s", log_safe(incident_id), log_safe(exc))
                 result = self._local_investigation(incident)
                 result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
                 result["fallback_reason"] = _clip(error_summary(exc), FALLBACK_REASON_MAX_CHARS)
@@ -263,7 +264,7 @@ class AgentInvestigator:
         try:
             return self._call_tool(name, arguments, incident_id)
         except Exception as exc:
-            logger.warning("Tool %s failed for %s: %s", name, incident_id, exc)
+            logger.warning("Tool %s failed for %s: %s", log_safe(name), log_safe(incident_id), log_safe(exc))
             return default
 
     @staticmethod
@@ -420,7 +421,9 @@ class AgentInvestigator:
                 raise ValueError("Tool arguments must be a JSON object")
             return self._call_tool(call.function.name, arguments, incident_id)
         except Exception as exc:
-            logger.warning("LLM tool %s failed for %s: %s", call.function.name, incident_id, exc)
+            logger.warning(
+                "LLM tool %s failed for %s: %s", log_safe(call.function.name), log_safe(incident_id), log_safe(exc)
+            )
             return {"error": _clip(error_summary(exc), 300)}
 
     @staticmethod

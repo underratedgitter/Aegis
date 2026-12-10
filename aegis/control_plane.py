@@ -47,7 +47,7 @@ from aegis.http_security import (
     internal_error_response,
     request_id,
 )
-from aegis.logging_utils import QueryRedactingFilter, configure_logging
+from aegis.logging_utils import QueryRedactingFilter, configure_logging, log_safe
 from aegis.models import (
     AlertmanagerWebhook,
     ApprovalRequest,
@@ -184,7 +184,7 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     try:
         store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
     except sqlite3.Error:
-        logger.exception("audit entry %s could not be written: %s", action, detail)
+        logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
 
 
 remediation = RemediationExecutor(
@@ -901,6 +901,8 @@ def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, 
     pending = [i for i in store.active_incidents() if i["status"] == "recommendation_pending"]
     approved = []
     for inc in pending:
+        if no_remediation_reason(inc, settings.catalog):
+            continue
         rec = inc["data"].get("recommendation") or {}
         try:
             remediation.ensure_permitted(rec)

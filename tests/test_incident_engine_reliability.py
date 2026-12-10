@@ -4,6 +4,8 @@ import sqlite3
 import threading
 import time
 
+import httpx
+
 from aegis.incidents import RULES, IncidentEngine
 from aegis.queries import CHECKOUT_ERROR_RATE, INVENTORY_DEPENDENCY_ERRORS
 from aegis.settings import Settings
@@ -156,7 +158,24 @@ def test_a_crashing_investigation_is_recorded_and_releases_the_incident(tmp_path
     engine._investigate("inc-1")
 
     assert store.get_incident("inc-1")["status"] == "open"
-    assert [e["message"] for e in store.events("inc-1") if e["kind"] == "agent_error"] == ["llm exploded"]
+    assert [e["message"] for e in store.events("inc-1") if e["kind"] == "agent_error"] == ["RuntimeError: llm exploded"]
+
+
+def test_a_library_error_is_recorded_without_its_url_or_credentials(tmp_path):
+    class LeakyAgent:
+        def investigate(self, incident_id):
+            raise httpx.ConnectError("connect to http://user:s3cret@10.0.0.7:9090/api failed")
+
+    engine, store = _engine(tmp_path, ScriptedTelemetry())
+    engine.agent = LeakyAgent()
+    del engine._investigate
+    store.upsert_incident("inc-1", "t", "high", "service:x", {})
+    store.update_incident("inc-1", status="investigating")
+
+    engine._investigate("inc-1")
+
+    messages = [e["message"] for e in store.events("inc-1") if e["kind"] == "agent_error"]
+    assert messages == ["ConnectError"]
 
 
 def test_a_crashing_investigation_does_not_reopen_an_incident_that_moved_on(tmp_path):

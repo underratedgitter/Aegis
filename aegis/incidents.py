@@ -17,6 +17,7 @@ from aegis.agent import AgentInvestigator
 from aegis.alertmanager import map_alert
 from aegis.anomaly import RollingZScoreDetector
 from aegis.catalog import DEFAULT_CATALOG
+from aegis.errors import error_summary
 from aegis.models import ALERTMANAGER_ROOT_PREFIX, BLIND_ROOT, AlertRule, Severity
 from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
 from aegis.storage import Store, utc_now
@@ -520,7 +521,7 @@ class IncidentEngine:
         except Exception as exc:
             logger.exception("Investigation of %s failed", incident_id)
             try:
-                self.store.add_event(incident_id, "agent_error", str(exc))
+                self.store.add_event(incident_id, "agent_error", error_summary(exc))
                 # Back to open so it can resolve or be re-investigated; a status that
                 # already moved on (approved, resolved) is left alone.
                 self.store.transition_status(incident_id, "investigating", "open")

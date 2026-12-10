@@ -100,6 +100,55 @@ def _setup(tmp_path, telemetry=None):
     return AgentInvestigator(settings, store, telemetry), store, telemetry
 
 
+def test_a_model_error_with_line_breaks_is_logged_on_one_line(tmp_path, llm):
+    import logging
+
+    llm.script = [ValueError("bad\nFAKE log line")]
+    agent, _, _ = _setup(tmp_path)
+    messages = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    handler = Capture()
+    agent_module.logger.addHandler(handler)
+    try:
+        agent.investigate("inc-1")
+    finally:
+        agent_module.logger.removeHandler(handler)
+
+    [message] = [m for m in messages if "LLM investigation" in m]
+    assert "\n" not in message
+    assert "bad\\nFAKE log line" in message
+
+
+def test_a_tool_name_with_line_breaks_from_the_model_is_logged_on_one_line(tmp_path, llm):
+    import logging
+
+    llm.script = [
+        _response(tool_calls=[_tool_call("rm\nFAKE log line", "{}", "a")]),
+        _response(json.dumps(VALID_ANSWER)),
+    ]
+    agent, _, _ = _setup(tmp_path)
+    messages = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    handler = Capture()
+    agent_module.logger.addHandler(handler)
+    try:
+        agent.investigate("inc-1")
+    finally:
+        agent_module.logger.removeHandler(handler)
+
+    [message] = [m for m in messages if "LLM tool" in m]
+    assert "\n" not in message
+    assert "rm\\nFAKE log line" in message
+
+
 def test_openai_client_has_a_bounded_timeout_and_retry_count(tmp_path, llm):
     llm.script = [_response(json.dumps(VALID_ANSWER))]
     agent, _, _ = _setup(tmp_path)
