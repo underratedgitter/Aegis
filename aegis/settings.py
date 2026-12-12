@@ -794,6 +794,10 @@ class Settings:
             namespaces=frozenset(self.kubernetes_namespaces),
             min_replicas=self.kubernetes_min_replicas,
             max_replicas=self.kubernetes_max_replicas,
+            api_url=self.kubernetes_api_url,
+            token_file=self.kubernetes_token_file,
+            ca_file=self.kubernetes_ca_file,
+            timeout_seconds=self.remediation_timeout_seconds,
         )
 
     @property

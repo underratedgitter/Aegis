@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from aegis.catalog import KubernetesSpec
-    from aegis.settings import Settings
 
 RESTART_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
 # Written on the Deployment by a rollback: the idempotency key of the approval that rolled it back.
@@ -57,20 +56,23 @@ class KubernetesScope:
     namespaces: frozenset[str]
     min_replicas: int
     max_replicas: int
+    api_url: str
+    token_file: str
+    ca_file: str
+    timeout_seconds: float
 
 
 class KubernetesClient:
     """The API server calls behind the three actions. Every method is safe to repeat."""
 
-    def __init__(self, settings: Settings, *, transport: httpx.BaseTransport | None = None):
-        self._token_file = Path(settings.kubernetes_token_file)
+    def __init__(self, scope: KubernetesScope, *, transport: httpx.BaseTransport | None = None):
+        self._token_file = Path(scope.token_file)
         verify: ssl.SSLContext | bool = True
-        if transport is None and settings.kubernetes_api_url.startswith("https://"):
-            ca_file = settings.kubernetes_ca_file.strip()
-            verify = ssl.create_default_context(cafile=ca_file or None)
+        if transport is None and scope.api_url.startswith("https://"):
+            verify = ssl.create_default_context(cafile=scope.ca_file.strip() or None)
         self._client = httpx.Client(
-            base_url=settings.kubernetes_api_url.rstrip("/"),
-            timeout=httpx.Timeout(float(settings.remediation_timeout_seconds), connect=CONNECT_TIMEOUT_SECONDS),
+            base_url=scope.api_url.rstrip("/"),
+            timeout=httpx.Timeout(float(scope.timeout_seconds), connect=CONNECT_TIMEOUT_SECONDS),
             verify=verify,
             transport=transport,
         )

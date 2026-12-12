@@ -149,7 +149,7 @@ class RemediationExecutor:
         self.targets = self.catalog.remediation_targets
         self.faults_by_target = self.catalog.faults_by_target
         self.kubernetes_scope = settings.kubernetes_scope
-        self.kubernetes = kubernetes or (KubernetesClient(settings) if self.kubernetes_scope else None)
+        self.kubernetes = kubernetes or (KubernetesClient(self.kubernetes_scope) if self.kubernetes_scope else None)
         self._stop = threading.Event()
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()

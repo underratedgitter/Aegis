@@ -195,7 +195,7 @@ def make_settings(tmp_path, token_file, **overrides):
 def build(tmp_path, token_file, cluster, *, telemetry=None, **overrides):
     settings = make_settings(tmp_path, token_file, **overrides)
     store = Store(settings.db_path)
-    client = KubernetesClient(settings, transport=httpx.MockTransport(cluster.handle))
+    client = KubernetesClient(settings.kubernetes_scope, transport=httpx.MockTransport(cluster.handle))
     return RemediationExecutor(settings, store, telemetry=telemetry, kubernetes=client), store
 
 
@@ -553,7 +553,7 @@ def test_the_audit_entry_names_the_kubernetes_action(tmp_path, token_file, clust
     audit = []
     settings = make_settings(tmp_path, token_file)
     store = Store(settings.db_path)
-    client = KubernetesClient(settings, transport=httpx.MockTransport(cluster.handle))
+    client = KubernetesClient(settings.kubernetes_scope, transport=httpx.MockTransport(cluster.handle))
     executor = RemediationExecutor(settings, store, audit=lambda kind, detail: audit.append((kind, detail)), kubernetes=client)
     approve(store, SCALE)
 
