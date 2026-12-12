@@ -1,8 +1,8 @@
 """SQLite storage with proper type hints and connection management.
 
 `Store` is the SQLite backend and the default. `aegis.pg_storage.PostgresStore` subclasses it
-for PostgreSQL and overrides only what is dialect-specific; `open_store` picks one from the
-settings.
+for PostgreSQL and overrides only what is dialect-specific; `aegis.database.open_store` picks
+one from the settings.
 """
 
 from __future__ import annotations
@@ -18,8 +18,6 @@ from aegis.models import ExecutionState, Severity
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
-
-    from aegis.settings import Settings
 
 try:
     import psycopg
@@ -38,26 +36,34 @@ class Cursor(Protocol):
     """The part of a DB-API cursor the store reads results from."""
 
     @property
-    def rowcount(self) -> int: ...
+    def rowcount(self) -> int:
+        """Rows changed by the last statement."""
 
-    def fetchone(self) -> Any: ...
+    def fetchone(self) -> Any:
+        """The next row, or None."""
 
-    def fetchall(self) -> Any: ...
+    def fetchall(self) -> Any:
+        """All remaining rows."""
 
 
 class Database(Protocol):
     """The part of a DB-API connection the store uses; sqlite3.Connection satisfies it."""
 
     @property
-    def total_changes(self) -> int: ...
+    def total_changes(self) -> int:
+        """Rows changed since the connection opened."""
 
-    def execute(self, sql: str, parameters: Sequence[Any] = ..., /) -> Cursor: ...
+    def execute(self, sql: str, parameters: Sequence[Any] = ..., /) -> Cursor:
+        """Run one statement."""
 
-    def commit(self) -> None: ...
+    def commit(self) -> None:
+        """End the transaction, keeping its changes."""
 
-    def rollback(self) -> None: ...
+    def rollback(self) -> None:
+        """End the transaction, discarding its changes."""
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Close the connection."""
 
 
 BUSY_TIMEOUT_MS = 10_000
@@ -1184,17 +1190,6 @@ class Store:
         """Close the database connection, checkpointing the WAL into the main file."""
         with self.lock:
             self.db.close()
-
-
-def open_store(settings: Settings) -> Store:
-    """The configured store: PostgreSQL when `AEGIS_DATABASE_URL` is set, else SQLite at `db_path`."""
-    if settings.database_url:
-        from aegis.pg_storage import PostgresStore
-
-        return PostgresStore(
-            settings.database_url, settings.max_evidence_history, settings.signal_event_interval
-        )
-    return Store(settings.db_path, settings.max_evidence_history, settings.signal_event_interval)
 
 
 def backup_database(source: str, dest: str) -> str:

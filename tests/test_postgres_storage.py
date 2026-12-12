@@ -384,8 +384,9 @@ class TestPostgres:
 
         assert store.size_bytes() > 0
         assert store.change_count > before
+        after = store.change_count
         store.ping()
-        assert store.change_count == store.change_count
+        assert store.change_count == after
         store.close()
 
     def test_an_idle_store_holds_no_open_transaction(self, postgres_url):

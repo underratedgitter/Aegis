@@ -5,8 +5,9 @@ import sys
 import pytest
 
 from aegis import storage
+from aegis.database import open_store
 from aegis.settings import Settings, SettingsError
-from aegis.storage import MIGRATIONS, Store, open_store
+from aegis.storage import MIGRATIONS, Store
 
 URL = "postgresql://aegis:s3cret-pw@db.internal:5432/aegis"
 

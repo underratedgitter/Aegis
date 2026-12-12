@@ -36,6 +36,7 @@ from aegis import __version__
 from aegis.agent import LLM_BREAKER_COOLDOWN_SECONDS, LLM_BREAKER_FAILURES, AgentInvestigator
 from aegis.auth import AuthFailureLimiter, bearer_header, presented_token, token_matches
 from aegis.breaker import CircuitBreaker
+from aegis.database import open_store
 from aegis.errors import error_summary
 from aegis.http_security import (
     DOCS_CSP,
@@ -100,7 +101,6 @@ from aegis.storage import (
     DATABASE_ERRORS,
     DEFAULT_EVENT_LIMIT,
     INTEGRITY_ERRORS,
-    open_store,
     utc_now,
 )
 from aegis.supervisor import EngineStatus, SupervisedEngine

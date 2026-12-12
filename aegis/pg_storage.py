@@ -24,8 +24,6 @@ from aegis.storage import Store
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
-    from aegis.storage import Cursor
-
 CONNECT_TIMEOUT_SECONDS = 10
 # Held for the length of a migration so replicas starting together apply each one once.
 MIGRATION_LOCK_ID = 0x41454731  # "AEG1"
@@ -203,7 +201,7 @@ class Connection:
             prepare_threshold=None,  # no server-side statements, so a pooler in front is fine
         )
 
-    def execute(self, sql: str, parameters: Sequence[Any] = ()) -> Cursor:
+    def execute(self, sql: str, parameters: Sequence[Any] = ()) -> Any:
         try:
             cursor = self._conn.execute(translate(sql), tuple(map(_clean, parameters)))
         except psycopg.Error:
