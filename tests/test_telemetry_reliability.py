@@ -1,8 +1,7 @@
 """Prometheus calls time out, retry transient failures with backoff, and fail fast during an outage."""
 
-from typing import ClassVar
-
 import logging
+from typing import ClassVar
 
 import httpx
 import pytest
