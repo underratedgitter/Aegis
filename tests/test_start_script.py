@@ -1,6 +1,7 @@
 """scripts/start.sh: preflight checks and the first-run output, with Docker and curl stubbed."""
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -27,7 +28,9 @@ def _tools(tmp_path: Path, *, missing: tuple[str, ...] = (), compose_ok: bool = 
     if "curl" not in missing:
         _stub(bin_dir, "curl")
     if "docker" not in missing:
-        compose = "" if compose_ok else 'if [ "$1" = compose ] && [ "$2" = version ]; then exit 1; fi;'
+        compose = (
+            "" if compose_ok else 'if [ "$1" = compose ] && [ "$2" = version ]; then exit 1; fi;'
+        )
         _stub(bin_dir, "docker", f'{compose} [ "$1" = info ] && echo 27.0.0; exit 0')
     return bin_dir
 
@@ -79,14 +82,23 @@ def test_preflight_tells_a_missing_compose_plugin_from_missing_docker(tmp_path):
     assert "Docker is not installed" not in result.stderr
 
 
-def _start(tmp_path: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
+def _start(
+    tmp_path: Path, bin_dir: Path, *, isolated: bool = False
+) -> subprocess.CompletedProcess[str]:
     """Run a copy of scripts/ in tmp_path so the .env it writes stays out of the repo."""
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     for name in ("start.sh", "ports.sh", "preflight.sh"):
         (scripts / name).write_text((SCRIPTS / name).read_text())
+    path = f"{bin_dir}:/usr/bin:/bin"
+    if isolated:
+        # A runner with a real docker in /usr/bin would hide the "missing docker" case.
+        dirname = shutil.which("dirname")
+        assert dirname is not None
+        (bin_dir / "dirname").symlink_to(dirname)
+        path = str(bin_dir)
     env = {
-        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "PATH": path,
         "OPEN_BROWSER": "0",
         "GRAFANA_PORT": "3001",
         "CHECKOUT_PORT": "8080",
@@ -97,7 +109,7 @@ def _start(tmp_path: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
 
 
 def test_start_stops_at_preflight_before_touching_the_env_file(tmp_path):
-    result = _start(tmp_path, _tools(tmp_path, missing=("docker",)))
+    result = _start(tmp_path, _tools(tmp_path, missing=("docker",)), isolated=True)
 
     assert result.returncode == 1
     assert "Docker is not installed" in result.stderr
