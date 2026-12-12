@@ -1054,7 +1054,7 @@ function readyRows(ready) {
 }
 
 const ENGINE_TONES = {ok: true, degraded: "warn"};
-const NOTIFICATION_LABELS = {webhook: "Signed webhook", slack: "Slack", pagerduty: "PagerDuty"};
+const NOTIFICATION_LABELS = {webhook: "Signed webhook", slack: "Slack", pagerduty: "PagerDuty", opsgenie: "Opsgenie", teams: "Microsoft Teams", email: "Email"};
 
 function notificationRows(status) {
   const rows = [];
@@ -1091,7 +1091,7 @@ function notificationControls(status) {
   if (!can("notifications")) return '<span class="muted">Your role cannot change notification settings.</span>';
   const destinations = Object.entries(status.destinations ?? {}).filter(([, item]) => item.configured);
   if (!destinations.length) {
-    return `<span class="muted">Configure AEGIS_WEBHOOK_URL, AEGIS_SLACK_WEBHOOK_URL or AEGIS_PAGERDUTY_ROUTING_KEY to enable notifications.</span>`;
+    return `<span class="muted">Configure a webhook, Slack, PagerDuty, Opsgenie, Teams or email destination to enable notifications; see docs/notifications.md.</span>`;
   }
   const disabled = state.busy !== null ? " disabled" : "";
   const buttons = [];

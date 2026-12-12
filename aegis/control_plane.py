@@ -441,6 +441,7 @@ def _actor(http_request: Request, requested: str) -> tuple[str, bool]:
 
 # Reads expose incident history, logs and metrics, so they need at least the viewer role.
 READ = [Depends(verify_api_key), Depends(require(Permission.READ))]
+DESTINATION_PATTERN = "^(" + "|".join(DESTINATIONS) + ")$"
 AUDIT = [Depends(verify_api_key), Depends(require(Permission.AUDIT_READ))]
 INVESTIGATE = [
     Depends(_bind_audit_origin),
@@ -674,7 +675,7 @@ def notifications_status() -> dict[str, Any]:
 @app.get("/api/notifications/history", dependencies=READ)
 def notifications_history(
     limit: int = Query(20, ge=1, le=100),
-    destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
+    destination: str | None = Query(None, pattern=DESTINATION_PATTERN),
     result: str | None = Query(None, pattern="^(delivered|failed|dropped)$"),
     since: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     until: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
@@ -694,7 +695,7 @@ def notifications_history(
 @app.get("/api/notifications/history/export", dependencies=READ)
 def export_notifications_history(
     limit: int = Query(100, ge=1, le=100),
-    destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
+    destination: str | None = Query(None, pattern=DESTINATION_PATTERN),
     result: str | None = Query(None, pattern="^(delivered|failed|dropped)$"),
     since: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     until: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
