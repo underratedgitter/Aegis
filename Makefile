@@ -51,7 +51,7 @@ build:
 UV ?= uv
 lock:
 	python3 -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))' \
-	  | $(UV) pip compile pyproject.toml - --universal --python-version 3.11 --generate-hashes \
+	  | $(UV) pip compile pyproject.toml - --extra postgres --universal --python-version 3.11 --generate-hashes \
 	    --custom-compile-command "make lock" --quiet $(UV_FLAGS) -o requirements.lock
 
 check: lint typecheck test

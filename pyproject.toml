@@ -57,6 +57,8 @@ include = ["aegis*"]
 aegis = ["static/*"]
 
 [project.optional-dependencies]
+# PostgreSQL storage (AEGIS_DATABASE_URL); the image installs it from requirements.lock.
+postgres = ["psycopg[binary]>=3.3,<4"]
 dev = [
   "build>=1.6.1,<2",
   "pyyaml>=6.0.4,<7",
