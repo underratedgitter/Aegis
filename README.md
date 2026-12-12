@@ -93,7 +93,7 @@ That is a complete catalog. Signals, liveness checks, dependency correlation, ru
 - **Notifications.** Signed webhooks, Slack and PagerDuty for opened, resolved and escalated incidents, with per-destination quiet hours. Email and mobile push are not included.
 - **Roles and sign-in.** Named principals with four roles (viewer, responder, approver, admin), and optional OIDC single sign-on that maps IdP groups onto them ([Single sign-on](docs/sso.md)).
 - **Your existing alerts.** An Alertmanager webhook receiver turns the alerts you already run into tracked, notified incidents, with findings only and no automated fix ([API reference](docs/api.md#alertmanager)).
-- **History.** Incidents, events and the audit trail live in SQLite, with MTTR on the overview.
+- **History.** Incidents, events and the audit trail live in SQLite (or PostgreSQL when you set `AEGIS_DATABASE_URL`), with MTTR on the overview.
 
 ## Safety built in
 
@@ -135,7 +135,7 @@ flowchart LR
         E[Detection engine] --> G[Investigator]
         G --> R[Approval gate]
         R --> X[Bounded executor]
-        E & G & R & X --> DB[(SQLite)]
+        E & G & R & X --> DB[(SQLite or PostgreSQL)]
     end
     X -->|admin API| S
     R -.-> U[Control room and API]
