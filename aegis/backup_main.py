@@ -13,7 +13,15 @@ def main(argv: list[str]) -> int:
     if len(argv) > 1:
         print("usage: python -m aegis.backup_main [DEST]", file=sys.stderr)
         return 2
-    source = Settings().db_path
+    settings = Settings()
+    if settings.database_url:
+        print(
+            "backup failed: AEGIS_DATABASE_URL is set; back PostgreSQL up with pg_dump "
+            "(see docs/operations.md)",
+            file=sys.stderr,
+        )
+        return 1
+    source = settings.db_path
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     dest = argv[0] if argv else str(Path(source).parent / "backups" / f"aegis-{stamp}.db")
     try:

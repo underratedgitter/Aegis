@@ -1,4 +1,9 @@
-"""SQLite storage with proper type hints and connection management."""
+"""SQLite storage with proper type hints and connection management.
+
+`Store` is the SQLite backend and the default. `aegis.pg_storage.PostgresStore` subclasses it
+for PostgreSQL and overrides only what is dialect-specific; `open_store` picks one from the
+settings.
+"""
 
 from __future__ import annotations
 
@@ -7,12 +12,53 @@ import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from aegis.models import ExecutionState, Severity
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator
+    from collections.abc import Collection, Iterator, Sequence
+
+    from aegis.settings import Settings
+
+try:
+    import psycopg
+except ImportError:  # the PostgreSQL driver is the optional `postgres` extra
+    DATABASE_ERRORS: tuple[type[Exception], ...] = (sqlite3.Error,)
+    INTEGRITY_ERRORS: tuple[type[Exception], ...] = (sqlite3.IntegrityError,)
+else:
+    DATABASE_ERRORS = (sqlite3.Error, psycopg.Error)
+    INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
+
+# A result row: sqlite3.Row, or a mapping for PostgreSQL.
+Row = sqlite3.Row | dict[str, Any]
+
+
+class Cursor(Protocol):
+    """The part of a DB-API cursor the store reads results from."""
+
+    @property
+    def rowcount(self) -> int: ...
+
+    def fetchone(self) -> Any: ...
+
+    def fetchall(self) -> Any: ...
+
+
+class Database(Protocol):
+    """The part of a DB-API connection the store uses; sqlite3.Connection satisfies it."""
+
+    @property
+    def total_changes(self) -> int: ...
+
+    def execute(self, sql: str, parameters: Sequence[Any] = ..., /) -> Cursor: ...
+
+    def commit(self) -> None: ...
+
+    def rollback(self) -> None: ...
+
+    def close(self) -> None: ...
+
 
 BUSY_TIMEOUT_MS = 10_000
 # Events returned for an incident unless the caller asks for another page size.
@@ -161,7 +207,7 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _principal_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _principal_row(row: Row | None) -> dict[str, Any] | None:
     """A principal row as a dictionary, with the integer ``disabled`` as a boolean."""
     if row is None:
         return None
@@ -173,33 +219,47 @@ def _principal_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
 class Store:
     """Thread-safe SQLite storage for incidents and events."""
 
+    # The few places where the SQL differs between backends; PostgresStore overrides them.
+    _investigated_count_sql = _INVESTIGATED_COUNT_SQL
+    _summary_columns = _SUMMARY_COLUMNS
+    _principal_name_order = "name COLLATE NOCASE"
+
+    @staticmethod
+    def _json_value(path: str) -> str:
+        """SQL for the value at a dotted path inside an incident's `data_json`."""
+        return f"json_extract(data_json, '$.{path}')"
+
     def __init__(
         self, path: str, max_evidence: int = 100, signal_event_interval: float = 60.0
     ):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.max_evidence = max(1, max_evidence)  # [-0:] would keep everything
         self.signal_event_interval = max(0.0, signal_event_interval)
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(
-            path, check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000
-        )
-        self.db.row_factory = sqlite3.Row
+        self.db: Database = self._connect(path)
         try:
-            self._configure()
             self._migrate()
         except BaseException:
             self.db.close()
             raise
 
-    def _configure(self) -> None:
-        """Enable WAL so readers do not block the writer, and wait out brief lock contention.
+    def _connect(self, path: str) -> Database:
+        """Open the database file and enable WAL so readers do not block the writer.
 
         WAL with synchronous=NORMAL cannot corrupt the database on a crash; at worst the
-        last transactions before a power loss are rolled back.
+        last transactions before a power loss are rolled back. The busy timeout waits out
+        brief lock contention.
         """
-        self.db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        self.db.execute("PRAGMA journal_mode = WAL")
-        self.db.execute("PRAGMA synchronous = NORMAL")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+        except BaseException:
+            db.close()
+            raise
+        return db
 
     @property
     def change_count(self) -> int:
@@ -252,7 +312,7 @@ class Store:
             self.db.rollback()
             raise
 
-    def _row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+    def _row(self, row: Row | None) -> dict[str, Any] | None:
         """Convert a database row to a dictionary."""
         if row is None:
             return None
@@ -260,7 +320,7 @@ class Store:
         result["data"] = json.loads(result.pop("data_json") or "{}")
         return result
 
-    def _rows(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    def _rows(self, rows: list[Row]) -> list[dict[str, Any]]:
         """Convert multiple database rows to dictionaries."""
         converted = (self._row(row) for row in rows)
         return [row for row in converted if row is not None]
@@ -312,13 +372,14 @@ class Store:
                 f"SELECT COUNT(*) FROM incidents {where}", params
             ).fetchone()[0]
             rows = self.db.execute(
-                f"SELECT {_SUMMARY_COLUMNS} FROM incidents {where} {_STATUS_ORDER} LIMIT ? OFFSET ?",
+                f"SELECT {self._summary_columns} FROM incidents {where} {_STATUS_ORDER} "
+                "LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
         return [self._summary(row) for row in rows], total
 
     @staticmethod
-    def _summary(row: sqlite3.Row) -> dict[str, Any]:
+    def _summary(row: Row) -> dict[str, Any]:
         result = dict(row)
         state = result.pop("verification_state")
         labels = json.loads(result.pop("runbooks") or "[]")
@@ -366,7 +427,7 @@ class Store:
     def investigated_count(self) -> int:
         """Number of incidents the agent has investigated."""
         with self.lock:
-            return int(self.db.execute(_INVESTIGATED_COUNT_SQL).fetchone()[0])
+            return int(self.db.execute(self._investigated_count_sql).fetchone()[0])
 
     def get_incident(self, incident_id: str) -> dict[str, Any] | None:
         """Get a single incident by ID."""
@@ -395,15 +456,16 @@ class Store:
         """
         limit = max(1, min(int(limit), 20))
         with self.lock:
+            value = self._json_value
             rows = self.db.execute(
                 "SELECT id, title, severity, root_cause_key, first_seen, resolved_at, "
-                "json_extract(data_json, '$.investigation.hypothesis') AS hypothesis, "
-                "json_extract(data_json, '$.investigation.confidence') AS confidence, "
-                "json_extract(data_json, '$.recommendation.action') AS action, "
-                "json_extract(data_json, '$.recommendation.target') AS target, "
-                "json_extract(data_json, '$.recommendation.parameters.fault') AS fault, "
-                "json_extract(data_json, '$.remediation.verification.state') AS verification, "
-                "json_extract(data_json, '$.resolution.note') AS resolution_note "
+                f"{value('investigation.hypothesis')} AS hypothesis, "
+                f"{value('investigation.confidence')} AS confidence, "
+                f"{value('recommendation.action')} AS action, "
+                f"{value('recommendation.target')} AS target, "
+                f"{value('recommendation.parameters.fault')} AS fault, "
+                f"{value('remediation.verification.state')} AS verification, "
+                f"{value('resolution.note')} AS resolution_note "
                 "FROM incidents WHERE root_cause_key = ? AND id != ? "
                 "AND status IN ('resolved', 'closed') "
                 "ORDER BY COALESCE(resolved_at, last_seen) DESC LIMIT ?",
@@ -630,7 +692,7 @@ class Store:
             return recovered
 
     @staticmethod
-    def _execution(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    def _execution(row: Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         result = dict(row)
@@ -926,21 +988,22 @@ class Store:
         """Add a named principal; the caller supplies only the token's hash.
 
         Raises:
-            sqlite3.IntegrityError: the name or the token hash is already in use.
+            INTEGRITY_ERRORS: the name or the token hash is already in use.
         """
         with self.lock:
             try:
-                cursor = self.db.execute(
-                    "INSERT INTO principals(name,role,token_hash,created_at) VALUES(?,?,?,?)",
+                created = self.db.execute(
+                    "INSERT INTO principals(name,role,token_hash,created_at) VALUES(?,?,?,?) "
+                    "RETURNING id",
                     (name, role, token_hash, utc_now()),
-                )
+                ).fetchone()
                 self.db.commit()
-            except sqlite3.IntegrityError:
+            except INTEGRITY_ERRORS:
                 self.db.rollback()
                 raise
             row = self.db.execute(
                 "SELECT id,name,role,created_at,disabled FROM principals WHERE id = ?",
-                (cursor.lastrowid,),
+                (created["id"],),
             ).fetchone()
         principal = _principal_row(row)
         assert principal is not None
@@ -960,7 +1023,7 @@ class Store:
         with self.lock:
             rows = self.db.execute(
                 "SELECT id,name,role,created_at,disabled FROM principals "
-                "ORDER BY name COLLATE NOCASE"
+                f"ORDER BY {self._principal_name_order}"
             ).fetchall()
         return [principal for row in rows if (principal := _principal_row(row)) is not None]
 
@@ -1042,7 +1105,7 @@ class Store:
         """
         filters = {"action": action, "incident_id": incident_id, "approver": approver}
         active = {column: value for column, value in filters.items() if value is not None}
-        where = " AND ".join(f"{column} = ?" for column in active) or "1"
+        where = " AND ".join(f"{column} = ?" for column in active) or "1 = 1"
         with self.lock:
             total = self.db.execute(
                 f"SELECT COUNT(*) FROM audit_log WHERE {where}", tuple(active.values())
@@ -1121,6 +1184,17 @@ class Store:
         """Close the database connection, checkpointing the WAL into the main file."""
         with self.lock:
             self.db.close()
+
+
+def open_store(settings: Settings) -> Store:
+    """The configured store: PostgreSQL when `AEGIS_DATABASE_URL` is set, else SQLite at `db_path`."""
+    if settings.database_url:
+        from aegis.pg_storage import PostgresStore
+
+        return PostgresStore(
+            settings.database_url, settings.max_evidence_history, settings.signal_event_interval
+        )
+    return Store(settings.db_path, settings.max_evidence_history, settings.signal_event_interval)
 
 
 def backup_database(source: str, dest: str) -> str:

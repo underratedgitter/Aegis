@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- PostgreSQL storage beside SQLite, chosen by `AEGIS_DATABASE_URL` (SQLite stays the default),
+  with versioned migrations and `python -m aegis.migrate_main` to copy an SQLite database across.
+  The `postgres` extra installs the driver; the image includes it.
 - The control room overview shows a "Prometheus unreachable, check PROMETHEUS_URL" banner, with the
   error, while Prometheus cannot be read.
 - `make start` prints the last lines of the control container's log when the control room does not
