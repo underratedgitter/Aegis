@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import math
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from aegis.breaker import CircuitBreaker
-from aegis.errors import error_summary
+from aegis.errors import error_summary, redact_urls
 from aegis.models import MetricSnapshot, SLOSnapshot, TelemetryStatus
 from aegis.selfmetrics import BACKEND_ERRORS
 
@@ -70,6 +71,9 @@ class Telemetry:
             "prometheus", BREAKER_FAILURES, BREAKER_COOLDOWN_SECONDS
         )
         self.loki_breaker = CircuitBreaker("loki", BREAKER_FAILURES, BREAKER_COOLDOWN_SECONDS)
+        # Whether the last Prometheus outage was already logged, so each outage warns once.
+        self._prometheus_down = False
+        self._outage_lock = threading.Lock()
         # Each backend gets only its own credentials.
         self._prometheus_headers = _auth_headers(
             settings.prometheus_bearer_token, settings.prometheus_username, settings.prometheus_password
@@ -110,6 +114,7 @@ class Telemetry:
                 f"{self.settings.prometheus_url.rstrip('/')}/api/v1/query", {"query": query}
             )
             self.prometheus_breaker.record_success()
+            self._note_prometheus_reachable()
             payload = response.json()
             if payload.get("status") != "success":
                 return {
@@ -128,13 +133,15 @@ class Telemetry:
             return {"query": query, "value": value, "series": result, "source": "prometheus"}
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             BACKEND_ERRORS.labels("prometheus").inc()
-            logger.warning("Prometheus query failed: %s", exc)
             summary = error_summary(exc)
             if self._is_outage(exc) or isinstance(exc, httpx.InvalidURL):
+                self._note_prometheus_outage(exc)
                 self.prometheus_breaker.record_failure(summary)
             else:
+                logger.warning("Prometheus query failed: %s", exc)
                 # A 4xx for a bad query still proves the server is answering.
                 self.prometheus_breaker.record_success()
+                self._note_prometheus_reachable()
             return {"query": query, "value": None, "error": f"HTTP error: {summary}", "source": "prometheus"}
         except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
             BACKEND_ERRORS.labels("prometheus").inc()
@@ -145,6 +152,25 @@ class Telemetry:
                 "error": f"Parse error: {error_summary(exc)}",
                 "source": "prometheus",
             }
+
+    def _note_prometheus_outage(self, exc: Exception) -> None:
+        """Warn once per outage, naming the setting to check; the breaker keeps later calls quiet."""
+        with self._outage_lock:
+            first = not self._prometheus_down
+            self._prometheus_down = True
+        if first:
+            logger.warning(
+                "Prometheus unreachable, check PROMETHEUS_URL (%s): %s",
+                redact_urls(self.settings.prometheus_url),
+                redact_urls(str(exc)),
+            )
+
+    def _note_prometheus_reachable(self) -> None:
+        with self._outage_lock:
+            recovered = self._prometheus_down
+            self._prometheus_down = False
+        if recovered:
+            logger.info("Prometheus is reachable again")
 
     @staticmethod
     def _is_outage(exc: Exception) -> bool:
