@@ -22,6 +22,7 @@ MAX_SHUTDOWN_GRACE_SECONDS = 15
 MAX_REMEDIATION_ATTEMPTS = 10
 MAX_WEBHOOK_ATTEMPTS = 5
 MAX_PAGERDUTY_ROUTING_KEY_CHARS = 255
+POSTGRES_URL_SCHEMES = ("postgresql://", "postgres://")
 MIN_WEBHOOK_SECRET_CHARS = 16
 REMEDIATION_TARGETS = frozenset({"checkout", "inventory"})
 DEFAULT_REMEDIATION_ALLOWED = ",".join(
@@ -231,6 +232,8 @@ class Settings:
 
     # Storage
     db_path: str = _env("AEGIS_DB_PATH", "./data/aegis.db")
+    # A PostgreSQL URL (postgresql://user:password@host/db) replaces the SQLite file at db_path.
+    database_url: str = _secret_env("AEGIS_DATABASE_URL")
     log_dir: str = _env("AEGIS_LOG_DIR", "./logs")
     runbook_dir: str = _env("AEGIS_RUNBOOK_DIR", "./runbooks")
 
@@ -343,6 +346,8 @@ class Settings:
             problem = self._url_problem(getattr(self, name))
             if problem:
                 problems.append(f"{name.upper()} {problem}")
+        if self.database_url and not self.database_url.startswith(POSTGRES_URL_SCHEMES):
+            problems.append("AEGIS_DATABASE_URL must be a postgresql:// or postgres:// URL")
         if self.webhook_url:
             problem = self._url_problem(self.webhook_url, show_value=False)
             if problem:
