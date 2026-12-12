@@ -104,7 +104,9 @@ for attempt in {1..30}; do
 
   if [[ "$attempt" == "30" ]]; then
     echo "The stack started, but the control room did not respond in time." >&2
-    echo "Check the service logs with: make logs" >&2
+    echo "Last lines of the control container's log:" >&2
+    docker compose logs --no-color --tail=30 control >&2 2>&1 || true
+    echo "Follow all service logs with: make logs" >&2
     exit 1
   fi
 

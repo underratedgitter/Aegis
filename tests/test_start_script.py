@@ -132,3 +132,24 @@ def test_a_first_run_ends_with_the_next_steps_and_never_prints_the_key(tmp_path)
     assert "make down" in result.stdout
     assert key not in result.stdout + result.stderr
     assert os.path.exists(tmp_path / ".env")
+
+
+def test_a_control_room_timeout_prints_the_control_log_tail(tmp_path):
+    bin_dir = _tools(tmp_path)
+    _stub(bin_dir, "curl", "exit 7")
+    _stub(bin_dir, "sleep")
+    _stub(
+        bin_dir,
+        "docker",
+        '[ "$1" = info ] && echo 27.0.0; '
+        '[ "$1" = compose ] && [ "$2" = logs ] && echo "control: ValueError boom" "$@"; exit 0',
+    )
+
+    result = _start(tmp_path, bin_dir)
+
+    assert result.returncode == 1
+    assert "did not respond in time" in result.stderr
+    assert "control: ValueError boom" in result.stderr
+    assert "--tail" in result.stderr
+    assert "make logs" in result.stderr
+    assert "Aegis is running:" not in result.stdout
