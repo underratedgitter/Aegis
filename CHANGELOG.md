@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Kubernetes remediation: approved recommendations can restart, scale (within
+  `AEGIS_KUBERNETES_MIN_REPLICAS`/`MAX_REPLICAS`) or roll back a Deployment through the
+  Kubernetes API, as `restart_deployment`, `scale_deployment` and `rollback_deployment`. Off by
+  default (`AEGIS_KUBERNETES_ENABLED`), scoped to `AEGIS_KUBERNETES_NAMESPACES`, taken only from the
+  catalog's new `[services.kubernetes]` entries and a cause's `action`, and allowed only by
+  explicit `service:action` entries in `AEGIS_REMEDIATION_ALLOWED_ACTIONS`; approval, idempotency,
+  retries, dry run, rate limits, audit and verification are unchanged. Ships an opt-in Kustomize
+  overlay (`deploy/k8s/remediation`) and Helm values (`kubernetesRemediation`) with a namespaced
+  Role granting only what the three actions use. See `docs/remediation.md`.
 - The control room overview shows a "Prometheus unreachable, check PROMETHEUS_URL" banner, with the
   error, while Prometheus cannot be read.
 - `make start` prints the last lines of the control container's log when the control room does not
