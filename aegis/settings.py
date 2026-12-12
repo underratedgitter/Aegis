@@ -12,8 +12,9 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from aegis.catalog import Catalog, CatalogError, demo_catalog, load_catalog
-from aegis.models import RemediationAction
+from aegis.catalog import KUBERNETES_NAME, Catalog, CatalogError, demo_catalog, load_catalog
+from aegis.kubernetes import KubernetesScope
+from aegis.models import KUBERNETES_ACTIONS, RemediationAction
 from aegis.rbac import Role
 
 MAX_PORT = 65535
@@ -24,9 +25,12 @@ MAX_WEBHOOK_ATTEMPTS = 5
 MAX_PAGERDUTY_ROUTING_KEY_CHARS = 255
 MIN_WEBHOOK_SECRET_CHARS = 16
 REMEDIATION_TARGETS = frozenset({"checkout", "inventory"})
+# Kubernetes actions are left out on purpose: they have to be listed explicitly.
+ADMIN_ACTIONS = tuple(action for action in RemediationAction if action.value not in KUBERNETES_ACTIONS)
 DEFAULT_REMEDIATION_ALLOWED = ",".join(
-    f"{target}:{action.value}" for target in sorted(REMEDIATION_TARGETS) for action in RemediationAction
+    f"{target}:{action.value}" for target in sorted(REMEDIATION_TARGETS) for action in ADMIN_ACTIONS
 )
+_KUBERNETES_NAME_PATTERN = re.compile(KUBERNETES_NAME)
 # Host headers always accepted: local access, and the Compose service names that Prometheus,
 # the health checks and the services themselves use to reach each other.
 DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "control", "checkout", "inventory")
@@ -317,6 +321,20 @@ class Settings:
     remediation_allowed_actions_raw: str = _env(
         "AEGIS_REMEDIATION_ALLOWED_ACTIONS", DEFAULT_REMEDIATION_ALLOWED
     )
+    # Kubernetes remediation: restart, scale or roll back a catalog service's Deployment.
+    # Off by default; see docs/remediation.md.
+    kubernetes_enabled: bool = _env_bool("AEGIS_KUBERNETES_ENABLED", False)
+    kubernetes_api_url: str = _env("AEGIS_KUBERNETES_API_URL", "https://kubernetes.default.svc")
+    kubernetes_token_file: str = _env(
+        "AEGIS_KUBERNETES_TOKEN_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    )
+    kubernetes_ca_file: str = _env(
+        "AEGIS_KUBERNETES_CA_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    )
+    # The only namespaces Aegis may act in; a Deployment elsewhere is refused.
+    kubernetes_namespaces_raw: str = _env("AEGIS_KUBERNETES_NAMESPACES", "")
+    kubernetes_min_replicas: int = _env_int("AEGIS_KUBERNETES_MIN_REPLICAS", 1)
+    kubernetes_max_replicas: int = _env_int("AEGIS_KUBERNETES_MAX_REPLICAS", 3)
 
     # Outbound notifications
     webhook_url: str = _env("AEGIS_WEBHOOK_URL", "")
@@ -435,6 +453,8 @@ class Settings:
             "AEGIS_REMEDIATION_WINDOW_SECONDS": ("remediation_window_seconds", 1),
             "AEGIS_REMEDIATION_VERIFY_SECONDS": ("remediation_verify_seconds", 0),
             "AEGIS_REMEDIATION_VERIFY_INTERVAL": ("remediation_verify_interval", 1),
+            "AEGIS_KUBERNETES_MIN_REPLICAS": ("kubernetes_min_replicas", 1),
+            "AEGIS_KUBERNETES_MAX_REPLICAS": ("kubernetes_max_replicas", 1),
             "AEGIS_WEBHOOK_TIMEOUT_SECONDS": ("webhook_timeout_seconds", 1),
             "AEGIS_WEBHOOK_MAX_ATTEMPTS": ("webhook_max_attempts", 1),
             "AEGIS_WEBHOOK_BACKOFF_MS": ("webhook_backoff_ms", 0),
@@ -463,6 +483,7 @@ class Settings:
             problems.append(
                 f"AEGIS_REMEDIATION_DRY_RUN must be true or false, got {self.remediation_dry_run!r}"
             )
+        problems.extend(self._kubernetes_problems())
         if not isinstance(self.allow_unauthenticated, bool):
             problems.append(
                 "AEGIS_ALLOW_UNAUTHENTICATED must be true or false, "
@@ -649,12 +670,51 @@ class Settings:
         problems = []
         for entry in entries:
             target, _, action = entry.partition(":")
-            if target not in targets or action not in actions:
+            if action in KUBERNETES_ACTIONS:
+                problems.extend(self._kubernetes_entry_problems(entry, target, catalog))
+            elif target not in targets or action not in actions:
                 problems.append(
                     f"AEGIS_REMEDIATION_ALLOWED_ACTIONS entry {entry!r} must be "
                     f"target:action with target in {sorted(targets)} (catalog services "
                     f"with an admin_url) and action in {sorted(actions)}"
                 )
+        return problems
+
+    def _kubernetes_entry_problems(self, entry: str, target: str, catalog: Catalog) -> list[str]:
+        """Why a target:action entry for a Kubernetes action cannot be honoured."""
+        prefix = f"AEGIS_REMEDIATION_ALLOWED_ACTIONS entry {entry!r}"
+        if self.kubernetes_enabled is not True:
+            return [f"{prefix} needs AEGIS_KUBERNETES_ENABLED=true"]
+        spec = catalog.kubernetes_targets.get(target)
+        if spec is None:
+            return [
+                f"{prefix} must name a catalog service with a kubernetes entry "
+                f"({sorted(catalog.kubernetes_targets)})"
+            ]
+        if spec.namespace not in self.kubernetes_namespaces:
+            return [f"{prefix}: namespace {spec.namespace!r} is not in AEGIS_KUBERNETES_NAMESPACES"]
+        return []
+
+    def _kubernetes_problems(self) -> list[str]:
+        if not isinstance(self.kubernetes_enabled, bool):
+            return [f"AEGIS_KUBERNETES_ENABLED must be true or false, got {self.kubernetes_enabled!r}"]
+        if not self.kubernetes_enabled:
+            return []
+        problems = []
+        if problem := oidc_url_problem(self.kubernetes_api_url):
+            problems.append(f"AEGIS_KUBERNETES_API_URL {problem}")
+        if not self.kubernetes_token_file.strip():
+            problems.append("AEGIS_KUBERNETES_TOKEN_FILE must name the ServiceAccount token file")
+        if not self.kubernetes_namespaces:
+            problems.append("AEGIS_KUBERNETES_NAMESPACES must list at least one namespace when Kubernetes is enabled")
+        problems.extend(
+            f"AEGIS_KUBERNETES_NAMESPACES entry {name!r} must be a Kubernetes namespace name"
+            for name in self.kubernetes_namespaces
+            if not _KUBERNETES_NAME_PATTERN.fullmatch(name)
+        )
+        low, high = self.kubernetes_min_replicas, self.kubernetes_max_replicas
+        if isinstance(low, int) and isinstance(high, int) and low > high:
+            problems.append("AEGIS_KUBERNETES_MIN_REPLICAS must not exceed AEGIS_KUBERNETES_MAX_REPLICAS")
         return problems
 
     @staticmethod
@@ -720,13 +780,34 @@ class Settings:
         return (*DEFAULT_ALLOWED_HOSTS, *self._extra_allowed_hosts)
 
     @property
+    def kubernetes_namespaces(self) -> tuple[str, ...]:
+        """The namespaces Kubernetes remediation may act in."""
+        return tuple(item.strip() for item in self.kubernetes_namespaces_raw.split(",") if item.strip())
+
+    @property
+    def kubernetes_scope(self) -> KubernetesScope | None:
+        """What Kubernetes remediation may touch, or None while it is off."""
+        if not self.kubernetes_enabled:
+            return None
+        return KubernetesScope(
+            targets=self.catalog.kubernetes_targets,
+            namespaces=frozenset(self.kubernetes_namespaces),
+            min_replicas=self.kubernetes_min_replicas,
+            max_replicas=self.kubernetes_max_replicas,
+            api_url=self.kubernetes_api_url,
+            token_file=self.kubernetes_token_file,
+            ca_file=self.kubernetes_ca_file,
+            timeout_seconds=self.remediation_timeout_seconds,
+        )
+
+    @property
     def remediation_allowed_actions(self) -> frozenset[tuple[str, str]]:
         """The (target, action) pairs the executor may run."""
         if self._default_allowlist:
             return frozenset(
                 (target, action.value)
                 for target in self.catalog.remediation_targets
-                for action in RemediationAction
+                for action in ADMIN_ACTIONS
             )
         pairs = (
             item.strip().partition(":")

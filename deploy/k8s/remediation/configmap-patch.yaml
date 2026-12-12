@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-config
+data:
+  AEGIS_KUBERNETES_ENABLED: "true"
+  # Replace with the namespaces of your target-namespace copies. Aegis acts only there.
+  AEGIS_KUBERNETES_NAMESPACES: shop
+  AEGIS_KUBERNETES_MIN_REPLICAS: "1"
+  AEGIS_KUBERNETES_MAX_REPLICAS: "3"

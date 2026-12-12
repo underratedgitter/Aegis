@@ -64,6 +64,20 @@ ALERTMANAGER_ROOT_PREFIX = "alertmanager:"
 class RemediationAction(StrEnum):
     CLEAR_FAULT = "clear_fault"
     SCALE_SIMULATION = "scale_simulation"
+    RESTART_DEPLOYMENT = "restart_deployment"
+    SCALE_DEPLOYMENT = "scale_deployment"
+    ROLLBACK_DEPLOYMENT = "rollback_deployment"
+
+
+# Actions that go through Kubernetes. They are never in the default allowlist: each
+# (target, action) pair has to be listed in AEGIS_REMEDIATION_ALLOWED_ACTIONS.
+KUBERNETES_ACTIONS = frozenset(
+    {
+        RemediationAction.RESTART_DEPLOYMENT.value,
+        RemediationAction.SCALE_DEPLOYMENT.value,
+        RemediationAction.ROLLBACK_DEPLOYMENT.value,
+    }
+)
 
 
 # ─── Evidence & Investigation ─────────────────────────────────────────────────

@@ -34,8 +34,15 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # Aegis never calls the Kubernetes API, so the pod gets no ServiceAccount token.
+      {{- if .Values.kubernetesRemediation.enabled }}
+      # Kubernetes remediation is on: the pod needs its token, and the Roles in
+      # templates/kubernetes-remediation.yaml are all it can do with it.
+      serviceAccountName: {{ include "aegis.fullname" . }}
+      automountServiceAccountToken: true
+      {{- else }}
+      # Aegis does not call the Kubernetes API, so the pod gets no ServiceAccount token.
       automountServiceAccountToken: false
+      {{- end }}
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true

@@ -1,0 +1,53 @@
+{{- if .Values.kubernetesRemediation.enabled }}
+{{- $namespaces := .Values.kubernetesRemediation.namespaces }}
+{{- if not $namespaces }}
+{{- fail "kubernetesRemediation.namespaces must list the namespaces Aegis may act in" }}
+{{- end }}
+# What Aegis may do to Deployments, and only in the listed namespaces. It still needs an explicit
+# "service:action" entry in AEGIS_REMEDIATION_ALLOWED_ACTIONS, a catalog kubernetes entry per
+# service, and a human approval before anything is sent (docs/remediation.md).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "aegis.fullname" . }}
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+{{- range $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "aegis.fullname" $ }}-remediation
+  namespace: {{ . }}
+  labels:
+    {{- include "aegis.labels" $ | nindent 4 }}
+rules:
+  # Restart (patch the pod template) and roll back (read, then patch the template).
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, patch]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    verbs: [patch]
+  # Roll back reads the Deployment's ReplicaSets to find the previous revision.
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "aegis.fullname" $ }}-remediation
+  namespace: {{ . }}
+  labels:
+    {{- include "aegis.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "aegis.fullname" $ }}-remediation
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "aegis.fullname" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}

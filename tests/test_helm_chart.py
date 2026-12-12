@@ -62,6 +62,7 @@ class TestChartFiles:
             "configmap.yaml",
             "deployment.yaml",
             "ingress.yaml",
+            "kubernetes-remediation.yaml",
             "networkpolicy.yaml",
             "prometheusrule.yaml",
             "pvc.yaml",
@@ -76,6 +77,7 @@ class TestChartFiles:
         assert VALUES["networkPolicy"]["enabled"] is False
         assert VALUES["secrets"]["existingMetricsSecret"] == ""
         assert VALUES["prometheusRule"]["job"] == ""
+        assert VALUES["kubernetesRemediation"] == {"enabled": False, "namespaces": [], "minReplicas": 1, "maxReplicas": 3}
         assert VALUES["backup"]["enabled"] is True
         assert VALUES["image"]["tag"] == ""
         assert VALUES["service"]["type"] == "ClusterIP"
@@ -103,6 +105,28 @@ class TestChartFiles:
         assert ".Values.secrets.existingSecret" in deployment
         assert ".Values.secrets.existingServiceSecret" in deployment
         assert "AEGIS_SERVICE_KEY" in deployment
+
+    def test_the_pod_gets_a_token_only_through_the_remediation_switch(self):
+        deployment = (TEMPLATES / "deployment.yaml").read_text()
+        remediation = (TEMPLATES / "kubernetes-remediation.yaml").read_text()
+
+        assert re.search(
+            r"\{\{- if \.Values\.kubernetesRemediation\.enabled \}\}\n[^{]*serviceAccountName[^\n]*\n\s+automountServiceAccountToken: true\n"
+            r"\s+\{\{- else \}\}\n[^\n]*\n\s+automountServiceAccountToken: false",
+            deployment,
+        )
+        assert remediation.startswith("{{- if .Values.kubernetesRemediation.enabled }}")
+
+    def test_the_remediation_role_matches_the_kustomize_overlay(self):
+        chart = (TEMPLATES / "kubernetes-remediation.yaml").read_text()
+        overlay = yaml.safe_load_all((K8S / "remediation/target-namespace/role.yaml").read_text())
+        [role] = [d for d in overlay if d["kind"] == "Role"]
+        rules = [
+            {"apiGroups": ["apps"], "resources": re.findall(r"[\w/]+", resources), "verbs": re.findall(r"\w+", verbs)}
+            for resources, verbs in re.findall(r"resources: \[([^\]]+)\]\n\s+verbs: \[([^\]]+)\]", chart)
+        ]
+
+        assert rules == role["rules"]
 
     def test_the_image_defaults_to_the_app_version(self):
         assert ".Chart.AppVersion" in (TEMPLATES / "_helpers.tpl").read_text()
@@ -331,6 +355,49 @@ class TestRendering:
 
         assert _pod(_one(documents, "Deployment"))["automountServiceAccountToken"] is False
         assert _job_pod(_one(documents, "CronJob"))["automountServiceAccountToken"] is False
+
+    def test_remediation_is_off_by_default_and_adds_no_rbac(self):
+        documents = _template()
+        data = _one(documents, "ConfigMap")["data"]
+
+        assert not {"ServiceAccount", "Role", "RoleBinding"} & {d["kind"] for d in documents}
+        assert "serviceAccountName" not in _pod(_one(documents, "Deployment"))
+        assert not [name for name in data if name.startswith("AEGIS_KUBERNETES")]
+
+    def test_enabling_remediation_scopes_rbac_to_each_namespace(self):
+        documents = _template(
+            "--namespace", "aegis", "--set", "kubernetesRemediation.enabled=true",
+            "--set", "kubernetesRemediation.namespaces={shop,billing}",
+            "--set", "kubernetesRemediation.maxReplicas=5",
+        )  # fmt: skip
+        pod = _pod(_one(documents, "Deployment"))
+        data = _one(documents, "ConfigMap")["data"]
+        account = _one(documents, "ServiceAccount")
+        roles = [d for d in documents if d["kind"] == "Role"]
+        bindings = [d for d in documents if d["kind"] == "RoleBinding"]
+
+        assert (pod["serviceAccountName"], pod["automountServiceAccountToken"]) == (account["metadata"]["name"], True)
+        assert not [d for d in documents if d["kind"] == "ClusterRole" or d["kind"] == "ClusterRoleBinding"]
+        assert sorted(d["metadata"]["namespace"] for d in roles) == ["billing", "shop"]
+        assert sorted(d["metadata"]["namespace"] for d in bindings) == ["billing", "shop"]
+        for binding in bindings:
+            assert binding["subjects"] == [{"kind": "ServiceAccount", "name": account["metadata"]["name"], "namespace": "aegis"}]
+        assert data["AEGIS_KUBERNETES_ENABLED"] == "true"
+        assert data["AEGIS_KUBERNETES_NAMESPACES"] == "shop,billing"
+        assert (data["AEGIS_KUBERNETES_MIN_REPLICAS"], data["AEGIS_KUBERNETES_MAX_REPLICAS"]) == ("1", "5")
+        # The backup job never needs the cluster.
+        assert _job_pod(_one(documents, "CronJob"))["automountServiceAccountToken"] is False
+
+    def test_enabling_remediation_without_namespaces_is_refused(self):
+        result = subprocess.run(
+            [str(HELM), "template", "aegis", str(CHART), "--set", "kubernetesRemediation.enabled=true"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert "kubernetesRemediation.namespaces must list" in result.stderr
 
     def test_the_service_monitor_is_off_by_default_and_selects_the_control_service(self):
         assert "ServiceMonitor" not in {d["kind"] for d in _template()}
