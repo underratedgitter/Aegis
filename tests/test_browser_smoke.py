@@ -431,3 +431,30 @@ def test_control_room_asks_for_the_key_and_drops_a_rejected_one(tmp_path):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
+
+
+def test_stalled_overview_does_not_block_the_next_view(tmp_path):
+    chrome = chrome_or_skip()
+    process, base_url = _start_control_plane(tmp_path, "browser-admin-key")
+    try:
+        wait_for_health(base_url, process)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=True, args=["--no-sandbox"]
+            )
+            try:
+                page = browser.new_page()
+                page.add_init_script(
+                    "sessionStorage.setItem('aegis-api-key', 'browser-admin-key')"
+                )
+                # Leave this request pending while the user switches views.
+                page.route("**/api/overview", lambda route: None)
+                with page.expect_request("**/api/overview") as overview:
+                    page.goto(f"{base_url}/#/overview", wait_until="domcontentloaded")
+                assert overview.value.headers["authorization"] == "Bearer browser-admin-key"
+                with page.expect_response("**/api/incidents?limit=*", timeout=15_000):
+                    page.locator('a[data-route="incidents"]').click()
+            finally:
+                browser.close()
+    finally:
+        _stop(process)
