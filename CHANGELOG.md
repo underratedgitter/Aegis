@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The control room overview shows a "Prometheus unreachable, check PROMETHEUS_URL" banner, with the
+  error, while Prometheus cannot be read.
+- `make start` prints the last lines of the control container's log when the control room does not
+  respond in time.
 - `make start` checks for `python3`, `curl` and Docker Compose before writing `.env` or building,
   names every missing one with how to fix it, and ends with the next steps (where the API key is,
   the Chaos lab, `make down`). Getting started gains a "Run from the wheel" section.
@@ -147,6 +151,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A Prometheus outage is logged once ("Prometheus unreachable, check PROMETHEUS_URL (...)") with a
+  line when it recovers, instead of a warning per query and per rule every cycle.
 - A crashed investigation's timeline entry shows the error class (and Aegis's own messages)
   instead of the raw exception text, which for library errors could carry URLs and credentials.
 - Batch approval skips incidents that have no automated fix (the service is not answering
