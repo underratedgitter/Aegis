@@ -25,6 +25,7 @@ from aegis.models import (
 )
 from aegis.notifications import EVENT_ESCALATED
 from aegis.storage import Store, utc_now
+from aegis.telemetry import query_source
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -658,7 +659,7 @@ class RemediationExecutor:
         quiet: dict[str, bool] = {}
         for name in names:
             rule = rules[name]
-            result = self.telemetry.prometheus_query(rule.query)
+            result = query_source(self.telemetry, rule.source, rule.query)
             value = result.get("value")
             clear: bool | None
             if result.get("error"):
@@ -678,7 +679,7 @@ class RemediationExecutor:
 
     def _answers_scrapes(self, rule: Any) -> bool:
         assert self.telemetry is not None
-        result = self.telemetry.prometheus_query(rule.query)
+        result = query_source(self.telemetry, rule.source, rule.query)
         value = result.get("value")
         return not result.get("error") and value is not None and not rule.fires(value)
 

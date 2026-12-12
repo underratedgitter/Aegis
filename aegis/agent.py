@@ -24,6 +24,7 @@ from aegis.redact import redact_text
 from aegis.remediation import RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import BACKEND_ERRORS
 from aegis.storage import Store, utc_now
+from aegis.telemetry import query_source
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -462,7 +463,9 @@ class AgentInvestigator:
         queries = self.catalog.snapshot_queries
         if metric not in queries:
             raise ValueError(f"Unknown metric; choose one of {sorted(queries)}")
-        return self.telemetry.prometheus_query(queries[metric])
+        return query_source(
+            self.telemetry, self.catalog.snapshot_sources.get(metric, "prometheus"), queries[metric]
+        )
 
     def _similar_incidents_tool(
         self, incident_id: str, limit: int = INCIDENT_MEMORY_LIMIT

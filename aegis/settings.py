@@ -22,6 +22,8 @@ MAX_SHUTDOWN_GRACE_SECONDS = 15
 MAX_REMEDIATION_ATTEMPTS = 10
 MAX_WEBHOOK_ATTEMPTS = 5
 MAX_PAGERDUTY_ROUTING_KEY_CHARS = 255
+MAX_CHANNEL_KEY_CHARS = 255
+SMTP_SECURITY_MODES = ("starttls", "ssl", "none")
 MIN_WEBHOOK_SECRET_CHARS = 16
 REMEDIATION_TARGETS = frozenset({"checkout", "inventory"})
 DEFAULT_REMEDIATION_ALLOWED = ",".join(
@@ -32,8 +34,11 @@ DEFAULT_REMEDIATION_ALLOWED = ",".join(
 DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "control", "checkout", "inventory")
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_SMTP_HOST_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
+_EMAIL_PATTERN = re.compile(r"[^@\s<>,;\"]+@[^@\s<>,;\"]+")
 # Loki tenant IDs; | joins several tenants for a federated query.
 _TENANT_PATTERN = re.compile(r"[A-Za-z0-9!_.*'()|-]{1,150}")
+_REGION_PATTERN = re.compile(r"[a-z]{2}(-[a-z]+)+-\d")
 _HOST_PATTERN = re.compile(r"(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
 _DURATION_PATTERN = re.compile(r"^[1-9]\d*[smhd]$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -54,6 +59,11 @@ def oidc_url_problem(value: str) -> str | None:
     if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
         return None
     return "must use https (http is only accepted for localhost)"
+
+
+def email_recipients(value: str) -> tuple[str, ...]:
+    """A comma-separated address list, trimmed, with empty entries dropped."""
+    return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
 def _duration_seconds(value: str) -> int:
@@ -318,6 +328,17 @@ class Settings:
         "AEGIS_REMEDIATION_ALLOWED_ACTIONS", DEFAULT_REMEDIATION_ALLOWED
     )
 
+    # Optional telemetry sources for catalog signals with source = "datadog" or "cloudwatch".
+    datadog_api_key: str = _secret_env("AEGIS_DATADOG_API_KEY")
+    datadog_app_key: str = _secret_env("AEGIS_DATADOG_APP_KEY")
+    datadog_url: str = _env("AEGIS_DATADOG_URL", "https://api.datadoghq.com")
+    cloudwatch_region: str = _env("AEGIS_CLOUDWATCH_REGION", "")
+    cloudwatch_access_key_id: str = _secret_env("AEGIS_CLOUDWATCH_ACCESS_KEY_ID")
+    cloudwatch_secret_access_key: str = _secret_env("AEGIS_CLOUDWATCH_SECRET_ACCESS_KEY")
+    cloudwatch_session_token: str = _secret_env("AEGIS_CLOUDWATCH_SESSION_TOKEN")
+    # Blank means https://monitoring.<region>.amazonaws.com/; set it for a VPC or FIPS endpoint.
+    cloudwatch_url: str = _env("AEGIS_CLOUDWATCH_URL", "")
+
     # Outbound notifications
     webhook_url: str = _env("AEGIS_WEBHOOK_URL", "")
     webhook_secret: str = _secret_env("AEGIS_WEBHOOK_SECRET")
@@ -330,10 +351,26 @@ class Settings:
     pagerduty_events_url: str = _env(
         "AEGIS_PAGERDUTY_EVENTS_URL", "https://events.pagerduty.com/v2/enqueue"
     )
+    opsgenie_api_key: str = _secret_env("AEGIS_OPSGENIE_API_KEY")
+    # Use https://api.eu.opsgenie.com for an EU account.
+    opsgenie_url: str = _env("AEGIS_OPSGENIE_URL", "https://api.opsgenie.com")
+    # A Microsoft Teams Workflows webhook; Office 365 connector URLs are retired.
+    teams_webhook_url: str = _secret_env("AEGIS_TEAMS_WEBHOOK_URL")
+    # Email goes through one SMTP relay; it is off while AEGIS_SMTP_HOST is empty.
+    smtp_host: str = _env("AEGIS_SMTP_HOST", "")
+    smtp_port: int = _env_int("AEGIS_SMTP_PORT", 587)
+    smtp_username: str = _secret_env("AEGIS_SMTP_USERNAME")
+    smtp_password: str = _secret_env("AEGIS_SMTP_PASSWORD")
+    smtp_security: str = _env("AEGIS_SMTP_SECURITY", "starttls")
+    email_from: str = _env("AEGIS_EMAIL_FROM", "")
+    email_to: str = _env("AEGIS_EMAIL_TO", "")
     # Per-destination daily windows during which new notifications are suppressed.
     webhook_pause_windows: str = _env("AEGIS_WEBHOOK_PAUSE_WINDOWS", "")
     slack_pause_windows: str = _env("AEGIS_SLACK_PAUSE_WINDOWS", "")
     pagerduty_pause_windows: str = _env("AEGIS_PAGERDUTY_PAUSE_WINDOWS", "")
+    opsgenie_pause_windows: str = _env("AEGIS_OPSGENIE_PAUSE_WINDOWS", "")
+    teams_pause_windows: str = _env("AEGIS_TEAMS_PAUSE_WINDOWS", "")
+    email_pause_windows: str = _env("AEGIS_EMAIL_PAUSE_WINDOWS", "")
     # Windows are wall-clock times in this zone; the process itself still runs in UTC.
     notification_timezone: str = _env("AEGIS_NOTIFICATION_TIMEZONE", "UTC")
 
@@ -371,6 +408,8 @@ class Settings:
                 "the control plane's admin key"
             )
         problems.extend(self._backend_credential_problems())
+        problems.extend(self._source_problems())
+        problems.extend(self._channel_problems())
         problems.extend(self._oidc_problems())
         problems.extend(self._pause_window_problems())
         problems.extend(self._forwarded_allow_ips_problems())
@@ -438,6 +477,7 @@ class Settings:
             "AEGIS_WEBHOOK_TIMEOUT_SECONDS": ("webhook_timeout_seconds", 1),
             "AEGIS_WEBHOOK_MAX_ATTEMPTS": ("webhook_max_attempts", 1),
             "AEGIS_WEBHOOK_BACKOFF_MS": ("webhook_backoff_ms", 0),
+            "AEGIS_SMTP_PORT": ("smtp_port", 1),
         }
         for env_name, (attr, minimum) in minimums.items():
             value = getattr(self, attr)
@@ -445,7 +485,7 @@ class Settings:
                 problems.append(f"{env_name} must be an integer, got {value!r}")
             elif value < minimum:
                 problems.append(f"{env_name} must be at least {minimum}, got {value}")
-            elif attr == "port" and value > MAX_PORT:
+            elif attr in ("port", "smtp_port") and value > MAX_PORT:
                 problems.append(f"{env_name} must be at most {MAX_PORT}, got {value}")
             elif attr == "shutdown_grace_seconds" and value > MAX_SHUTDOWN_GRACE_SECONDS:
                 problems.append(
@@ -469,6 +509,7 @@ class Settings:
                 f"got {self.allow_unauthenticated!r}"
             )
         problems.extend(self._load_catalog())
+        problems.extend(self._signal_source_problems())
         problems.extend(self._allowed_actions_problems())
         for origin in self.cors_origins:
             problem = _origin_problem(origin)
@@ -575,12 +616,121 @@ class Settings:
             )
         return problems
 
+    def _source_problems(self) -> list[str]:
+        """Datadog and CloudWatch credentials become request headers: complete, clean and over https."""
+        problems: list[str] = []
+        credentials = {
+            "AEGIS_DATADOG_API_KEY": self.datadog_api_key,
+            "AEGIS_DATADOG_APP_KEY": self.datadog_app_key,
+            "AEGIS_CLOUDWATCH_ACCESS_KEY_ID": self.cloudwatch_access_key_id,
+            "AEGIS_CLOUDWATCH_SECRET_ACCESS_KEY": self.cloudwatch_secret_access_key,
+            "AEGIS_CLOUDWATCH_SESSION_TOKEN": self.cloudwatch_session_token,
+        }
+        for name, value in credentials.items():
+            if _CONTROL_CHARS.search(value):
+                problems.append(f"{name} must not contain control characters")
+        if bool(self.datadog_api_key) != bool(self.datadog_app_key):
+            problems.append("AEGIS_DATADOG_API_KEY and AEGIS_DATADOG_APP_KEY must be set together")
+        if self.datadog_api_key:
+            problem = oidc_url_problem(self.datadog_url)
+            if problem:
+                problems.append(f"AEGIS_DATADOG_URL {problem}")
+        cloudwatch = (
+            self.cloudwatch_region,
+            self.cloudwatch_access_key_id,
+            self.cloudwatch_secret_access_key,
+        )
+        if any(cloudwatch) and not all(cloudwatch):
+            problems.append(
+                "AEGIS_CLOUDWATCH_REGION, AEGIS_CLOUDWATCH_ACCESS_KEY_ID and "
+                "AEGIS_CLOUDWATCH_SECRET_ACCESS_KEY must be set together"
+            )
+        if self.cloudwatch_session_token and not self.cloudwatch_access_key_id:
+            problems.append("AEGIS_CLOUDWATCH_SESSION_TOKEN needs AEGIS_CLOUDWATCH_ACCESS_KEY_ID")
+        if self.cloudwatch_region and not _REGION_PATTERN.fullmatch(self.cloudwatch_region):
+            problems.append(
+                f"AEGIS_CLOUDWATCH_REGION must look like eu-west-1, got {self.cloudwatch_region!r}"
+            )
+        if self.cloudwatch_url:
+            problem = oidc_url_problem(self.cloudwatch_url)
+            if problem:
+                problems.append(f"AEGIS_CLOUDWATCH_URL {problem}")
+        return problems
+
+    def _channel_problems(self) -> list[str]:
+        """Opsgenie, Teams and email credentials: clean, https, complete, never echoed back."""
+        problems: list[str] = []
+        secrets = {
+            "AEGIS_OPSGENIE_API_KEY": self.opsgenie_api_key,
+            "AEGIS_TEAMS_WEBHOOK_URL": self.teams_webhook_url,
+            "AEGIS_SMTP_USERNAME": self.smtp_username,
+            "AEGIS_SMTP_PASSWORD": self.smtp_password,
+        }
+        for name, value in secrets.items():
+            if _CONTROL_CHARS.search(value):
+                problems.append(f"{name} must not contain control characters")
+            elif len(value) > MAX_CHANNEL_KEY_CHARS:
+                problems.append(f"{name} must be at most {MAX_CHANNEL_KEY_CHARS} characters")
+        if self.opsgenie_api_key:
+            problem = oidc_url_problem(self.opsgenie_url)
+            if problem:
+                problems.append(f"AEGIS_OPSGENIE_URL {problem}")
+        if self.teams_webhook_url:
+            problem = oidc_url_problem(self.teams_webhook_url)
+            if problem:
+                problems.append(f"AEGIS_TEAMS_WEBHOOK_URL {problem}")
+        email = (self.smtp_host, self.email_from, self.email_to)
+        if any(email) and not all(email):
+            problems.append("AEGIS_SMTP_HOST, AEGIS_EMAIL_FROM and AEGIS_EMAIL_TO must be set together")
+        if self.smtp_host and not _SMTP_HOST_PATTERN.fullmatch(self.smtp_host):
+            problems.append("AEGIS_SMTP_HOST must be a host name or address")
+        if self.email_from and not _EMAIL_PATTERN.fullmatch(self.email_from):
+            problems.append("AEGIS_EMAIL_FROM must be an email address")
+        if self.email_to and not all(
+            _EMAIL_PATTERN.fullmatch(address) for address in email_recipients(self.email_to)
+        ):
+            problems.append("AEGIS_EMAIL_TO must be a comma-separated list of email addresses")
+        if self.smtp_security not in SMTP_SECURITY_MODES:
+            problems.append(
+                f"AEGIS_SMTP_SECURITY must be one of {', '.join(SMTP_SECURITY_MODES)}, "
+                f"got {self.smtp_security!r}"
+            )
+        if bool(self.smtp_username) != bool(self.smtp_password):
+            problems.append("AEGIS_SMTP_USERNAME and AEGIS_SMTP_PASSWORD must be set together")
+        elif self.smtp_username and self.smtp_security == "none":
+            problems.append(
+                "AEGIS_SMTP_SECURITY must be starttls or ssl when SMTP credentials are set: "
+                "they would cross the network in clear text"
+            )
+        return problems
+
+    def _signal_source_problems(self) -> list[str]:
+        """A signal read from a source with no credentials would never be readable: refuse it."""
+        catalog: Catalog | None = getattr(self, "_catalog", None)
+        if catalog is None:
+            return []
+        configured = {
+            "prometheus": True,
+            "datadog": bool(self.datadog_api_key),
+            "cloudwatch": bool(self.cloudwatch_access_key_id),
+        }
+        variables = {"datadog": "AEGIS_DATADOG_API_KEY", "cloudwatch": "AEGIS_CLOUDWATCH_ACCESS_KEY_ID"}
+        return [
+            f"catalog signal {signal.name!r} reads from {signal.source}, which needs "
+            f"{variables[signal.source]} and the other {signal.source} settings"
+            for signal in catalog.signals
+            if not configured[signal.source]
+        ]
+
     def _pause_window_problems(self) -> list[str]:
         problems = []
         for env_name, raw in (
             ("AEGIS_WEBHOOK_PAUSE_WINDOWS", self.webhook_pause_windows),
             ("AEGIS_SLACK_PAUSE_WINDOWS", self.slack_pause_windows),
             ("AEGIS_PAGERDUTY_PAUSE_WINDOWS", self.pagerduty_pause_windows),
+            ("AEGIS_OPSGENIE_PAUSE_WINDOWS", self.opsgenie_pause_windows),
+            ("AEGIS_TEAMS_PAUSE_WINDOWS", self.teams_pause_windows),
+            ("AEGIS_EMAIL_PAUSE_WINDOWS", self.email_pause_windows),
         ):
             problems.extend(pause_window_problems(raw, env_name))
         return problems
@@ -675,6 +825,9 @@ class Settings:
             "webhook": self.webhook_pause_windows,
             "slack": self.slack_pause_windows,
             "pagerduty": self.pagerduty_pause_windows,
+            "opsgenie": self.opsgenie_pause_windows,
+            "teams": self.teams_pause_windows,
+            "email": self.email_pause_windows,
         }.get(destination, "")
         return parse_pause_windows(raw)
 

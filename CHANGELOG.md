@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Datadog and AWS CloudWatch as telemetry sources: a catalog signal can set `source = "datadog"` or
+  `"cloudwatch"` (`AEGIS_DATADOG_*`, `AEGIS_CLOUDWATCH_*`; off by default). A failed or empty read is
+  missing data, as for Prometheus. See `docs/catalog.md`.
+- Opsgenie, Microsoft Teams (Workflows webhook) and email (SMTP) as notification destinations, with
+  quiet windows, test sends and delivery history like Slack and PagerDuty (`AEGIS_OPSGENIE_*`,
+  `AEGIS_TEAMS_*`, `AEGIS_SMTP_*`, `AEGIS_EMAIL_*`; off by default). See `docs/notifications.md`.
+
 - The control room overview shows a "Prometheus unreachable, check PROMETHEUS_URL" banner, with the
   error, while Prometheus cannot be read.
 - `make start` prints the last lines of the control container's log when the control room does not

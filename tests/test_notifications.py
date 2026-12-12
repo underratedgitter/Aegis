@@ -15,6 +15,7 @@ from aegis import control_plane, notifications
 from aegis.incidents import IncidentEngine
 from aegis.models import VerificationState
 from aegis.notifications import (
+    DESTINATIONS,
     EVENT_ESCALATED,
     EVENT_OPENED,
     EVENT_RESOLVED,
@@ -344,7 +345,7 @@ def test_every_configured_destination_gets_a_job():
     notifier.notify(EVENT_OPENED, {"id": "inc-1", "title": "Checkout is failing"})
 
     assert notifier.status()["queue_depth"] == 3
-    assert [d["queue_depth"] for d in notifier.status()["destinations"].values()] == [1, 1, 1]
+    assert [d["queue_depth"] for d in notifier.status()["destinations"].values()] == [1, 1, 1, 0, 0, 0]
     notifier.close()
 
 
@@ -383,7 +384,7 @@ def test_notification_status_endpoint_returns_destination_health():
     response = TestClient(control_plane.app).get("/api/notifications/status")
 
     assert response.status_code == 200
-    assert set(response.json()["destinations"]) == {"webhook", "slack", "pagerduty"}
+    assert set(response.json()["destinations"]) == set(DESTINATIONS)
 
 
 def test_paused_destinations_are_skipped_until_resumed():
@@ -537,7 +538,7 @@ def test_windows_endpoint_saves_rejects_and_resets(monkeypatch):
             ).status_code
             == 422
         )
-    assert client.post("/api/notifications/email/windows", json={}).status_code == 404
+    assert client.post("/api/notifications/carrier-pigeon/windows", json={}).status_code == 404
 
     assert (
         client.post("/api/notifications/slack/windows", json={"reset": True}).status_code
@@ -553,7 +554,7 @@ def test_persisted_quiet_windows_are_restored(monkeypatch):
     monkeypatch.setattr(
         control_plane.store,
         "notification_windows",
-        lambda: {"slack": "22:00-07:00", "email": "12:00-12:30"},
+        lambda: {"slack": "22:00-07:00", "carrier-pigeon": "12:00-12:30"},
     )
     monkeypatch.setattr(
         control_plane.notifier,
@@ -616,7 +617,7 @@ def test_pause_and_resume_endpoints_control_one_destination(monkeypatch):
     assert client.post("/api/notifications/slack/resume").status_code == 200
     assert calls == [("slack", True), ("slack", False)]
     assert persisted == [("slack", True), ("slack", False)]
-    assert client.post("/api/notifications/email/pause").status_code == 404
+    assert client.post("/api/notifications/carrier-pigeon/pause").status_code == 404
 
 
 def test_resume_all_resumes_every_configured_destination():
@@ -632,7 +633,8 @@ def test_resume_all_resumes_every_configured_destination():
 
     assert notifier.resume_all() == ["webhook", "slack", "pagerduty"]
     status = notifier.status()
-    assert all(item["active"] for item in status["destinations"].values())
+    assert all(item["active"] for item in status["destinations"].values() if item["configured"])
+    assert not any(item["active"] for item in status["destinations"].values() if not item["configured"])
     notifier.close()
 
 

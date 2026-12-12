@@ -23,6 +23,29 @@ Optional `[metrics]` (named queries for the metric panel and the investigator; d
 
 The catalog is validated at startup: an unknown service, cause or signal, a duplicate name, a fault the target does not list, or a non-HTTP `admin_url` stops Aegis with a message naming the problem. With a catalog, `AEGIS_REMEDIATION_ALLOWED_ACTIONS` left at its default allows every catalog service that has an `admin_url`; an explicit value may only name those services.
 
+### Other telemetry sources
+
+A signal reads from Prometheus unless it sets `source` to `"datadog"` or `"cloudwatch"`. Its `query` is then written in that source's language, and the source must be configured, or Aegis refuses to start naming the signal. The sources are off until their credentials are set.
+
+```toml
+[[signals]]
+name = "checkout_errors"
+service = "checkout"
+source = "datadog"
+query = "sum:trace.http.request.errors{service:checkout}.as_rate()"
+threshold = 5
+severity = "high"
+direction = "gt"
+cause = "checkout_failing"
+```
+
+| Source | Settings | Query |
+|---|---|---|
+| `datadog` | `AEGIS_DATADOG_API_KEY` and `AEGIS_DATADOG_APP_KEY` (both required), `AEGIS_DATADOG_URL` (default `https://api.datadoghq.com`; use your site's URL, such as `https://api.datadoghq.eu`) | A Datadog metrics query over the last 5 minutes. The newest non-empty point of the first series is the reading, so aggregate in the query. |
+| `cloudwatch` | `AEGIS_CLOUDWATCH_REGION`, `AEGIS_CLOUDWATCH_ACCESS_KEY_ID` and `AEGIS_CLOUDWATCH_SECRET_ACCESS_KEY` (all required), `AEGIS_CLOUDWATCH_SESSION_TOKEN` for temporary credentials, `AEGIS_CLOUDWATCH_URL` for a VPC or FIPS endpoint | A CloudWatch Metrics Insights query such as `SELECT MAX(HealthyHostCount) FROM SCHEMA("AWS/ApplicationELB", LoadBalancer)`, over the last 15 minutes at 60-second resolution. The newest value of the first series is the reading. |
+
+Credentials are sent only in request headers, over https (http is accepted for localhost), and are never logged or returned by the API. Use a read-only key: Datadog needs the `timeseries_query` scope, and AWS needs `cloudwatch:GetMetricData`. Requests are signed with static AWS access keys; instance roles and other credential providers are not supported. After a failed read the source is skipped for 10 seconds, and a failed or empty read is missing data, never a healthy value, so an outage in Datadog or AWS shows as telemetry blindness and cannot close an incident. The `source` of each reading is recorded in incident evidence. The metric panel, SLO and remediation verification use the same readers; the SLO queries stay on Prometheus.
+
 An investigation reads the newest lines of the incident's own services (those whose signals fired, plus the fix target), so a busy neighbour cannot crowd them out.
 
 For a Prometheus or Loki that needs credentials, set `PROMETHEUS_BEARER_TOKEN`, or `PROMETHEUS_USERNAME` and `PROMETHEUS_PASSWORD`, and likewise `LOKI_BEARER_TOKEN` or `LOKI_USERNAME` and `LOKI_PASSWORD`. A multi-tenant Loki also needs `LOKI_TENANT_ID`, which is sent as `X-Scope-OrgID` (join tenants with `|` to query several). Each backend receives only its own credentials. Use `https://` URLs when you send credentials. In Kubernetes, add them to the `aegis-secrets` Secret, which the control plane loads with `envFrom`.

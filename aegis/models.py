@@ -11,6 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field
 # Pydantic resolves field annotations at class creation, so Role cannot move under TYPE_CHECKING.
 from aegis.rbac import Role  # noqa: TC001
 
+# The telemetry backends a catalog signal can be read from.
+Source = Literal["prometheus", "datadog", "cloudwatch"]
+
 # ─── Enums ────────────────────────────────────────────────────────────────────
 
 class IncidentStatus(StrEnum):
@@ -186,7 +189,7 @@ class NotificationTestRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    destination: Literal["webhook", "slack", "pagerduty", "all"] = "all"
+    destination: Literal["webhook", "slack", "pagerduty", "opsgenie", "teams", "email", "all"] = "all"
 
 
 class NotificationWindowsRequest(BaseModel):
@@ -321,6 +324,8 @@ class AlertRule(BaseModel):
     threshold: float
     root_cause_key: str
     direction: str = "gt"
+    # Which backend answers `query`.
+    source: Source = "prometheus"
 
     def fires(self, value: float | None) -> bool:
         if value is None:
