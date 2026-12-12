@@ -53,6 +53,21 @@ config:
   AEGIS_NOTIFICATION_TIMEZONE: UTC
   AEGIS_REMEDIATION_DRY_RUN: "false"
 
+# Lets approved remediations restart, scale or roll back a Deployment through the Kubernetes API.
+# Off by default, and then the pod mounts no ServiceAccount token. Turning it on creates a
+# ServiceAccount, mounts its token, and creates a namespaced Role and RoleBinding in each
+# namespace below (they must exist). Beyond this, Aegis still needs the catalog's
+# [services.kubernetes] entries, explicit "service:action" entries such as
+# "api:restart_deployment" in config.AEGIS_REMEDIATION_ALLOWED_ACTIONS, and a human approval.
+# docs/remediation.md.
+kubernetesRemediation:
+  enabled: false
+  # Required when enabled. Aegis acts only in these namespaces.
+  namespaces: []
+  # A scale approval outside these bounds is refused.
+  minReplicas: 1
+  maxReplicas: 3
+
 # The services Aegis watches, as TOML (docs/catalog.md). Empty keeps the bundled demo catalog,
 # which expects the demo services this chart does not deploy.
 catalog:

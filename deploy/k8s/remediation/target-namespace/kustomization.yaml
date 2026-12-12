@@ -1,0 +1,7 @@
+# One copy per namespace Aegis may act in: set the namespace of the Role and the RoleBinding in role.yaml
+# (no namespace transformer, on purpose: the subject is in Aegis's own namespace).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - role.yaml
