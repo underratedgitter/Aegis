@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `make start` checks for `python3`, `curl` and Docker Compose before writing `.env` or building,
+  names every missing one with how to fix it, and ends with the next steps (where the API key is,
+  the Chaos lab, `make down`). Getting started gains a "Run from the wheel" section.
+
 - A Helm chart at `deploy/helm/aegis` for the control plane (Deployment fixed at one replica,
   Service, ConfigMap, data claim, backup CronJob with its own claim, optional Ingress and
   PrometheusRule). It references the existing `aegis-secrets` and `aegis-service-secrets`
