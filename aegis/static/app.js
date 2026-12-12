@@ -524,6 +524,10 @@ function renderOverview() {
   setKpi("kpi-open", String(o.open_incidents), o.open_incidents ? "tone-warn" : "tone-good");
   setKpi("kpi-mttr", o.mttr_seconds == null ? "—" : fmtDuration(o.mttr_seconds));
   setText("kpi-mttr-sub", `${o.resolved_incidents} resolved incident${o.resolved_incidents === 1 ? "" : "s"}`);
+  const prometheus = o.telemetry.prometheus;
+  const promDown = !prometheus.available && Boolean(prometheus.error);
+  if ($("prom-banner").hidden === promDown) $("prom-banner").hidden = !promDown;
+  setText("prom-banner-detail", promDown ? prometheus.error : "");
   const telemetryUp = Object.values(o.telemetry).filter((t) => t.available).length;
   setKpi("kpi-telemetry", `${telemetryUp}/2`, telemetryUp === 2 ? "tone-good" : "tone-bad");
   const servicesUp = o.services.filter((s) => s.available === true).length;

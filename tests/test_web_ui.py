@@ -120,6 +120,14 @@ class TestEngineHealthDisplay:
         assert ".pill-warn" in CSS
         assert "state.engine?.reason" in APP_JS
 
+    def test_overview_warns_when_prometheus_is_unreachable(self):
+        assert 'id="prom-banner"' in INDEX
+        assert 'role="alert"' in INDEX.split('id="prom-banner"')[1].split(">")[0]
+        assert "Prometheus unreachable, check PROMETHEUS_URL" in INDEX
+        assert "o.telemetry.prometheus" in APP_JS
+        assert '$("prom-banner").hidden' in APP_JS
+        assert ".banner" in CSS
+
     def test_settings_view_has_an_engine_health_panel_patched_in_place(self):
         assert 'id="set-engine-status"' in INDEX
         assert 'setHtml("set-engine-status"' in APP_JS

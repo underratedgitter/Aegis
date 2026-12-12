@@ -254,7 +254,8 @@ class IncidentEngine:
             logger.exception("Reading rule %s failed", rule.name)
             return Reading(None, available=False)
         if result.get("error"):
-            logger.warning("Rule %s unreadable: %s", rule.name, result["error"])
+            # Telemetry already warns about the cause once; per rule and cycle this is only noise.
+            logger.debug("Rule %s unreadable: %s", rule.name, result["error"])
             return Reading(None, available=False)
         value = result.get("value")
         if value is None or not math.isfinite(value):

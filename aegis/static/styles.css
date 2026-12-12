@@ -250,6 +250,11 @@ input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding
 .incident-row time { color:var(--muted); font-size:12px; min-width:9ch; text-align:right; }
 .row-badges { display:flex; gap:6px; }
 
+/* ── Banner ────────────────────────────────────────────────────────────── */
+.banner { display:flex; align-items:flex-start; gap:10px; padding:11px 14px; margin-bottom:16px; border:1px solid #7a3340; border-left:3px solid var(--red); border-radius:10px; background:#2a1820; font-size:13px; }
+.banner .icon { margin-top:2px; color:var(--red); }
+.banner[hidden] { display:none; }
+
 /* ── States ────────────────────────────────────────────────────────────── */
 .state { display:grid; justify-items:center; gap:6px; padding:40px 20px; text-align:center; color:var(--muted); }
 .state .icon { width:30px; height:30px; color:var(--accent); }

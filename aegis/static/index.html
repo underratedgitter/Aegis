@@ -70,6 +70,10 @@
         </div>
 
         <section id="view-overview" class="view" aria-labelledby="page-title" hidden>
+          <div id="prom-banner" class="banner" role="alert" hidden>
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-alert"/></svg>
+            <p><strong>Prometheus unreachable, check PROMETHEUS_URL.</strong> <span id="prom-banner-detail"></span></p>
+          </div>
           <div class="kpi-grid">
             <article class="kpi"><span class="kpi-label">Open incidents</span><strong id="kpi-open" class="kpi-value">—</strong><small>correlated by root cause</small></article>
             <article class="kpi"><span class="kpi-label">MTTR</span><strong id="kpi-mttr" class="kpi-value">—</strong><small id="kpi-mttr-sub">resolved incidents</small></article>

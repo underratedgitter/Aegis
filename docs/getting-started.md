@@ -171,6 +171,12 @@ GRAFANA_PORT=3002 make start
 
 An explicit port is used as given and is not saved to `.env`; automatically chosen ports are (see [Run Aegis](#run-aegis)).
 
+### The control room says Prometheus is unreachable
+
+The overview banner and the control plane log both name `PROMETHEUS_URL`. Check that the URL is
+reachable from the control container (in the Compose stack it is `http://prometheus:9090`) and that
+any `PROMETHEUS_BEARER_TOKEN` or username and password match the server.
+
 ### Inspect or stop the stack
 
 ```bash

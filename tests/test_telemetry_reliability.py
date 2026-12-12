@@ -1,5 +1,6 @@
 """Prometheus calls time out, retry transient failures with backoff, and fail fast during an outage."""
 
+import logging
 from typing import ClassVar
 
 import httpx
@@ -206,3 +207,48 @@ def test_a_rejected_call_is_not_counted_as_a_backend_error(telemetry, clock, mon
     telemetry.prometheus_query("up")
 
     assert _errors("prometheus") == before
+
+
+def _warnings(caplog):
+    return [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_an_outage_is_logged_once_and_names_prometheus_url(telemetry, clock, monkeypatch, caplog):
+    monkeypatch.setattr(telemetry._client, "get", Scripted(httpx.ConnectError("refused")))
+
+    with caplog.at_level(logging.INFO, logger="aegis.telemetry"):
+        for _ in range(4):
+            telemetry.prometheus_query("up")
+            clock.now += telemetry_module.BREAKER_COOLDOWN_SECONDS + 1
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "PROMETHEUS_URL" in warnings[0].getMessage()
+    assert "http://prom" in warnings[0].getMessage()
+
+
+def test_a_url_with_credentials_is_not_logged_with_them(clock, monkeypatch, caplog):
+    instance = Telemetry(Settings(prometheus_url="http://user:secret@prom", log_dir="./logs"))
+    monkeypatch.setattr(instance._client, "get", Scripted(httpx.ConnectError("refused")))
+
+    with caplog.at_level(logging.INFO, logger="aegis.telemetry"):
+        instance.prometheus_query("up")
+    instance.close()
+
+    assert "secret" not in caplog.text
+
+
+def test_recovery_is_logged_and_the_next_outage_warns_again(telemetry, clock, monkeypatch, caplog):
+    get = Scripted(httpx.ConnectError("refused"))
+    monkeypatch.setattr(telemetry._client, "get", get)
+
+    with caplog.at_level(logging.INFO, logger="aegis.telemetry"):
+        telemetry.prometheus_query("up")
+        clock.now += telemetry_module.BREAKER_COOLDOWN_SECONDS + 1
+        get.outcomes = [_response(200)]
+        telemetry.prometheus_query("up")
+        get.outcomes = [httpx.ConnectError("refused")]
+        telemetry.prometheus_query("up")
+
+    assert len(_warnings(caplog)) == 2
+    assert any("reachable again" in r.getMessage() for r in caplog.records if r.levelno == logging.INFO)
