@@ -34,6 +34,8 @@ from aegis.queries import (
 )
 
 NAME = r"^[a-z][a-z0-9_-]{0,62}$"
+# A Kubernetes DNS label: namespaces and Deployment names end up in an API path, so nothing else is allowed.
+KUBERNETES_NAME = r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
 CAUSE_KEY = r"^[a-z][a-z0-9_:.-]{0,127}$"
 GENERIC_NEXT_CHECKS = (
     "Confirm the signals that fired return below threshold",
@@ -47,6 +49,13 @@ class CatalogError(ValueError):
 
 class _Spec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class KubernetesSpec(_Spec):
+    """Where a service runs: the Deployment Aegis may restart, scale or roll back."""
+
+    namespace: str = Field(pattern=KUBERNETES_NAME)
+    deployment: str = Field(pattern=KUBERNETES_NAME)
 
 
 class ServiceSpec(_Spec):
@@ -65,6 +74,9 @@ class ServiceSpec(_Spec):
     # LogQL stream selector for the service's logs in Loki, e.g. {job="payments"}.
     # Without one, logs are read from <name>.jsonl in AEGIS_LOG_DIR (the demo's files).
     logs: str | None = Field(default=None, max_length=1000)
+    # The Deployment behind the service. Only used when AEGIS_KUBERNETES_ENABLED is true and
+    # AEGIS_REMEDIATION_ALLOWED_ACTIONS lists a Kubernetes action for this service.
+    kubernetes: KubernetesSpec | None = None
 
 
 class SignalSpec(_Spec):
@@ -102,9 +114,12 @@ class CauseSpec(_Spec):
     hypothesis: str = Field(min_length=1, max_length=500)
     confidence: Literal["low", "medium", "high"] = "medium"
     runbook: str | None = Field(default=None, pattern=NAME)
-    # The automated fix: clear `fault` on `target`. Without both, the cause is advisory.
+    # The automated fix: clear `fault` on `target`, or restart / scale (to `replicas`) / roll back
+    # the Deployment of the `target` service. Without a target and its fault, the cause is advisory.
+    action: Literal["clear_fault", "restart_deployment", "scale_deployment", "rollback_deployment"] = "clear_fault"
     target: str | None = None
     fault: str | None = None
+    replicas: int | None = Field(default=None, ge=1)
     reason: str | None = Field(default=None, max_length=500)
     next_checks: tuple[str, ...] = GENERIC_NEXT_CHECKS
     # Dependency correlation: while `via` breaches, these symptom signals are filed
@@ -183,6 +198,10 @@ class Catalog(_Spec):
             cause = causes.get(signal.cause)
             if cause is None:
                 problems.append(f"signal {signal.name!r}: unknown cause {signal.cause!r}")
+            elif signal.fault is not None and cause.action != "clear_fault":
+                problems.append(
+                    f"signal {signal.name!r}: fault only applies to a cause whose action is clear_fault"
+                )
             elif signal.fault is not None:
                 problems += _fault_problems(
                     f"signal {signal.name!r}", signal.fault, cause.target, services
@@ -194,7 +213,8 @@ class Catalog(_Spec):
                 problems.append(f"cause {cause.key!r} is reserved for telemetry blindness")
             if cause.target is not None and cause.target not in services:
                 problems.append(f"cause {cause.key!r}: unknown target service {cause.target!r}")
-            if cause.fault is not None:
+            problems += _action_problems(cause, services)
+            if cause.fault is not None and cause.action == "clear_fault":
                 problems += _fault_problems(
                     f"cause {cause.key!r}", cause.fault, cause.target, services
                 )
@@ -269,6 +289,11 @@ class Catalog(_Spec):
         return {s.name: s.admin_url for s in self.services if s.admin_url}
 
     @property
+    def kubernetes_targets(self) -> dict[str, KubernetesSpec]:
+        """Service -> its Deployment, for services Aegis may act on through Kubernetes."""
+        return {s.name: s.kubernetes for s in self.services if s.kubernetes}
+
+    @property
     def faults_by_target(self) -> dict[str, frozenset[str]]:
         return {s.name: frozenset(s.faults) for s in self.services if s.admin_url}
 
@@ -293,12 +318,22 @@ class Catalog(_Spec):
                 confidence="low",
                 runbook=None,
                 target=None,
-                fault=None,
                 reason="",
                 next_checks=GENERIC_NEXT_CHECKS,
             )
         own = [s for s in self.signals if s.name in fired and s.cause == root]
         runbook = next((s.runbook for s in own if s.runbook), cause.runbook)
+        if cause.action != "clear_fault":
+            return Diagnosis(
+                hypothesis=cause.hypothesis,
+                confidence=cause.confidence,
+                runbook=runbook,
+                target=cause.target,
+                action=cause.action,
+                replicas=cause.replicas,
+                reason=cause.reason or _deployment_reason(cause),
+                next_checks=cause.next_checks,
+            )
         fault = next((s.fault for s in own if s.fault), cause.fault)
         target = cause.target if fault else None
         return Diagnosis(
@@ -322,7 +357,9 @@ class Diagnosis(BaseModel):
     confidence: str
     runbook: str | None
     target: str | None
-    fault: str | None
+    action: str = "clear_fault"
+    fault: str | None = None
+    replicas: int | None = None
     reason: str
     next_checks: tuple[str, ...]
 
@@ -344,6 +381,33 @@ def _is_http_url(value: str) -> bool:
     except ValueError:
         return False
     return parts.scheme in {"http", "https"} and bool(parts.hostname)
+
+
+def _deployment_reason(cause: CauseSpec) -> str:
+    what = {
+        "restart_deployment": "Restart the pods of",
+        "scale_deployment": f"Scale to {cause.replicas} replicas",
+        "rollback_deployment": "Roll back to the previous revision of",
+    }[cause.action]
+    return f"{what} the {cause.target} deployment after an operator confirms the evidence."
+
+
+def _action_problems(cause: CauseSpec, services: dict[str, ServiceSpec]) -> list[str]:
+    owner = f"cause {cause.key!r}"
+    if cause.action == "clear_fault":
+        return [f"{owner}: replicas only applies to scale_deployment"] if cause.replicas is not None else []
+    problems = []
+    if cause.fault is not None:
+        problems.append(f"{owner}: {cause.action} takes no fault")
+    if cause.target is None:
+        problems.append(f"{owner}: {cause.action} needs a target service")
+    elif cause.target in services and services[cause.target].kubernetes is None:
+        problems.append(f"{owner}: {cause.action} needs target {cause.target!r} to have a kubernetes entry")
+    if cause.action == "scale_deployment" and cause.replicas is None:
+        problems.append(f"{owner}: scale_deployment needs replicas")
+    if cause.action != "scale_deployment" and cause.replicas is not None:
+        problems.append(f"{owner}: replicas only applies to scale_deployment")
+    return problems
 
 
 def _fault_problems(

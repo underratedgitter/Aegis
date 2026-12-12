@@ -9,6 +9,7 @@ import math
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import httpx
@@ -16,9 +17,11 @@ import httpx
 from aegis.auth import bearer_header
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
+from aegis.kubernetes import KubernetesClient, KubernetesRefusedError
 from aegis.models import (
     ALERTMANAGER_ROOT_PREFIX,
     BLIND_ROOT,
+    KUBERNETES_ACTIONS,
     ExecutionState,
     RemediationAction,
     VerificationState,
@@ -29,7 +32,8 @@ from aegis.storage import Store, utc_now
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from aegis.catalog import Catalog
+    from aegis.catalog import Catalog, KubernetesSpec
+    from aegis.kubernetes import KubernetesScope
     from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.telemetry import Telemetry
@@ -92,11 +96,21 @@ class RemediationActionError(RemediationError):
     status_code = 502
 
 
+@dataclass(frozen=True)
+class _Call:
+    """One approved action, ready to send: what to show for it and how to make it."""
+
+    path: str  # shown in events and the audit trail
+    url: str  # shown in a dry run
+    payload: dict[str, Any]
+    send: Callable[[], dict[str, Any]]
+
+
 @dataclass
 class _Send:
     """What the admin calls for one execution did."""
 
-    response: httpx.Response | None = None
+    result: dict[str, Any] | None = None
     attempts: int = 0
     errors: list[dict[str, Any]] = field(default_factory=list)
     maybe_applied: bool = False
@@ -124,6 +138,7 @@ class RemediationExecutor:
         telemetry: Telemetry | None = None,
         audit: Callable[[str, dict[str, Any]], None] | None = None,
         notifier: WebhookNotifier | None = None,
+        kubernetes: KubernetesClient | None = None,
     ):
         self.settings = settings
         self.store = store
@@ -133,6 +148,8 @@ class RemediationExecutor:
         self.catalog = settings.catalog
         self.targets = self.catalog.remediation_targets
         self.faults_by_target = self.catalog.faults_by_target
+        self.kubernetes_scope = settings.kubernetes_scope
+        self.kubernetes = kubernetes or (KubernetesClient(settings) if self.kubernetes_scope else None)
         self._stop = threading.Event()
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
@@ -219,41 +236,31 @@ class RemediationExecutor:
             raise RemediationError(reason)
         action, target = self.ensure_permitted(recommendation)
 
-        if not self.settings.service_key.strip():
-            raise RemediationError(
-                "AEGIS_SERVICE_KEY is required before remediation can call the service admin API"
-            )
-
-        payload: dict[str, Any]
-        endpoint: str
-        if action == RemediationAction.CLEAR_FAULT.value:
-            payload = {"fault": recommendation["parameters"]["fault"]}
-            endpoint = "/admin/faults/clear"
+        if action in KUBERNETES_ACTIONS:
+            call = self._kubernetes_call(action, target, recommendation["parameters"], key)
         else:
-            payload = {"replicas": self._replicas(recommendation["parameters"])}
-            endpoint = "/admin/scale"
-        url = f"{self.targets[target].rstrip('/')}{endpoint}"
+            call = self._admin_call(action, target, recommendation["parameters"])
 
         if self.settings.remediation_dry_run:
             self.store.add_event(
                 incident_id,
                 "remediation_dry_run",
-                f"Dry run: would {action} on {target} via {endpoint}; nothing was changed",
-                {"action": action, "target": target, "approver": approver, "payload": payload},
+                f"Dry run: would {action} on {target} via {call.path}; nothing was changed",
+                {"action": action, "target": target, "approver": approver, "payload": call.payload},
             )
             return {
                 "status": "dry_run",
                 "incident_id": incident_id,
                 "action": action,
                 "target": target,
-                "result": {"endpoint": url, "payload": payload},
+                "result": {"endpoint": call.url, "payload": call.payload},
             }
 
         # Claim the incident atomically so concurrent calls cannot both fire the action.
         if not self.store.transition_status(incident_id, "approved", "executing"):
             raise RemediationError("Remediation is already executing or no longer approved")
         try:
-            return self._run(incident, key, action, target, url, payload, approver)
+            return self._run(incident, key, action, target, call, approver)
         except RemediationError:
             self.store.transition_status(incident_id, "executing", "approved")
             raise
@@ -282,8 +289,7 @@ class RemediationExecutor:
         key: str,
         action: str,
         target: str,
-        url: str,
-        payload: dict[str, Any],
+        call: _Call,
         approver: str,
     ) -> dict[str, Any]:
         """Claim the key, call the service, and record the outcome. Runs with the incident "executing"."""
@@ -313,7 +319,7 @@ class RemediationExecutor:
             incident_id,
             action,
             target,
-            payload,
+            call.payload,
             approver,
             max_per_window=self.settings.remediation_max_per_window,
             window_seconds=self.settings.remediation_window_seconds,
@@ -340,30 +346,81 @@ class RemediationExecutor:
             )
 
         try:
-            sent = self._send(url, payload)
+            sent = self._send(call)
         except Exception:
             # Whatever happened, the target may have seen the request: keep the target
             # reconcilable instead of leaving the incident or the execution stuck.
             self.store.finish_execution(key, ExecutionState.UNKNOWN, 0, {"error": "unexpected error"})
             self.store.transition_status(incident_id, "executing", "approved")
             raise
-        if sent.response is None:
+        if sent.result is None:
             self._fail(incident_id, key, action, target, approver, sent)
         return self._succeed(incident_id, key, action, target, approver, sent)
 
-    def _send(self, url: str, payload: dict[str, Any]) -> _Send:
-        """Call the admin API, retrying failures that cannot have changed anything or are safe to repeat."""
+    def _admin_call(self, action: str, target: str, parameters: dict[str, Any]) -> _Call:
+        """The service's admin API call for clear_fault or scale_simulation."""
+        if not self.settings.service_key.strip():
+            raise RemediationError(
+                "AEGIS_SERVICE_KEY is required before remediation can call the service admin API"
+            )
+        if action == RemediationAction.CLEAR_FAULT.value:
+            payload = {"fault": parameters["fault"]}
+            path = "/admin/faults/clear"
+        else:
+            payload = {"replicas": self._replicas(parameters)}
+            path = "/admin/scale"
+        url = f"{self.targets[target].rstrip('/')}{path}"
+        return _Call(path, url, payload, lambda: self._post_admin(url, payload))
+
+    def _post_admin(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        response = self._client.post(url, json=payload, headers=bearer_header(self.settings.service_key))
+        response.raise_for_status()
+        # A 2xx means the action was applied; an unreadable body must not make it look failed.
+        try:
+            result = response.json()
+        except ValueError:
+            return {"raw": response.text[:500]}
+        return result if isinstance(result, dict) else {"raw": result}
+
+    def _kubernetes_call(self, action: str, target: str, parameters: dict[str, Any], key: str) -> _Call:
+        """The Kubernetes API call for restart, scale or rollback of the target's Deployment.
+
+        Only validated recommendations get here, so the target is a catalog service in an
+        allowed namespace; the Deployment is always the catalog's, never the request's.
+        """
+        scope, client = self.kubernetes_scope, self.kubernetes
+        assert scope is not None
+        assert client is not None
+        spec = scope.targets[target]
+        path = client.deployment_path(spec)
+        payload: dict[str, Any]
+        send: Callable[[], dict[str, Any]]
+        if action == RemediationAction.RESTART_DEPLOYMENT.value:
+            restarted_at = utc_now()
+            payload = {"restarted_at": restarted_at}
+            send = partial(client.restart, spec, restarted_at)
+        elif action == RemediationAction.SCALE_DEPLOYMENT.value:
+            replicas = self._replicas(
+                parameters, scope.min_replicas, scope.max_replicas, "Deployment scale", default=None
+            )
+            payload = {"replicas": replicas}
+            path += "/scale"
+            send = partial(client.scale, spec, replicas)
+        else:
+            payload = {"rollback_key": key}
+            send = partial(client.rollback, spec, key)
+        return _Call(path, f"{self.settings.kubernetes_api_url.rstrip('/')}{path}", payload, send)
+
+    def _send(self, call: _Call) -> _Send:
+        """Make the call, retrying failures that cannot have changed anything or are safe to repeat."""
         sent = _Send()
         for attempt in range(1, self.settings.remediation_max_attempts + 1):
             sent.attempts = attempt
             try:
-                response = self._client.post(
-                    url, json=payload, headers=bearer_header(self.settings.service_key)
-                )
-                response.raise_for_status()
-            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                result = call.send()
+            except (httpx.HTTPError, httpx.InvalidURL, KubernetesRefusedError) as exc:
                 outcome = self._failure_outcome(exc)
-                logger.warning("Remediation request to %s failed (attempt %d): %s", url, attempt, exc)
+                logger.warning("Remediation request %s failed (attempt %d): %s", call.url, attempt, exc)
                 sent.errors.append({"attempt": attempt, "error": error_summary(exc), "outcome": outcome})
                 sent.maybe_applied = sent.maybe_applied or MAY_HAVE_APPLIED in outcome
                 if not self._retryable(exc) or attempt == self.settings.remediation_max_attempts:
@@ -375,7 +432,7 @@ class RemediationExecutor:
                 if self._stop.wait(backoff):
                     break
             else:
-                sent.response = response
+                sent.result = result
                 break
         return sent
 
@@ -407,12 +464,8 @@ class RemediationExecutor:
     def _succeed(
         self, incident_id: str, key: str, action: str, target: str, approver: str, sent: _Send
     ) -> dict[str, Any]:
-        assert sent.response is not None
-        # A 2xx means the action was applied; an unreadable body must not make it look failed.
-        try:
-            result = sent.response.json()
-        except ValueError:
-            result = {"raw": sent.response.text[:500]}
+        assert sent.result is not None
+        result = sent.result
         remediation = {
             "action": action,
             "target": target,
@@ -701,7 +754,7 @@ class RemediationExecutor:
         """A 4xx or malformed URL will fail again; anything else may be transient."""
         if isinstance(exc, httpx.HTTPStatusError):
             return bool(exc.response.status_code >= 500)
-        return not isinstance(exc, httpx.InvalidURL)
+        return not isinstance(exc, (httpx.InvalidURL, KubernetesRefusedError))
 
     @staticmethod
     def _failure_outcome(exc: Exception) -> str:
@@ -710,6 +763,8 @@ class RemediationExecutor:
             if exc.response.status_code < 500:
                 return "rejected, not applied"
             return f"server error, {MAY_HAVE_APPLIED}"
+        if isinstance(exc, KubernetesRefusedError):
+            return "refused, not applied"
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.InvalidURL)):
             return "not sent, not applied"
         return f"no response, {MAY_HAVE_APPLIED}"
@@ -720,7 +775,9 @@ class RemediationExecutor:
         Raises:
             RemediationError: If it is invalid or not permitted by AEGIS_REMEDIATION_ALLOWED_ACTIONS.
         """
-        action, target = self.validate_recommendation(recommendation, self.faults_by_target)
+        action, target = self.validate_recommendation(
+            recommendation, self.faults_by_target, self.kubernetes_scope
+        )
         if (target, action) not in self.settings.remediation_allowed_actions:
             raise RemediationError(
                 f"{action} on {target} is not permitted by AEGIS_REMEDIATION_ALLOWED_ACTIONS"
@@ -728,25 +785,34 @@ class RemediationExecutor:
         return action, target
 
     @staticmethod
-    def _replicas(parameters: dict[str, Any]) -> int:
-        """Parse the replica count strictly: no booleans, no truncated fractions."""
-        raw = parameters.get("replicas", 2)
+    def _replicas(
+        parameters: dict[str, Any],
+        low: int = 1,
+        high: int = 3,
+        subject: str = "Simulation scale",
+        default: int | None = 2,
+    ) -> int:
+        """Parse the replica count strictly: no booleans, no truncated fractions, within bounds."""
+        raw = parameters.get("replicas", default)
         if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
-            raise RemediationError("Simulation scale must be an integer")
+            raise RemediationError(f"{subject} must be an integer")
         try:
             number = float(raw)
         except (ValueError, OverflowError) as exc:
-            raise RemediationError("Simulation scale must be an integer") from exc
+            raise RemediationError(f"{subject} must be an integer") from exc
         if not number.is_integer():
-            raise RemediationError("Simulation scale must be an integer")
+            raise RemediationError(f"{subject} must be an integer")
         replicas = int(number)
-        if not 1 <= replicas <= 3:
-            raise RemediationError("Simulation scale must be between 1 and 3")
+        if not low <= replicas <= high:
+            raise RemediationError(f"{subject} must be between {low} and {high}")
         return replicas
 
     @classmethod
     def validate_recommendation(
-        cls, recommendation: Any, faults_by_target: Mapping[str, frozenset[str]] | None = None
+        cls,
+        recommendation: Any,
+        faults_by_target: Mapping[str, frozenset[str]] | None = None,
+        kubernetes: KubernetesScope | None = None,
     ) -> tuple[str, str]:
         """
         Validate a recommendation against the allowlist.
@@ -755,6 +821,8 @@ class RemediationExecutor:
             recommendation: The recommendation to validate.
             faults_by_target: The catalog's targets and the faults each may clear;
                 defaults to the bundled demo's.
+            kubernetes: What Kubernetes remediation may touch; None while it is off,
+                which refuses every Kubernetes action.
 
         Returns:
             Tuple of (action, target).
@@ -773,6 +841,8 @@ class RemediationExecutor:
         # An LLM can return a list or dict here, which is unhashable for the set/dict lookups.
         if not isinstance(action, str) or action not in {a.value for a in RemediationAction}:
             raise RemediationError("Action is outside the Aegis allowlist")
+        if action in KUBERNETES_ACTIONS:
+            return cls._validate_kubernetes(action, target, recommendation.get("parameters"), kubernetes)
         if not isinstance(target, str) or target not in allowed:
             raise RemediationError("Target is outside the Aegis allowlist")
 
@@ -791,11 +861,31 @@ class RemediationExecutor:
 
         return action, target
 
+    @classmethod
+    def _validate_kubernetes(
+        cls, action: str, target: Any, parameters: Any, scope: KubernetesScope | None
+    ) -> tuple[str, str]:
+        """A Kubernetes action needs the feature on, a catalog target in an allowed namespace, and bounded scale."""
+        if scope is None:
+            raise RemediationError("Kubernetes remediation is off (AEGIS_KUBERNETES_ENABLED)")
+        spec: KubernetesSpec | None = scope.targets.get(target) if isinstance(target, str) else None
+        if spec is None:
+            raise RemediationError("Target is outside the Kubernetes allowlist")
+        if spec.namespace not in scope.namespaces:
+            raise RemediationError(f"Namespace {spec.namespace} is outside AEGIS_KUBERNETES_NAMESPACES")
+        if not isinstance(parameters, dict):
+            raise RemediationError("Recommendation parameters must be an object")
+        if action == RemediationAction.SCALE_DEPLOYMENT.value:
+            cls._replicas(parameters, scope.min_replicas, scope.max_replicas, "Deployment scale", default=None)
+        return action, str(target)
+
     def close(self) -> None:
-        """Stop retrying and verifying, wait for verification threads, and close the HTTP client."""
+        """Stop retrying and verifying, wait for verification threads, and close the HTTP clients."""
         self._stop.set()
         with self._workers_lock:
             workers = [*self._workers]
         for worker in workers:
             worker.join(timeout=SHUTDOWN_JOIN_SECONDS)
         self._client.close()
+        if self.kubernetes is not None:
+            self.kubernetes.close()

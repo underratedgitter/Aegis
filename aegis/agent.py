@@ -14,6 +14,7 @@ from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.logging_utils import log_safe
 from aegis.models import (
+    KUBERNETES_ACTIONS,
     Evidence,
     Investigation,
     InvestigationMode,
@@ -122,7 +123,7 @@ class AgentInvestigator:
                 # Only a cause with no automated fix may come back without one.
                 if result["recommendation"] is not None or self._has_fix(incident):
                     RemediationExecutor.validate_recommendation(
-                        result["recommendation"], self.catalog.faults_by_target
+                        result["recommendation"], self.catalog.faults_by_target, self.settings.kubernetes_scope
                     )
             except Exception as exc:
                 logger.warning("LLM investigation of %s failed: %s", log_safe(incident_id), log_safe(exc))
@@ -307,9 +308,17 @@ class AgentInvestigator:
         """Hypothesis, confidence and the catalog's fix for this root cause, if it has one."""
         diagnosis = catalog.diagnosis(root, frozenset(rules))
         recommendation = None
-        if diagnosis.target and diagnosis.fault:
+        action = RemediationAction(diagnosis.action)
+        if diagnosis.target and action.value in KUBERNETES_ACTIONS:
             recommendation = Recommendation(
-                action=RemediationAction.CLEAR_FAULT,
+                action=action,
+                target=diagnosis.target,
+                parameters={"replicas": diagnosis.replicas} if diagnosis.replicas else {},
+                reason=diagnosis.reason,
+            )
+        elif diagnosis.target and diagnosis.fault:
+            recommendation = Recommendation(
+                action=action,
                 target=diagnosis.target,
                 parameters={"fault": diagnosis.fault},
                 reason=diagnosis.reason,
@@ -529,16 +538,29 @@ class AgentInvestigator:
     def _recommendation_rule(self) -> str:
         """The system-prompt sentence saying which fixes the model may propose."""
         targets = sorted(self.catalog.remediation_targets)
-        if not targets:
+        deployments = sorted(
+            f"{target}:{action}"
+            for target, action in self.settings.remediation_allowed_actions
+            if action in KUBERNETES_ACTIONS
+        )
+        if not targets and not deployments:
             return (
                 "No service has an automated fix: set recommendation to null and say in "
                 "next_checks what an operator should do."
             )
-        return (
-            "recommendation.action must be clear_fault or scale_simulation. "
-            f"target must be {' or '.join(targets)}; it is only a proposal and a human "
-            "approves execution."
-        )
+        rule = ""
+        if targets:
+            rule = (
+                "recommendation.action must be clear_fault or scale_simulation. "
+                f"target must be {' or '.join(targets)}; it is only a proposal and a human "
+                "approves execution."
+            )
+        if deployments:
+            rule += (
+                " A Kubernetes fix may instead be one of these target:action pairs, and scale_deployment "
+                f"needs parameters.replicas: {', '.join(deployments)}."
+            )
+        return rule.strip()
 
     def _runbook_slugs(self) -> list[str]:
         return sorted(path.stem for path in Path(self.settings.runbook_dir).glob("*.md"))
