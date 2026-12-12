@@ -157,7 +157,7 @@ stateDiagram-v2
 | **Browser hardening** | CSP, `X-Frame-Options`, `nosniff` and `Referrer-Policy` on every response; HSTS over HTTPS |
 | **Error text** | Clients get the error class and HTTP status; detail (with URL credentials removed) stays in the server log |
 | **LLM input** | Logs, metrics and runbooks are marked untrusted in the prompt; the metrics tool takes named queries only and the logs tool returns selected, truncated fields |
-| **Webhook authenticity** | HMAC-SHA256 over the timestamp and raw body; a secret is required when a URL is set, and only incident summary fields leave the process. Slack and PagerDuty adapters use their own endpoint credentials and the same summary fields |
+| **Webhook authenticity** | HMAC-SHA256 over the timestamp and raw body; a secret is required when a URL is set, and only incident summary fields leave the process. The Slack, PagerDuty, Opsgenie, Teams and email adapters use their own endpoint or SMTP credentials and the same summary fields; the email subject is one line whatever the title holds, and SMTP credentials are refused over an unencrypted connection |
 
 ### ⚠️ Risks & Mitigations
 

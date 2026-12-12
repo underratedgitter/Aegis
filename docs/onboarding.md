@@ -104,7 +104,7 @@ afterwards.
 
 ## 5. Route the incidents somewhere a human looks
 
-Configure signed webhooks, Slack or PagerDuty in [Notifications](notifications.md), and set
+Configure signed webhooks, Slack, PagerDuty, Opsgenie, Teams or email in [Notifications](notifications.md), and set
 quiet windows so a non-production environment does not page at night. Deliveries, retries
 and per-destination pauses are visible in Settings, with a CSV export.
 
