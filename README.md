@@ -90,7 +90,7 @@ That is a complete catalog. Signals, liveness checks, dependency correlation, ru
 - **An investigator that cites its sources.** Five read-only tools (current metrics, recent logs, runbooks, the incident timeline and past incidents), and every claim in an investigation points at the evidence behind it.
 - **Memory.** An investigation reads finished incidents with the same root cause and says what fixed them last time.
 - **Postmortems for free.** Every resolved incident downloads as a Markdown postmortem with its timeline, evidence, fix and verification.
-- **Notifications.** Signed webhooks, Slack and PagerDuty for opened, resolved and escalated incidents, with per-destination quiet hours. Email and mobile push are not included.
+- **Notifications.** Signed webhooks, Slack, PagerDuty, Opsgenie, Microsoft Teams and email for opened, resolved and escalated incidents, with per-destination quiet hours. Each is off until you configure it. Mobile push is not included.
 - **Roles and sign-in.** Named principals with four roles (viewer, responder, approver, admin), and optional OIDC single sign-on that maps IdP groups onto them ([Single sign-on](docs/sso.md)).
 - **Your existing alerts.** An Alertmanager webhook receiver turns the alerts you already run into tracked, notified incidents, with findings only and no automated fix ([API reference](docs/api.md#alertmanager)).
 - **History.** Incidents, events and the audit trail live in SQLite, with MTTR on the overview.
@@ -139,7 +139,7 @@ flowchart LR
     end
     X -->|admin API| S
     R -.-> U[Control room and API]
-    E -.-> N[Webhook, Slack, PagerDuty]
+    E -.-> N[Webhook, Slack, PagerDuty, Opsgenie, Teams, Email]
 ```
 
 The executor only talks to explicit service admin endpoints from the catalog and never holds cluster credentials. Module-level detail and the full API table are in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -156,7 +156,7 @@ The executor only talks to explicit service admin endpoints from the catalog and
 | [Operations](docs/operations.md) | Containers, backups, reliability, releases, Kubernetes, Helm chart |
 | [Single sign-on](docs/sso.md) | OIDC sign-in with Okta, Entra ID or Keycloak, group-to-role mapping |
 | [Remediation](docs/remediation.md) | How a fix is approved, run, verified and audited |
-| [Notifications](docs/notifications.md) | Signed webhooks, Slack, PagerDuty, quiet hours |
+| [Notifications](docs/notifications.md) | Signed webhooks, Slack, PagerDuty, Opsgenie, Teams, email, quiet hours |
 | [Security policy](SECURITY.md) | Safe deployment and reporting a vulnerability |
 
 ## Status

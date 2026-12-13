@@ -16,6 +16,7 @@ import httpx
 
 from aegis.breaker import CircuitBreaker
 from aegis.errors import error_summary, redact_urls
+from aegis.external_sources import CloudWatchSource, DatadogSource
 from aegis.models import MetricSnapshot, SLOSnapshot, TelemetryStatus
 from aegis.selfmetrics import BACKEND_ERRORS
 
@@ -44,6 +45,15 @@ BREAKER_FAILURES = 1
 BREAKER_COOLDOWN_SECONDS = 10.0
 
 
+def query_source(telemetry: Any, source: str, query: str) -> dict[str, Any]:
+    """Read one query from its source. Prometheus goes through `prometheus_query` alone."""
+    if source == "prometheus":
+        result: dict[str, Any] = telemetry.prometheus_query(query)
+        return result
+    result = telemetry.external_query(source, query)
+    return result
+
+
 def _auth_headers(token: str, username: str, password: str) -> dict[str, str]:
     """The Authorization header for a bearer token or a username and password, if either is set."""
     if token:
@@ -57,9 +67,9 @@ def _auth_headers(token: str, username: str, password: str) -> dict[str, str]:
 class Telemetry:
     """Collects and queries telemetry data from various sources."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, client: httpx.Client | None = None):
         self.settings = settings
-        self._client = httpx.Client(
+        self._client = client or httpx.Client(
             timeout=httpx.Timeout(READ_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
             limits=httpx.Limits(
                 max_connections=10,
@@ -67,6 +77,12 @@ class Telemetry:
                 keepalive_expiry=30,
             ),
         )
+        # Only the sources that have credentials; a signal naming another is refused at startup.
+        self._sources: dict[str, DatadogSource | CloudWatchSource] = {}
+        if settings.datadog_api_key:
+            self._sources["datadog"] = DatadogSource(settings, self._client)
+        if settings.cloudwatch_access_key_id:
+            self._sources["cloudwatch"] = CloudWatchSource(settings, self._client)
         self.prometheus_breaker = CircuitBreaker(
             "prometheus", BREAKER_FAILURES, BREAKER_COOLDOWN_SECONDS
         )
@@ -153,6 +169,13 @@ class Telemetry:
                 "source": "prometheus",
             }
 
+    def external_query(self, source: str, query: str) -> dict[str, Any]:
+        """Run a query against a configured non-Prometheus source; the answer has the same shape."""
+        backend = self._sources.get(source)
+        if backend is None:
+            return {"query": query, "value": None, "error": f"{source} is not configured", "source": source}
+        return backend.query(query)
+
     def _note_prometheus_outage(self, exc: Exception) -> None:
         """Warn once per outage, naming the setting to check; the breaker keeps later calls quiet."""
         with self._outage_lock:
@@ -183,6 +206,7 @@ class Telemetry:
         """Get a snapshot of the catalog's named metrics."""
         catalog = self.settings.catalog
         snapshots = []
+        sources = catalog.snapshot_sources
         for name, query in catalog.snapshot_queries.items():
             signal = catalog.signal(name)
             snapshots.append(
@@ -191,7 +215,7 @@ class Telemetry:
                     title=signal.title if signal else None,
                     threshold=signal.threshold if signal else None,
                     direction=signal.direction if signal else None,
-                    **self.prometheus_query(query),
+                    **query_source(self, sources.get(name, "prometheus"), query),
                 )
             )
         return snapshots

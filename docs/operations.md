@@ -214,7 +214,7 @@ The control plane must run as exactly one replica: the incident engine and the S
 that process, so the Deployment uses `replicas: 1` with `strategy: Recreate`. The image tag in
 `deploy/k8s/base/kustomization.yaml` is kept equal to the package version by
 `tests/test_k8s_manifests.py`. Add `OPENAI_API_KEY`, `AEGIS_WEBHOOK_URL`/`AEGIS_WEBHOOK_SECRET`,
-Slack or PagerDuty credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
+Slack, PagerDuty, Opsgenie, Teams, SMTP, Datadog or CloudWatch credentials to the `aegis-secrets` Secret; they are imported with `envFrom`. The
 demo services import only `aegis-service-secrets`, so they never hold the admin key; keep it that way
 for any service you point `admin_url` at. The
 manifests use `exec` probes that call `127.0.0.1` inside the container, because kubelet HTTP probes

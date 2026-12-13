@@ -155,6 +155,8 @@ class TestNotificationHealthDisplay:
     def test_each_destination_and_the_queue_are_rendered(self):
         assert "Signed webhook" in APP_JS
         assert "PagerDuty" in APP_JS
+        for label in ("Opsgenie", "Microsoft Teams", "Email"):
+            assert label in APP_JS
         assert "Notification queue" in APP_JS
         assert "last_failure_at" in APP_JS
 
