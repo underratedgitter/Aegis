@@ -13,6 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (with `AEGIS_OLLAMA_URL`, `AEGIS_OLLAMA_MODEL`) uses a local Ollama server and is never chosen
   implicitly, `none` forces the deterministic investigator. Redaction, tool allowlist, budgets,
   circuit breaker and remediation validation apply to every provider.
+- PostgreSQL storage beside SQLite, chosen by `AEGIS_DATABASE_URL` (SQLite stays the default),
+  with versioned migrations and `python -m aegis.migrate_main` to copy an SQLite database across.
+  The `postgres` extra installs the driver; the image includes it.
 - Kubernetes remediation: approved recommendations can restart, scale (within
   `AEGIS_KUBERNETES_MIN_REPLICAS`/`MAX_REPLICAS`) or roll back a Deployment through the
   Kubernetes API, as `restart_deployment`, `scale_deployment` and `rollback_deployment`. Off by
