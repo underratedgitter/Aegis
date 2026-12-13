@@ -48,7 +48,6 @@ class ChatProvider(Protocol):
 
     def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], timeout: float) -> Turn:
         """One model turn; raises on any failure, and the caller falls back to the local investigator."""
-        ...
 
 
 class OpenAIProvider:
