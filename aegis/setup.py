@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aegis.catalog import NAME
-from aegis.errors import redact_urls
 
 if TYPE_CHECKING:
     from aegis.telemetry import Telemetry
@@ -21,6 +20,9 @@ if TYPE_CHECKING:
 MAX_SERVICES = 50
 MAX_JOBS = 100
 UP_BY_JOB = "count by (job) (up)"
+# Fixed wording: what a backend or an exception said stays in the server log, never in the response.
+PROMETHEUS_DOWN = "Prometheus did not answer; check PROMETHEUS_URL and the server log"
+LOKI_DOWN = "Loki did not answer; check LOKI_URL and the server log"
 _NAME_PATTERN = re.compile(NAME)
 
 
@@ -106,9 +108,8 @@ def build_catalog_toml(services: list[SetupService]) -> str:
 def prometheus_check(telemetry: Telemetry) -> dict[str, Any]:
     """Whether the configured Prometheus answers, and which scrape jobs it knows."""
     answer = telemetry.prometheus_query(UP_BY_JOB)
-    error = answer.get("error")
-    if error is not None:
-        return {"reachable": False, "error": redact_urls(str(error)), "jobs": []}
+    if answer.get("error") is not None:
+        return {"reachable": False, "error": PROMETHEUS_DOWN, "jobs": []}
     names = {
         series.get("metric", {}).get("job")
         for series in answer.get("series", [])
@@ -122,7 +123,8 @@ def loki_check(telemetry: Telemetry) -> dict[str, Any]:
     status = telemetry.loki_status()
     if status.available:
         return {"reachable": True, "error": None}
-    return {"reachable": False, "error": status.error or f"HTTP {status.status_code}"}
+    detail = f"HTTP {status.status_code}" if status.status_code else LOKI_DOWN
+    return {"reachable": False, "error": detail}
 
 
 def _is_name(value: str) -> bool:

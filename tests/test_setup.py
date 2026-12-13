@@ -9,7 +9,13 @@ from fastapi.testclient import TestClient
 from aegis import control_plane
 from aegis.catalog import Catalog
 from aegis.models import TelemetryStatus
-from aegis.setup import SetupCatalogRequest, SetupService, build_catalog_toml
+from aegis.setup import (
+    LOKI_DOWN,
+    PROMETHEUS_DOWN,
+    SetupCatalogRequest,
+    SetupService,
+    build_catalog_toml,
+)
 
 
 @pytest.fixture
@@ -169,8 +175,22 @@ class TestStatusEndpoint:
             lambda: TelemetryStatus(available=False, error="ConnectError"),
         )
         body = client.get("/api/setup/status").json()
-        assert body["prometheus"] == {"reachable": False, "error": "HTTP error: ConnectError", "jobs": []}
-        assert body["loki"] == {"reachable": False, "error": "ConnectError"}
+        assert body["prometheus"] == {"reachable": False, "error": PROMETHEUS_DOWN, "jobs": []}
+        assert body["loki"] == {"reachable": False, "error": LOKI_DOWN}
+
+    def test_backend_error_text_is_never_echoed(self, client, monkeypatch):
+        leak = "boom http://user:hunter2@internal.example:9090/api"
+        monkeypatch.setattr(
+            control_plane.telemetry,
+            "prometheus_query",
+            lambda query: {"query": query, "value": None, "error": leak, "source": "prometheus"},
+        )
+        monkeypatch.setattr(
+            control_plane.telemetry, "loki_status", lambda: TelemetryStatus(available=False, error=leak)
+        )
+        text = client.get("/api/setup/status").text
+        assert "hunter2" not in text
+        assert "internal.example" not in text
 
     def test_a_loki_that_answers_not_ready_says_so(self, client, stack, monkeypatch):
         monkeypatch.setattr(
