@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+from aegis.settings import Settings
+
 ROOT = Path(__file__).resolve().parent.parent
 K8S_DIR = ROOT / "deploy/k8s"
 MANIFEST_DIR = K8S_DIR / "base"
@@ -367,3 +369,63 @@ def test_the_operations_guide_names_manifests_that_exist():
 
     assert paths
     assert [path for path in sorted(paths) if not (ROOT / path).exists()] == []
+
+
+REMEDIATION_DIR = K8S_DIR / "remediation"
+
+
+def _remediation(name: str) -> list[dict]:
+    return [d for d in yaml.safe_load_all((REMEDIATION_DIR / name).read_text()) if d]
+
+
+def test_the_remediation_overlay_is_the_only_thing_that_adds_a_service_account_token():
+    kustomization = _remediation("kustomization.yaml")[0]
+    [patch] = _remediation("control-plane-patch.yaml")
+    [account] = _remediation("serviceaccount.yaml")
+    pod = patch["spec"]["template"]["spec"]
+
+    assert kustomization["resources"] == ["../base", "serviceaccount.yaml"]
+    assert kustomization["namespace"] == KUSTOMIZATION["namespace"]
+    assert [p["path"] for p in kustomization["patches"]] == ["control-plane-patch.yaml", "configmap-patch.yaml"]
+    assert (patch["kind"], patch["metadata"]["name"]) == ("Deployment", "control")
+    assert pod == {"serviceAccountName": account["metadata"]["name"], "automountServiceAccountToken": True}
+    # The base itself, and every pod in it, stays without a token.
+    assert not _documents("ServiceAccount")
+    assert not any("serviceAccountName" in d["spec"]["template"]["spec"] for d in _documents("Deployment"))
+
+
+def test_the_remediation_settings_in_the_overlay_are_valid_and_start_with_no_allowed_action():
+    [patch] = _remediation("configmap-patch.yaml")
+    data = patch["data"]
+
+    settings = Settings(
+        kubernetes_enabled=data["AEGIS_KUBERNETES_ENABLED"] == "true",
+        kubernetes_namespaces_raw=data["AEGIS_KUBERNETES_NAMESPACES"],
+        kubernetes_min_replicas=int(data["AEGIS_KUBERNETES_MIN_REPLICAS"]),
+        kubernetes_max_replicas=int(data["AEGIS_KUBERNETES_MAX_REPLICAS"]),
+    )
+
+    assert patch["metadata"]["name"] == _documents("ConfigMap")[0]["metadata"]["name"]
+    assert settings.kubernetes_scope is not None
+    assert not [pair for pair in settings.remediation_allowed_actions if pair[1].endswith("_deployment")]
+    assert "AEGIS_REMEDIATION_ALLOWED_ACTIONS" not in data
+
+
+def test_the_remediation_role_is_namespaced_and_grants_only_what_the_three_actions_use():
+    role, binding = _remediation("target-namespace/role.yaml")
+
+    assert (role["kind"], binding["kind"]) == ("Role", "RoleBinding")  # never a ClusterRole
+    assert role["metadata"]["namespace"] == binding["metadata"]["namespace"]
+    assert {(rule["resources"][0], tuple(rule["verbs"])) for rule in role["rules"]} == {
+        ("deployments", ("get", "patch")),
+        ("deployments/scale", ("patch",)),
+        ("replicasets", ("list",)),
+    }
+    assert all(rule["apiGroups"] == ["apps"] for rule in role["rules"])
+    assert binding["roleRef"]["name"] == role["metadata"]["name"]
+    [subject] = binding["subjects"]
+    assert subject == {
+        "kind": "ServiceAccount",
+        "name": _remediation("serviceaccount.yaml")[0]["metadata"]["name"],
+        "namespace": KUSTOMIZATION["namespace"],
+    }

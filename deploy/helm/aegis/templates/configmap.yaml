@@ -11,6 +11,12 @@
 {{- if .Values.catalog.content -}}
 {{- $_ := set $fixed "AEGIS_CATALOG_PATH" "/etc/aegis/catalog/catalog.toml" -}}
 {{- end -}}
+{{- if .Values.kubernetesRemediation.enabled -}}
+{{- $_ := set $fixed "AEGIS_KUBERNETES_ENABLED" "true" -}}
+{{- $_ := set $fixed "AEGIS_KUBERNETES_NAMESPACES" (join "," .Values.kubernetesRemediation.namespaces) -}}
+{{- $_ := set $fixed "AEGIS_KUBERNETES_MIN_REPLICAS" (.Values.kubernetesRemediation.minReplicas | toString) -}}
+{{- $_ := set $fixed "AEGIS_KUBERNETES_MAX_REPLICAS" (.Values.kubernetesRemediation.maxReplicas | toString) -}}
+{{- end -}}
 {{- $data := merge $fixed .Values.config -}}
 apiVersion: v1
 kind: ConfigMap

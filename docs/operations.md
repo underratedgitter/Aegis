@@ -296,6 +296,10 @@ For the staging namespace, apply `deploy/k8s/monitoring/overlays/staging` instea
 same ServiceMonitor in `aegis-staging` so it selects the staging Services. Prometheus must watch the
 `aegis-staging` namespace for ServiceMonitors, which kube-prometheus-stack does by default.
 
+### Remediation through the Kubernetes API (optional)
+
+Aegis mounts no ServiceAccount token unless you opt in. [`deploy/k8s/remediation`](../deploy/k8s/remediation/kustomization.yaml) derives from the base, adds a ServiceAccount named `aegis-control` and mounts its token, and sets `AEGIS_KUBERNETES_ENABLED` and `AEGIS_KUBERNETES_NAMESPACES`; [`deploy/k8s/remediation/target-namespace/role.yaml`](../deploy/k8s/remediation/target-namespace/role.yaml) is the namespaced Role and RoleBinding to apply, after setting the namespace, in each namespace Aegis may act in. Enabling it allows nothing by itself: the catalog's `[services.kubernetes]` entries and explicit `service:action` entries in `AEGIS_REMEDIATION_ALLOWED_ACTIONS` are still required. The `remediation` directory is applied with `kubectl apply -k deploy/k8s/remediation` instead of the base. See [Kubernetes remediation](remediation.md#kubernetes-remediation).
+
 ### Staging overlay
 
 [`deploy/k8s/overlays/staging`](../deploy/k8s/overlays/staging) reuses the base with a separate

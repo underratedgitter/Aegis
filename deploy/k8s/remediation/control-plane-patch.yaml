@@ -1,0 +1,10 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control
+spec:
+  template:
+    spec:
+      # The only pod that gets a token, and the Roles in target-namespace are all it can do with it.
+      serviceAccountName: aegis-control
+      automountServiceAccountToken: true
