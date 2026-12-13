@@ -19,7 +19,7 @@
 
 When a signal breaks its threshold, Aegis opens one incident per root cause, investigates it with your metrics, logs and runbooks, and proposes a bounded fix. Nothing changes until a named person approves it, and every fix is verified against the signal that fired.
 
-It runs without an AI key: a deterministic investigator does the full workflow, and setting `OPENAI_API_KEY` adds a tool-calling one on top. Aegis works alongside your alerting, on-call and change-management tools rather than replacing them.
+It runs without an AI key: a deterministic investigator does the full workflow, and setting `OPENAI_API_KEY` (or `AEGIS_AI_PROVIDER=ollama` for a local model) adds a tool-calling one on top. Aegis works alongside your alerting, on-call and change-management tools rather than replacing them.
 
 ## How an incident moves
 

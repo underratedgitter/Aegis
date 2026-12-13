@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- AI providers: the tool-calling investigator now talks to a model through a small provider
+  interface (`aegis/ai_providers.py`). OpenAI behaves as before; `AEGIS_AI_PROVIDER=ollama`
+  (with `AEGIS_OLLAMA_URL`, `AEGIS_OLLAMA_MODEL`) uses a local Ollama server and is never chosen
+  implicitly, `none` forces the deterministic investigator. Redaction, tool allowlist, budgets,
+  circuit breaker and remediation validation apply to every provider.
 - Kubernetes remediation: approved recommendations can restart, scale (within
   `AEGIS_KUBERNETES_MIN_REPLICAS`/`MAX_REPLICAS`) or roll back a Deployment through the
   Kubernetes API, as `restart_deployment`, `scale_deployment` and `rollback_deployment`. Off by
