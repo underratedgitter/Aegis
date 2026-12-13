@@ -12,6 +12,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Prometheus reports, generates a starter service catalog from the services and thresholds you pick,
   and sends a test notification (`GET /api/setup/status`, `POST /api/setup/catalog`). Read-only: it
   writes no file and fetches no address a caller supplies. See `docs/onboarding.md`.
+- Kubernetes remediation: approved recommendations can restart, scale (within
+  `AEGIS_KUBERNETES_MIN_REPLICAS`/`MAX_REPLICAS`) or roll back a Deployment through the
+  Kubernetes API, as `restart_deployment`, `scale_deployment` and `rollback_deployment`. Off by
+  default (`AEGIS_KUBERNETES_ENABLED`), scoped to `AEGIS_KUBERNETES_NAMESPACES`, taken only from the
+  catalog's new `[services.kubernetes]` entries and a cause's `action`, and allowed only by
+  explicit `service:action` entries in `AEGIS_REMEDIATION_ALLOWED_ACTIONS`; approval, idempotency,
+  retries, dry run, rate limits, audit and verification are unchanged. Ships an opt-in Kustomize
+  overlay (`deploy/k8s/remediation`) and Helm values (`kubernetesRemediation`) with a namespaced
+  Role granting only what the three actions use. See `docs/remediation.md`.
+
 - Datadog and AWS CloudWatch as telemetry sources: a catalog signal can set `source = "datadog"` or
   `"cloudwatch"` (`AEGIS_DATADOG_*`, `AEGIS_CLOUDWATCH_*`; off by default). A failed or empty read is
   missing data, as for Prometheus. See `docs/catalog.md`.
