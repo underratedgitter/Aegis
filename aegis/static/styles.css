@@ -61,9 +61,10 @@ h1:focus { outline:none; }
 .btn-warn { background:var(--amber); color:#251a02; }
 .btn-sm { padding:5px 10px; font-size:12px; }
 .btn-icon { padding:8px; }
-input,select { font:inherit; color:var(--text); background:var(--field); border:1px solid var(--line-2); border-radius:9px; padding:8px 10px; min-width:0; }
+input,select,textarea { font:inherit; color:var(--text); background:var(--field); border:1px solid var(--line-2); border-radius:9px; padding:8px 10px; min-width:0; }
 input::placeholder { color:#7d8ba0; }
-input:focus-visible,select:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+textarea { font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; resize:vertical; }
+input:focus-visible,select:focus-visible,textarea:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding:0; }
 .field { display:grid; gap:5px; }
 .field > span { font-size:12px; font-weight:650; color:var(--muted); }
