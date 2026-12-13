@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aegis.models import BLIND_ROOT, AlertRule, Severity
+from aegis.models import BLIND_ROOT, AlertRule, Severity, Source
 from aegis.queries import (
     CHECKOUT_CPU_BURN,
     CHECKOUT_DOWN,
@@ -68,11 +68,14 @@ class ServiceSpec(_Spec):
 
 
 class SignalSpec(_Spec):
-    """One PromQL reading that opens an incident when it crosses its threshold."""
+    """One reading that opens an incident when it crosses its threshold."""
 
     name: str = Field(pattern=NAME)
     title: str = Field(min_length=1, max_length=200)
     severity: Severity
+    # PromQL by default; a Datadog metrics query or a CloudWatch Metrics Insights query when
+    # `source` says so (the source's credentials are then required in Settings).
+    source: Source = "prometheus"
     query: str = Field(min_length=1, max_length=4000)
     threshold: float
     direction: Literal["gt", "lt"] = "gt"
@@ -92,6 +95,7 @@ class SignalSpec(_Spec):
             threshold=self.threshold,
             root_cause_key=self.cause,
             direction=self.direction,
+            source=self.source,
         )
 
 
@@ -278,6 +282,14 @@ class Catalog(_Spec):
             return dict(self.metrics)
         live = set(self.liveness)
         return {s.name: s.query for s in self.signals if s.name not in live}
+
+    @property
+    def snapshot_sources(self) -> dict[str, Source]:
+        """Snapshot query name -> its source; explicit `metrics` are always PromQL."""
+        if self.metrics is not None:
+            return {}
+        signals = {s.name: s for s in self.signals}
+        return {name: signals[name].source for name in self.snapshot_queries}
 
     def diagnosis(self, root: str, fired: set[str] | frozenset[str]) -> Diagnosis:
         """How to explain and fix an incident with this root, given the signals that fired.

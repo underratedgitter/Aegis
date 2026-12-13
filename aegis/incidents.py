@@ -21,6 +21,7 @@ from aegis.errors import error_summary
 from aegis.models import ALERTMANAGER_ROOT_PREFIX, BLIND_ROOT, AlertRule, Severity
 from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
 from aegis.storage import Store, utc_now
+from aegis.telemetry import query_source
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -249,7 +250,7 @@ class IncidentEngine:
     def _read(self, rule: AlertRule) -> Reading:
         """Read one rule's signal; a failed or non-numeric read is unavailable, never zero."""
         try:
-            result = self.telemetry.prometheus_query(rule.query)
+            result = query_source(self.telemetry, rule.source, rule.query)
         except Exception:
             logger.exception("Reading rule %s failed", rule.name)
             return Reading(None, available=False)
@@ -336,7 +337,7 @@ class IncidentEngine:
             "z_score": anomaly.z_score if anomaly and anomaly.z_score is not None and math.isfinite(anomaly.z_score) else None,
             "baseline": anomaly.baseline if anomaly else None,
             "evaluated_at": utc_now(),
-            "source": "prometheus",
+            "source": rule.source,
         }
         return self._record(root, rule.title, rule.severity, evidence)
 

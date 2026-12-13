@@ -325,6 +325,9 @@ class TestNotificationPauseWindows:
             "AEGIS_WEBHOOK_PAUSE_WINDOWS",
             "AEGIS_SLACK_PAUSE_WINDOWS",
             "AEGIS_PAGERDUTY_PAUSE_WINDOWS",
+            "AEGIS_OPSGENIE_PAUSE_WINDOWS",
+            "AEGIS_TEAMS_PAUSE_WINDOWS",
+            "AEGIS_EMAIL_PAUSE_WINDOWS",
         ],
     )
     @pytest.mark.parametrize(
