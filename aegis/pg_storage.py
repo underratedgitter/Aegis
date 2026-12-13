@@ -144,6 +144,14 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         f"CREATE INDEX incidents_investigated_idx ON incidents(id) WHERE {_INVESTIGATED}",
         "CREATE INDEX incidents_first_seen_idx ON incidents(first_seen, id)",
     ),
+    # 9: which replica leads.
+    (
+        """CREATE TABLE leader_lease (
+          name TEXT PRIMARY KEY,
+          holder TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        )""",
+    ),
 )
 
 _PLACEHOLDER = re.compile(r"\?")
@@ -261,6 +269,12 @@ class PostgresStore(Store):
         return f"(data_json::jsonb #> '{{{path.replace('.', ',')}}}')"
 
     db: Connection
+    shared = True
+
+    def _lock_key(self, key: str) -> None:
+        """Hold an advisory lock on `key` until the transaction ends, across every replica."""
+        self.db.hold()
+        self.db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (key,))
 
     def _connect(self, path: str) -> Connection:
         return Connection(path)
