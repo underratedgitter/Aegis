@@ -29,6 +29,7 @@ SMTP_SECURITY_MODES = ("starttls", "ssl", "none")
 MIN_WEBHOOK_SECRET_CHARS = 16
 REMEDIATION_TARGETS = frozenset({"checkout", "inventory"})
 # Kubernetes actions are left out on purpose: they have to be listed explicitly.
+AI_PROVIDERS = ("auto", "openai", "ollama", "none")
 ADMIN_ACTIONS = tuple(action for action in RemediationAction if action.value not in KUBERNETES_ACTIONS)
 DEFAULT_REMEDIATION_ALLOWED = ",".join(
     f"{target}:{action.value}" for target in sorted(REMEDIATION_TARGETS) for action in ADMIN_ACTIONS
@@ -270,6 +271,12 @@ class Settings:
 
     # LLM
     openai_model: str = _env("OPENAI_MODEL", "gpt-4.1-mini")
+    # Which model answers the tool-calling investigation (aegis/ai_providers.py): "auto" uses
+    # OpenAI only while OPENAI_API_KEY is set; "ollama" a local server and never anything
+    # implicitly; "none" always the deterministic investigator.
+    ai_provider: str = _env("AEGIS_AI_PROVIDER", "auto")
+    ollama_url: str = _env("AEGIS_OLLAMA_URL", "http://localhost:11434")
+    ollama_model: str = _env("AEGIS_OLLAMA_MODEL", "llama3.1")
 
     # Security
     api_key: str = _secret_env("AEGIS_API_KEY")
@@ -401,6 +408,13 @@ class Settings:
             problem = self._url_problem(getattr(self, name))
             if problem:
                 problems.append(f"{name.upper()} {problem}")
+        if self.ai_provider not in AI_PROVIDERS:
+            problems.append(f"AEGIS_AI_PROVIDER must be one of {', '.join(AI_PROVIDERS)}, got {self.ai_provider!r}")
+        elif self.ai_provider == "ollama":
+            if problem := self._url_problem(self.ollama_url):
+                problems.append(f"AEGIS_OLLAMA_URL {problem}")
+            if not self.ollama_model.strip():
+                problems.append("AEGIS_OLLAMA_MODEL must name a model when AEGIS_AI_PROVIDER=ollama")
         if self.database_url and not self.database_url.startswith(POSTGRES_URL_SCHEMES):
             problems.append("AEGIS_DATABASE_URL must be a postgresql:// or postgres:// URL")
         if self.webhook_url:
