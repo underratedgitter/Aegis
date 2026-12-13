@@ -12,6 +12,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   row (`AEGIS_LEADER_LEASE_SECONDS`), only the leader runs detection and auto-resolution, and
   `/api/engine/status` reports the replica's `role`. Claiming a fix, opening an incident and merging
   into one are race-safe across replicas, so a fix still runs exactly once.
+- AI providers: the tool-calling investigator now talks to a model through a small provider
+  interface (`aegis/ai_providers.py`). OpenAI behaves as before; `AEGIS_AI_PROVIDER=ollama`
+  (with `AEGIS_OLLAMA_URL`, `AEGIS_OLLAMA_MODEL`) uses a local Ollama server and is never chosen
+  implicitly, `none` forces the deterministic investigator. Redaction, tool allowlist, budgets,
+  circuit breaker and remediation validation apply to every provider.
 - PostgreSQL storage beside SQLite, chosen by `AEGIS_DATABASE_URL` (SQLite stays the default),
   with versioned migrations and `python -m aegis.migrate_main` to copy an SQLite database across.
   The `postgres` extra installs the driver; the image includes it.

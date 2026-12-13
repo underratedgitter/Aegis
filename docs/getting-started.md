@@ -86,6 +86,14 @@ OPENAI_MODEL=gpt-4.1-mini
 
 The key is only used by the control-plane investigator. The agent still has the same narrow read tools and the same remediation approval gate.
 
+To keep prompts on your own host, point the investigator at a local [Ollama](https://ollama.com) server instead. Ollama is never used unless you ask for it, and the model must support tool calling:
+
+```dotenv
+AEGIS_AI_PROVIDER=ollama
+AEGIS_OLLAMA_URL=http://host.docker.internal:11434
+AEGIS_OLLAMA_MODEL=llama3.1
+```
+
 ## Run from the wheel (no Docker)
 
 Use this when you already run Prometheus (and optionally Loki) and want Aegis to watch your own services. Download the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases), then:

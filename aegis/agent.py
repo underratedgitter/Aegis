@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aegis.ai_providers import ToolCall, build_provider, provider_name
 from aegis.breaker import CircuitBreaker
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Bounds for the OpenAI investigation. Any breach raises, and ``investigate``
+# Bounds for the model investigation. Any breach raises, and ``investigate``
 # falls back to the deterministic local investigation.
 LLM_REQUEST_TIMEOUT_SECONDS = 20.0
 LLM_MAX_RETRIES = 1
@@ -114,7 +114,7 @@ class AgentInvestigator:
             # Nothing the model could propose is safe, so it is not asked.
             result = self._advisory_investigation(incident, advisory)
             result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
-        elif os.getenv("OPENAI_API_KEY"):
+        elif provider_name(self.settings):
             try:
                 result = self._guarded_llm_investigation(incident)
                 result["mode"] = InvestigationMode.LLM_TOOL_CALLING.value
@@ -328,16 +328,14 @@ class AgentInvestigator:
 
     def _llm_investigation(self, incident: dict[str, Any]) -> dict[str, Any]:
         """
-        Perform investigation using OpenAI tool-calling.
+        Perform investigation using the configured provider's tool-calling.
 
         Time, tool rounds and prompt size are all bounded; exceeding any of them
         raises so the caller can fall back to the local investigation.
         """
-        from openai import OpenAI
-
-        # The SDK default is a 10 minute timeout with 2 retries, which would pin the
-        # investigation thread (and the incident in "investigating") through an outage.
-        client = OpenAI(timeout=LLM_REQUEST_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES)
+        provider = build_provider(
+            self.settings, timeout=LLM_REQUEST_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES
+        )
         deadline = time.monotonic() + LLM_DEADLINE_SECONDS
         tools = self._tool_schemas()
         messages: list[dict[str, Any]] = [
@@ -375,20 +373,10 @@ class AgentInvestigator:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"Agent exceeded its {LLM_DEADLINE_SECONDS:g}s time budget")
-            # The message/tool payloads are built as plain dicts; the SDK accepts them
-            # at runtime but its overloads require the typed param classes.
-            response = client.chat.completions.create(  # type: ignore[call-overload]
-                model=self.settings.openai_model,
-                messages=messages,
-                tools=tools,
-                tool_choice="auto",
-                timeout=min(LLM_REQUEST_TIMEOUT_SECONDS, remaining),
-            )
-            message = response.choices[0].message
-            tool_calls = message.tool_calls or []
+            turn = provider.complete(messages, tools, min(LLM_REQUEST_TIMEOUT_SECONDS, remaining))
 
-            if not tool_calls:
-                content = message.content or "{}"
+            if not turn.tool_calls:
+                content = turn.content or "{}"
                 parsed: Any
                 try:
                     parsed = json.loads(content)
@@ -405,12 +393,15 @@ class AgentInvestigator:
             messages.append(
                 {
                     "role": "assistant",
-                    "content": message.content,
-                    "tool_calls": [call.model_dump() for call in tool_calls],
+                    "content": turn.content,
+                    "tool_calls": [
+                        {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
+                        for call in turn.tool_calls
+                    ],
                 }
             )
 
-            for index, call in enumerate(tool_calls):
+            for index, call in enumerate(turn.tool_calls):
                 if index >= LLM_MAX_TOOL_CALLS_PER_ROUND:
                     result: Any = {"error": "Too many tool calls in one round; call skipped"}
                 else:
@@ -423,16 +414,16 @@ class AgentInvestigator:
 
         raise RuntimeError("Agent exceeded tool-call budget")
 
-    def _run_llm_tool(self, call: Any, incident_id: str) -> Any:
+    def _run_llm_tool(self, call: ToolCall, incident_id: str) -> Any:
         """Run one model-requested tool; failures go back to the model instead of aborting."""
         try:
-            arguments = json.loads(call.function.arguments or "{}")
+            arguments = json.loads(call.arguments or "{}")
             if not isinstance(arguments, dict):
                 raise ValueError("Tool arguments must be a JSON object")
-            return self._call_tool(call.function.name, arguments, incident_id)
+            return self._call_tool(call.name, arguments, incident_id)
         except Exception as exc:
             logger.warning(
-                "LLM tool %s failed for %s: %s", log_safe(call.function.name), log_safe(incident_id), log_safe(exc)
+                "LLM tool %s failed for %s: %s", log_safe(call.name), log_safe(incident_id), log_safe(exc)
             )
             return {"error": _clip(error_summary(exc), 300)}
 
