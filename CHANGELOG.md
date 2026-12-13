@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Several control-plane replicas on one PostgreSQL database: they elect a leader through a lease
+  row (`AEGIS_LEADER_LEASE_SECONDS`), only the leader runs detection and auto-resolution, and
+  `/api/engine/status` reports the replica's `role`. Claiming a fix, opening an incident and merging
+  into one are race-safe across replicas, so a fix still runs exactly once.
 - PostgreSQL storage beside SQLite, chosen by `AEGIS_DATABASE_URL` (SQLite stays the default),
   with versioned migrations and `python -m aegis.migrate_main` to copy an SQLite database across.
   The `postgres` extra installs the driver; the image includes it.
