@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A Setup page in the control room: checks the configured Prometheus and Loki, lists the scrape jobs
+  Prometheus reports, generates a starter service catalog from the services and thresholds you pick,
+  and sends a test notification (`GET /api/setup/status`, `POST /api/setup/catalog`). Read-only: it
+  writes no file and fetches no address a caller supplies. See `docs/onboarding.md`.
 - Datadog and AWS CloudWatch as telemetry sources: a catalog signal can set `source = "datadog"` or
   `"cloudwatch"` (`AEGIS_DATADOG_*`, `AEGIS_CLOUDWATCH_*`; off by default). A failed or empty read is
   missing data, as for Prometheus. See `docs/catalog.md`.
