@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any
@@ -141,7 +142,24 @@ engine = SupervisedEngine(
     notifier=notifier,
     # Replicas of one shared database elect a leader for the engine; one process needs no election.
     election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
+    on_promoted=lambda: _recover_after_failover(),
 )
+
+def _recover_after_failover() -> None:
+    """Finish what a crashed replica left behind, without touching what live replicas are doing.
+
+    A single process recovers everything at startup. With replicas sharing the database, a new
+    leader only takes runs and verifications that are older than any can last.
+    """
+    grace = max(RECOVERY_GRACE_SECONDS, 10 * settings.remediation_timeout_seconds)
+    runs_before = (datetime.now(UTC) - timedelta(seconds=grace)).isoformat()
+    verifications_before = (
+        datetime.now(UTC) - timedelta(seconds=grace + settings.remediation_verify_seconds)
+    ).isoformat()
+    store.recover_interrupted_executions(stale_before=runs_before)
+    remediation.resume_verifications(stale_before=verifications_before)
+
+
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
 engine.agent = agent
 REGISTRY.register(ControlPlaneCollector(store, engine))
@@ -203,6 +221,8 @@ remediation = RemediationExecutor(
 
 _rate_limits: dict[str, list[float]] = {}
 _rate_limit_lock = threading.Lock()
+# A run or verification older than this is a crashed replica's, never a live one's.
+RECOVERY_GRACE_SECONDS = 300
 RATE_LIMIT_WINDOW = settings.rate_limit_window
 RATE_LIMIT_MAX_REQUESTS = settings.rate_limit_max
 RATE_LIMIT_MUTATION_MAX_REQUESTS = settings.rate_limit_mutation_max
@@ -504,8 +524,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     _warn_if_unauthenticated()
     _restore_notification_state()
     notifier.start()
-    store.recover_interrupted_executions()
-    remediation.resume_verifications()
+    if not store.shared:
+        store.recover_interrupted_executions()
+        remediation.resume_verifications()
     engine.start()
     try:
         yield

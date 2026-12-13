@@ -571,15 +571,23 @@ class RemediationExecutor:
             self._workers.add(worker)
         worker.start()
 
-    def resume_verifications(self) -> None:
-        """Verify again the remediations that a restart interrupted. Call once at startup."""
+    def resume_verifications(self, stale_before: str | None = None) -> None:
+        """Verify again the remediations that a restart interrupted. Call once at startup.
+
+        With replicas sharing the database, pass `stale_before`: only verifications that began
+        before it (and so have outlived their window) are resumed, the others still run on the
+        replica that started them.
+        """
         if not self._verification_enabled():
             return
         for incident in self.store.list_incidents(limit=1000):
             remediation = incident["data"].get("remediation")
             verification = remediation.get("verification") if isinstance(remediation, dict) else None
-            if isinstance(verification, dict) and verification.get("state") == VerificationState.VERIFYING:
-                self._spawn_verification(incident["id"])
+            if not isinstance(verification, dict) or verification.get("state") != VerificationState.VERIFYING:
+                continue
+            if stale_before is not None and str(verification.get("started_at", "")) >= stale_before:
+                continue
+            self._spawn_verification(incident["id"])
 
     def verify(self, incident_id: str) -> str:
         """Re-check the signals behind an incident after its remediation succeeded.

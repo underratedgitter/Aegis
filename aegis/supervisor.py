@@ -16,7 +16,7 @@ from aegis.selfmetrics import ENGINE_CYCLE_FAILURES, ENGINE_CYCLE_SECONDS
 from aegis.storage import utc_now
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from aegis.breaker import CircuitBreaker
     from aegis.leadership import LeaderElection
@@ -89,10 +89,12 @@ class SupervisedEngine(IncidentEngine):
         breakers: Mapping[str, CircuitBreaker] | None = None,
         notifier: WebhookNotifier | None = None,
         election: LeaderElection | None = None,
+        on_promoted: Callable[[], None] | None = None,
     ):
         super().__init__(settings, store, telemetry, notifier=notifier)
         self.breakers = dict(breakers or {})
         self.election = election
+        self._on_promoted = on_promoted
         self._last_renewed = 0.0
         self._health_lock = threading.Lock()
         self._started_at: float | None = None
@@ -138,6 +140,11 @@ class SupervisedEngine(IncidentEngine):
         self._last_renewed = time.monotonic()
         if leader and not was_leader:
             self._resume_interrupted_investigations()
+            if self._on_promoted is not None:
+                try:
+                    self._on_promoted()
+                except Exception:
+                    logger.exception("Taking over from the previous leader failed")
         return leader
 
     def _renew_if_due(self) -> None:
@@ -185,7 +192,12 @@ class SupervisedEngine(IncidentEngine):
 
     def _supervise_cycle(self) -> None:
         if not self._lead():
-            self._record_success(0.0)  # a standby's job is to be ready; it is healthy while it is
+            # A standby's job is to be ready, so it is healthy while it can reach the database.
+            error = self.election.last_error if self.election else None
+            if error is not None:
+                self._record_failure("database", error)
+            else:
+                self._record_success(0.0)
             return
         if self._abandoned is not None:
             if self._abandoned.is_alive():

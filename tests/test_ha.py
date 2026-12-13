@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -18,6 +19,7 @@ from aegis.storage import Store
 from aegis.supervisor import SupervisedEngine
 
 REPLICAS = 8
+PARAMS = {"fault": "cpu"}
 
 
 def on_postgres(make_store):
@@ -167,6 +169,97 @@ class TestIncidents:
 
         data = stores[0].get_incident("inc-1")["data"]
         assert {key for key in data if key.startswith("key")} == {f"key{n}" for n in range(REPLICAS)}
+
+
+class TestFailoverRecovery:
+    """A new leader finishes a crashed replica's work, never a live replica's."""
+
+    def claimed(self, store, key="k1", incident="inc-1"):
+        store.upsert_incident(incident, "t", "high", f"service:{incident}", {})
+        store.merge_incident(incident, {}, status="executing")
+        return store.claim_execution(
+            key, incident, "clear_fault", "inventory", PARAMS, "op", max_per_window=5, window_seconds=300
+        )
+
+    def age(self, store, seconds):
+        old = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+        store.db.execute("UPDATE remediation_executions SET started_at = ?", (old,))
+        store.db.commit()
+
+    def cutoff(self, seconds=300):
+        return (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+
+    def test_a_run_a_live_replica_is_executing_is_left_alone(self, make_store):
+        a, b = make_store(), make_store()
+        self.claimed(a)
+
+        assert b.recover_interrupted_executions(stale_before=self.cutoff()) == []
+
+        assert b.get_execution("k1")["state"] == ExecutionState.IN_FLIGHT
+        assert b.get_incident("inc-1")["status"] == "executing"
+
+    def test_a_run_a_crashed_replica_left_in_flight_is_recovered(self, make_store):
+        a, b = make_store(), make_store()
+        self.claimed(a)
+        self.age(a, 600)
+
+        assert b.recover_interrupted_executions(stale_before=self.cutoff()) == ["inc-1"]
+
+        assert b.get_execution("k1")["state"] == ExecutionState.UNKNOWN
+        assert b.get_incident("inc-1")["status"] == "approved"
+
+    def test_only_the_stale_run_is_recovered_when_two_are_in_flight(self, make_store):
+        a, b = make_store(), make_store()
+        self.claimed(a, "old", "inc-old")
+        self.age(a, 600)
+        a.claim_execution(
+            "new", "inc-new", "clear_fault", "checkout", PARAMS, "op", max_per_window=5, window_seconds=300
+        )
+        a.upsert_incident("inc-new", "t", "high", "service:inc-new", {})
+        a.merge_incident("inc-new", {}, status="executing")
+
+        assert b.recover_interrupted_executions(stale_before=self.cutoff()) == ["inc-old"]
+
+        assert (b.get_execution("old")["state"], b.get_execution("new")["state"]) == (
+            ExecutionState.UNKNOWN,
+            ExecutionState.IN_FLIGHT,
+        )
+
+    def test_a_run_that_just_succeeded_is_not_recovered_from_under_its_replica(self, make_store):
+        a, b = make_store(), make_store()
+        self.claimed(a)
+        a.finish_execution("k1", "succeeded", 1, {})
+
+        assert b.recover_interrupted_executions(stale_before=self.cutoff()) == []
+
+        assert b.get_incident("inc-1")["status"] == "executing"
+
+    def test_a_promotion_runs_the_takeover_once_and_survives_its_failure(self, replica):
+        a = replica("a")
+        calls = []
+
+        def takeover():
+            calls.append(1)
+            raise RuntimeError("takeover failed")
+
+        a._on_promoted = takeover
+        a._supervise_cycle()
+        a._supervise_cycle()
+
+        assert (len(calls), a.cycles) == (1, 2)
+
+    def test_a_standby_that_lost_the_database_is_degraded_not_healthy(self, replica, monkeypatch):
+        a = replica("a")
+        a._supervise_cycle()
+
+        def down(*args):
+            raise sqlite3.OperationalError("database is gone")
+
+        monkeypatch.setattr(a.store, "acquire_lease", down)
+        a._supervise_cycle()
+
+        assert a.status().consecutive_failures == 1
+        assert a.status().last_error == "OperationalError"
 
 
 class CountingEngine(SupervisedEngine):

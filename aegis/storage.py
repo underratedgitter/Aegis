@@ -708,24 +708,33 @@ class Store:
             self.db.commit()
             return cursor.rowcount == 1
 
-    def recover_interrupted_executions(self) -> list[str]:
+    def recover_interrupted_executions(self, stale_before: str | None = None) -> list[str]:
         """Return incidents left in "executing" by a crash to "approved" so they can be retried.
 
-        Only call this at startup, before anything can start a new execution.
+        Without `stale_before` this assumes one process, so call it at startup, before anything
+        can start a new execution. With replicas sharing the database another replica may be
+        running a fix right now, so only executions last touched before `stale_before` (an ISO
+        time, older than any run can last) are recovered; younger ones are left to their owner.
 
         Returns:
             IDs of the incidents that were recovered.
         """
         with self.lock:
             rows = self.db.execute("SELECT id FROM incidents WHERE status = 'executing'").fetchall()
-            recovered = [row["id"] for row in rows]
-            for incident_id in recovered:
+            recovered = []
+            for incident_id in (row["id"] for row in rows):
                 latest = self.db.execute(
                     "SELECT * FROM remediation_executions WHERE incident_id = ? "
                     "ORDER BY id DESC LIMIT 1",
                     (incident_id,),
                 ).fetchone()
                 execution = self._execution(latest)
+                if stale_before is not None and (
+                    execution is None
+                    or (execution["finished_at"] or execution["started_at"]) >= stale_before
+                ):
+                    continue
+                recovered.append(incident_id)
                 if execution and execution["state"] == ExecutionState.SUCCEEDED:
                     # The action was applied and recorded; only the incident write was lost.
                     self.merge_incident(incident_id, {"remediation": execution["detail"]}, status="open")
@@ -748,12 +757,13 @@ class Store:
                 )
             self.db.execute(
                 "UPDATE remediation_executions SET state = ?, finished_at = ?, detail_json = ? "
-                "WHERE state = ?",
+                "WHERE state = ?" + ("" if stale_before is None else " AND started_at < ?"),
                 (
                     ExecutionState.UNKNOWN.value,
                     utc_now(),
                     json.dumps({"error": "interrupted by a control-plane restart"}),
                     ExecutionState.IN_FLIGHT.value,
+                    *(() if stale_before is None else (stale_before,)),
                 ),
             )
             self.db.commit()

@@ -35,6 +35,8 @@ class LeaderElection:
         # Renewing at a third of the lease leaves room for two missed renewals.
         self.renew_interval = ttl_seconds / 3
         self._leader = False
+        # The last renewal error, kept until a renewal reaches the database again.
+        self.last_error: Exception | None = None
 
     @property
     def is_leader(self) -> bool:
@@ -44,8 +46,10 @@ class LeaderElection:
         """Take or renew the lease. A replica that cannot reach the database is not the leader."""
         try:
             leader = self.store.acquire_lease(ENGINE_ROLE, self.holder, self.ttl_seconds)
-        except DATABASE_ERRORS:
+            self.last_error = None
+        except DATABASE_ERRORS as error:
             logger.warning("Could not renew the engine lease; standing down", exc_info=True)
+            self.last_error = error
             leader = False
         if leader != self._leader:
             logger.info("Replica %s %s", self.holder, "became the engine leader" if leader else "stood down")
