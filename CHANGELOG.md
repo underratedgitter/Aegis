@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Several control-plane replicas on one PostgreSQL database: they elect a leader through a lease
+  row (`AEGIS_LEADER_LEASE_SECONDS`), only the leader runs detection and auto-resolution, and
+  `/api/engine/status` reports the replica's `role`. Claiming a fix, opening an incident and merging
+  into one are race-safe across replicas, so a fix still runs exactly once.
 - AI providers: the tool-calling investigator now talks to a model through a small provider
   interface (`aegis/ai_providers.py`). OpenAI behaves as before; `AEGIS_AI_PROVIDER=ollama`
   (with `AEGIS_OLLAMA_URL`, `AEGIS_OLLAMA_MODEL`) uses a local Ollama server and is never chosen
