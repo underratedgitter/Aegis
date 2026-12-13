@@ -103,3 +103,31 @@ def postgres_url():
     finally:
         with psycopg.connect(base, autocommit=True) as admin:
             admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def make_store(request, tmp_path):
+    """Opens the same database again on each call, on whichever backend the case runs."""
+    from aegis.storage import Store
+
+    opened = []
+
+    def make(**options):
+        if request.param == "sqlite":
+            store = Store(str(tmp_path / "aegis.db"), **options)
+        else:
+            pytest.importorskip("psycopg")
+            from aegis.pg_storage import PostgresStore
+
+            store = PostgresStore(request.getfixturevalue("postgres_url"), **options)
+        opened.append(store)
+        return store
+
+    yield make
+    for store in opened:
+        store.close()
+
+
+@pytest.fixture
+def store(make_store):
+    return make_store(signal_event_interval=0)

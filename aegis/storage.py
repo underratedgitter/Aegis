@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -185,6 +186,14 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX incidents_root_cause_idx ON incidents(root_cause_key, last_seen)",
         f"CREATE INDEX incidents_investigated_idx ON incidents(id) WHERE {_INVESTIGATED}",
     ),
+    # 9: which replica leads. One row per role, holding the replica and when its claim lapses.
+    (
+        """CREATE TABLE leader_lease (
+          name TEXT PRIMARY KEY,
+          holder TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        )""",
+    ),
 )
 
 
@@ -229,6 +238,8 @@ class Store:
     _investigated_count_sql = _INVESTIGATED_COUNT_SQL
     _summary_columns = _SUMMARY_COLUMNS
     _principal_name_order = "name COLLATE NOCASE"
+    # Whether several processes use one database, so leader election and cross-process locks apply.
+    shared = False
 
     @staticmethod
     def _json_value(path: str) -> str:
@@ -247,6 +258,57 @@ class Store:
         except BaseException:
             self.db.close()
             raise
+
+    def _lock_key(self, key: str) -> None:
+        """Take a lock on `key` that lasts until the transaction ends; SQLite has one process."""
+
+    @contextmanager
+    def _exclusive(self, key: str) -> Iterator[None]:
+        """Run a read-modify-write that no other replica may interleave with, then commit it.
+
+        The body's changes are rolled back if it raises. With one process the store lock
+        already makes it atomic, so only a shared database takes a lock here.
+        """
+        self._lock_key(key)
+        try:
+            yield
+        except BaseException:
+            self.db.rollback()
+            raise
+        self.db.commit()
+
+    def acquire_lease(self, name: str, holder: str, ttl_seconds: float) -> bool:
+        """Take or renew the lease `name` for `holder`; False while another holder's has not lapsed.
+
+        One statement does the check and the write, so of any number of replicas calling at
+        once exactly one gets True.
+        """
+        now = datetime.now(UTC)
+        with self.lock:
+            changed = self.db.execute(
+                "INSERT INTO leader_lease(name,holder,expires_at) VALUES(?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, "
+                "expires_at = excluded.expires_at "
+                "WHERE leader_lease.holder = excluded.holder OR leader_lease.expires_at < ?",
+                (name, holder, (now + timedelta(seconds=ttl_seconds)).isoformat(), now.isoformat()),
+            ).rowcount
+            self.db.commit()
+        return changed == 1
+
+    def release_lease(self, name: str, holder: str) -> None:
+        """Give up the lease at once so another replica need not wait for it to lapse."""
+        with self.lock:
+            self.db.execute("DELETE FROM leader_lease WHERE name = ? AND holder = ?", (name, holder))
+            self.db.commit()
+
+    def lease_holder(self, name: str) -> str | None:
+        """Who holds the lease now, or None when nobody does or it has lapsed."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT holder FROM leader_lease WHERE name = ? AND expires_at >= ?",
+                (name, utc_now()),
+            ).fetchone()
+        return None if row is None else str(row["holder"])
 
     def _connect(self, path: str) -> Database:
         """Open the database file and enable WAL so readers do not block the writer.
@@ -493,7 +555,7 @@ class Store:
         Returns:
             Tuple of (incident_dict, created_flag)
         """
-        with self.lock:
+        with self.lock, self._exclusive("incidents"):
             now = utc_now()
             existing = self.find_active_by_root(root_cause_key)
             if existing:
@@ -608,7 +670,7 @@ class Store:
         Returns:
             The updated incident, or None if it is missing or its status is not allowed.
         """
-        with self.lock:
+        with self.lock, self._exclusive("incidents"):
             row = self.db.execute(
                 "SELECT * FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone()
@@ -646,24 +708,33 @@ class Store:
             self.db.commit()
             return cursor.rowcount == 1
 
-    def recover_interrupted_executions(self) -> list[str]:
+    def recover_interrupted_executions(self, stale_before: str | None = None) -> list[str]:
         """Return incidents left in "executing" by a crash to "approved" so they can be retried.
 
-        Only call this at startup, before anything can start a new execution.
+        Without `stale_before` this assumes one process, so call it at startup, before anything
+        can start a new execution. With replicas sharing the database another replica may be
+        running a fix right now, so only executions last touched before `stale_before` (an ISO
+        time, older than any run can last) are recovered; younger ones are left to their owner.
 
         Returns:
             IDs of the incidents that were recovered.
         """
         with self.lock:
             rows = self.db.execute("SELECT id FROM incidents WHERE status = 'executing'").fetchall()
-            recovered = [row["id"] for row in rows]
-            for incident_id in recovered:
+            recovered = []
+            for incident_id in (row["id"] for row in rows):
                 latest = self.db.execute(
                     "SELECT * FROM remediation_executions WHERE incident_id = ? "
                     "ORDER BY id DESC LIMIT 1",
                     (incident_id,),
                 ).fetchone()
                 execution = self._execution(latest)
+                if stale_before is not None and (
+                    execution is None
+                    or (execution["finished_at"] or execution["started_at"]) >= stale_before
+                ):
+                    continue
+                recovered.append(incident_id)
                 if execution and execution["state"] == ExecutionState.SUCCEEDED:
                     # The action was applied and recorded; only the incident write was lost.
                     self.merge_incident(incident_id, {"remediation": execution["detail"]}, status="open")
@@ -686,12 +757,13 @@ class Store:
                 )
             self.db.execute(
                 "UPDATE remediation_executions SET state = ?, finished_at = ?, detail_json = ? "
-                "WHERE state = ?",
+                "WHERE state = ?" + ("" if stale_before is None else " AND started_at < ?"),
                 (
                     ExecutionState.UNKNOWN.value,
                     utc_now(),
                     json.dumps({"error": "interrupted by a control-plane restart"}),
                     ExecutionState.IN_FLIGHT.value,
+                    *(() if stale_before is None else (stale_before,)),
                 ),
             )
             self.db.commit()
@@ -746,16 +818,13 @@ class Store:
             row) when another execution is in flight on the target; ("rate_limited",
             row) with the oldest execution still counted in the window.
         """
-        with self.lock:
+        with self.lock, self._exclusive("executions"):
             existing = self.get_execution(idempotency_key)
             if existing and existing["state"] != ExecutionState.FAILED:
                 return "existing", existing
-            busy = self.db.execute(
-                "SELECT * FROM remediation_executions WHERE target = ? AND state = ?",
-                (target, ExecutionState.IN_FLIGHT.value),
-            ).fetchone()
+            busy = self._in_flight(target)
             if busy is not None:
-                return "target_busy", self._execution(busy) or {}
+                return "target_busy", busy
             now = utc_now()
             cutoff = (datetime.fromisoformat(now) - timedelta(seconds=window_seconds)).isoformat()
             counted = self.db.execute(
@@ -765,29 +834,60 @@ class Store:
             ).fetchall()
             if len(counted) >= max_per_window:
                 return "rate_limited", self._execution(counted[0]) or {}
-            if existing:
-                self.db.execute(
-                    "UPDATE remediation_executions SET state = ?, approver = ?, attempts = 0, "
-                    "started_at = ?, finished_at = NULL, detail_json = '{}' WHERE idempotency_key = ?",
-                    (ExecutionState.IN_FLIGHT.value, approver, now, idempotency_key),
-                )
-            else:
-                self.db.execute(
-                    "INSERT INTO remediation_executions(idempotency_key,incident_id,action,target,"
-                    "parameters_json,approver,state,started_at) VALUES(?,?,?,?,?,?,?,?)",
-                    (
-                        idempotency_key,
-                        incident_id,
-                        action,
-                        target,
-                        json.dumps(parameters),
-                        approver,
-                        ExecutionState.IN_FLIGHT.value,
-                        now,
-                    ),
-                )
+            # Another replica may claim between the checks above and this write. The unique
+            # key and the one-in-flight-per-target index make the database refuse the second
+            # writer, and a retry only takes a row that is still failed.
+            try:
+                if existing:
+                    taken = self.db.execute(
+                        "UPDATE remediation_executions SET state = ?, approver = ?, attempts = 0, "
+                        "started_at = ?, finished_at = NULL, detail_json = '{}' "
+                        "WHERE idempotency_key = ? AND state = ?",
+                        (
+                            ExecutionState.IN_FLIGHT.value,
+                            approver,
+                            now,
+                            idempotency_key,
+                            ExecutionState.FAILED.value,
+                        ),
+                    ).rowcount
+                else:
+                    self.db.execute(
+                        "INSERT INTO remediation_executions(idempotency_key,incident_id,action,target,"
+                        "parameters_json,approver,state,started_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            idempotency_key,
+                            incident_id,
+                            action,
+                            target,
+                            json.dumps(parameters),
+                            approver,
+                            ExecutionState.IN_FLIGHT.value,
+                            now,
+                        ),
+                    )
+                    taken = 1
+            except INTEGRITY_ERRORS:
+                taken = 0
+            if taken != 1:
+                self.db.rollback()
+                return self._lost_claim(idempotency_key, target)
             self.db.commit()
             return "claimed", self.get_execution(idempotency_key) or {}
+
+    def _in_flight(self, target: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT * FROM remediation_executions WHERE target = ? AND state = ?",
+            (target, ExecutionState.IN_FLIGHT.value),
+        ).fetchone()
+        return None if row is None else self._execution(row) or {}
+
+    def _lost_claim(self, idempotency_key: str, target: str) -> tuple[str, dict[str, Any]]:
+        """The answer for a claim another replica won: its row, as an existing or busy execution."""
+        existing = self.get_execution(idempotency_key)
+        if existing and existing["state"] != ExecutionState.FAILED:
+            return "existing", existing
+        return "target_busy", self._in_flight(target) or {}
 
     def finish_execution(
         self, idempotency_key: str, state: str, attempts: int, detail: dict[str, Any]

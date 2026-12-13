@@ -89,7 +89,7 @@ def test_a_version_7_database_gains_the_scale_indexes_and_keeps_its_rows(tmp_pat
     try:
         names = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert {"incidents_root_cause_idx", "incidents_investigated_idx"} <= names
-        assert version(path) == len(MIGRATIONS) == 8
+        assert version(path) == len(MIGRATIONS)
         # The partial index was built over the rows that already existed.
         assert store.investigated_count() == 2
         assert store.find_active_by_root("service:a")["id"] == "inc-2"
@@ -97,6 +97,19 @@ def test_a_version_7_database_gains_the_scale_indexes_and_keeps_its_rows(tmp_pat
             row[3] for row in store.db.execute("EXPLAIN QUERY PLAN " + storage._INVESTIGATED_COUNT_SQL)
         )
         assert "incidents_investigated_idx" in plan
+    finally:
+        store.close()
+
+
+def test_a_version_8_database_gains_the_leader_lease_and_keeps_its_rows(tmp_path):
+    path = str(tmp_path / "aegis.db")
+    database_at_version(path, 8)
+
+    store = Store(path)
+    try:
+        assert version(path) == len(MIGRATIONS) == 9
+        assert store.acquire_lease("engine", "a", 30) is True
+        assert store.find_active_by_root("service:a")["id"] == "inc-2"
     finally:
         store.close()
 

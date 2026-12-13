@@ -268,6 +268,8 @@ class Settings:
     engine_stale_intervals: int = _env_int("AEGIS_ENGINE_STALE_INTERVALS", 3)
     engine_max_backoff_seconds: int = _env_int("AEGIS_ENGINE_MAX_BACKOFF_SECONDS", 60)
     shutdown_grace_seconds: int = _env_int("AEGIS_SHUTDOWN_GRACE_SECONDS", 10)
+    # Replicas on one PostgreSQL database: how long the engine leader's claim lasts without renewal.
+    leader_lease_seconds: int = _env_int("AEGIS_LEADER_LEASE_SECONDS", 30)
 
     # LLM
     openai_model: str = _env("OPENAI_MODEL", "gpt-4.1-mini")
@@ -495,6 +497,7 @@ class Settings:
             "AEGIS_ENGINE_STALE_INTERVALS": ("engine_stale_intervals", 1),
             "AEGIS_ENGINE_MAX_BACKOFF_SECONDS": ("engine_max_backoff_seconds", 1),
             "AEGIS_SHUTDOWN_GRACE_SECONDS": ("shutdown_grace_seconds", 0),
+            "AEGIS_LEADER_LEASE_SECONDS": ("leader_lease_seconds", 3),
             "AEGIS_RATE_LIMIT_WINDOW": ("rate_limit_window", 1),
             "AEGIS_RATE_LIMIT_MAX": ("rate_limit_max", 1),
             "AEGIS_RATE_LIMIT_MUTATION_MAX": ("rate_limit_mutation_max", 1),
