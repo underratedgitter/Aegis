@@ -68,6 +68,8 @@ services:
       CHECKOUT_URL: http://checkout:8000
       INVENTORY_URL: http://inventory:8000
       AEGIS_DB_PATH: /data/aegis.db
+      # A postgresql:// URL replaces the SQLite file above.
+      AEGIS_DATABASE_URL: ${AEGIS_DATABASE_URL:-}
       AEGIS_LOG_DIR: /var/log/aegis
       AEGIS_RUNBOOK_DIR: /app/runbooks
       AEGIS_CATALOG_PATH: ${AEGIS_CATALOG_PATH:-}

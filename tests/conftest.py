@@ -13,7 +13,9 @@ conftest.py first, so setting the environment here is early enough.
 
 import os
 import tempfile
+import uuid
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pytest
 
@@ -28,6 +30,8 @@ os.environ.setdefault("AEGIS_REMEDIATION_BACKOFF_MS", "0")
 
 # The suite must never authenticate by accident against a developer's real key.
 os.environ.pop("AEGIS_API_KEY", None)
+# Nor may a developer's PostgreSQL replace the throwaway SQLite database.
+os.environ.pop("AEGIS_DATABASE_URL", None)
 os.environ.pop("AEGIS_SERVICE_KEY", None)
 # Nor trust a developer's proxy setting.
 os.environ.pop("AEGIS_FORWARDED_ALLOW_IPS", None)
@@ -73,3 +77,29 @@ def _fresh_rate_limits():
     control_plane._rate_limits.clear()
     yield
     control_plane._rate_limits.clear()
+
+
+@pytest.fixture
+def postgres_url():
+    """A connection URL to an empty private schema of the PostgreSQL in AEGIS_TEST_DATABASE_URL.
+
+    The schema is dropped afterwards, so the database itself is never touched. The tests that
+    use it are skipped without that variable; the CI job that provides a PostgreSQL service
+    sets AEGIS_REQUIRE_POSTGRES, so a missing database fails there instead of skipping.
+    """
+    base = os.environ.get("AEGIS_TEST_DATABASE_URL")
+    if not base:
+        if os.environ.get("AEGIS_REQUIRE_POSTGRES"):
+            pytest.fail("AEGIS_REQUIRE_POSTGRES is set but AEGIS_TEST_DATABASE_URL is not")
+        pytest.skip("AEGIS_TEST_DATABASE_URL is not set")
+    psycopg = pytest.importorskip("psycopg")
+    schema = f"aegis_test_{uuid.uuid4().hex}"
+    with psycopg.connect(base, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    parts = urlsplit(base)
+    query = [*parse_qsl(parts.query), ("options", f"-csearch_path={schema}")]
+    try:
+        yield urlunsplit(parts._replace(query=urlencode(query)))
+    finally:
+        with psycopg.connect(base, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
