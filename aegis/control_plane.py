@@ -47,6 +47,7 @@ from aegis.http_security import (
     internal_error_response,
     request_id,
 )
+from aegis.leadership import LeaderElection
 from aegis.logging_utils import QueryRedactingFilter, configure_logging, log_safe
 from aegis.models import (
     AlertmanagerWebhook,
@@ -138,6 +139,8 @@ engine = SupervisedEngine(
         "llm": llm_breaker,
     },
     notifier=notifier,
+    # Replicas of one shared database elect a leader for the engine; one process needs no election.
+    election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
 )
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
 engine.agent = agent

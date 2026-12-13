@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from aegis.breaker import CircuitBreaker
+    from aegis.leadership import LeaderElection
     from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
     from aegis.storage import Store
@@ -34,6 +35,8 @@ STOP_MARGIN_SECONDS = 5
 MAX_BACKOFF_DOUBLINGS = 16
 
 EngineState = Literal["ok", "degraded", "stalled", "stopped"]
+# single: no election (one process owns its database); leader runs the cycles; standby waits to.
+EngineRole = Literal["single", "leader", "standby"]
 
 
 class EngineStatus(BaseModel):
@@ -41,6 +44,7 @@ class EngineStatus(BaseModel):
 
     state: EngineState
     reason: str | None = None
+    role: EngineRole = "single"
     running: bool
     poll_seconds: int
     cycle_timeout_seconds: int
@@ -84,9 +88,12 @@ class SupervisedEngine(IncidentEngine):
         telemetry: Telemetry,
         breakers: Mapping[str, CircuitBreaker] | None = None,
         notifier: WebhookNotifier | None = None,
+        election: LeaderElection | None = None,
     ):
         super().__init__(settings, store, telemetry, notifier=notifier)
         self.breakers = dict(breakers or {})
+        self.election = election
+        self._last_renewed = 0.0
         self._health_lock = threading.Lock()
         self._started_at: float | None = None
         # When a cycle last finished, well or badly: the loop's pulse, whatever the backends do.
@@ -107,11 +114,40 @@ class SupervisedEngine(IncidentEngine):
             self._started_at = time.monotonic()
         super().start()
 
+    def _on_start(self) -> None:
+        # With an election, interrupted investigations resume when this replica becomes leader:
+        # on a standby they belong to the leader that is running them.
+        if self.election is None:
+            super()._on_start()
+
     def stop(self, timeout: float | None = None) -> None:
         """Stop the engine; by default wait the cycle grace period plus a margin."""
         if timeout is None:
             timeout = self.settings.shutdown_grace_seconds + STOP_MARGIN_SECONDS
         super().stop(timeout)
+        if self.election is not None:
+            self.election.release()
+
+    def _lead(self) -> bool:
+        """Whether this replica runs the next cycle: always without an election, else if it leads."""
+        election = self.election
+        if election is None:
+            return True
+        was_leader = election.is_leader
+        leader = election.renew()
+        self._last_renewed = time.monotonic()
+        if leader and not was_leader:
+            self._resume_interrupted_investigations()
+        return leader
+
+    def _renew_if_due(self) -> None:
+        """Keep the lease through a long cycle or pause; a lost lease is only noticed, not acted on."""
+        election = self.election
+        if election is None or not election.is_leader:
+            return
+        if time.monotonic() - self._last_renewed >= election.renew_interval:
+            election.renew()
+            self._last_renewed = time.monotonic()
 
     def _run(self) -> None:
         """Supervision loop: a failing, hung or even mis-supervised cycle never ends it."""
@@ -128,7 +164,14 @@ class SupervisedEngine(IncidentEngine):
                 logger.critical("Incident engine loop exited unexpectedly")
 
     def _pause(self, seconds: float) -> None:
-        self._stop.wait(seconds)
+        if self.election is None:
+            self._stop.wait(seconds)
+            return
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            if self._stop.wait(min(left, self.election.renew_interval)):
+                return
+            self._renew_if_due()
 
     def _next_delay(self) -> float:
         """The poll interval, doubled per consecutive failure up to the backoff cap."""
@@ -141,6 +184,9 @@ class SupervisedEngine(IncidentEngine):
         return min(cap, poll * (1 << min(failures - 1, MAX_BACKOFF_DOUBLINGS)))
 
     def _supervise_cycle(self) -> None:
+        if not self._lead():
+            self._record_success(0.0)  # a standby's job is to be ready; it is healthy while it is
+            return
         if self._abandoned is not None:
             if self._abandoned.is_alive():
                 self._record_failure("timeout", RuntimeError("previous cycle is still running"))
@@ -185,6 +231,7 @@ class SupervisedEngine(IncidentEngine):
         deadline = started + self.settings.cycle_timeout_seconds
         shutdown_deadline: float | None = None
         while not cycle.done.wait(WAIT_SLICE_SECONDS):
+            self._renew_if_due()
             now = time.monotonic()
             if self._stop.is_set():
                 if shutdown_deadline is None:
@@ -246,6 +293,11 @@ class SupervisedEngine(IncidentEngine):
                 return f"an abandoned cycle is still running for {hung_for:.0f}s (limit {limit}s)"
         return None
 
+    def _role(self) -> EngineRole:
+        if self.election is None:
+            return "single"
+        return "leader" if self.election.is_leader else "standby"
+
     def status(self) -> EngineStatus:
         """Health derived from the heartbeat: ok, degraded (failing), stalled (stale) or stopped."""
         settings = self.settings
@@ -278,6 +330,7 @@ class SupervisedEngine(IncidentEngine):
             return EngineStatus(
                 state=state,
                 reason=reason,
+                role=self._role(),
                 running=running,
                 poll_seconds=settings.poll_seconds,
                 cycle_timeout_seconds=settings.cycle_timeout_seconds,
