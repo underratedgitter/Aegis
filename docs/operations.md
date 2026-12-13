@@ -55,6 +55,22 @@ docker compose run --rm --no-deps -v "$PWD/backups:/restore:ro" control sh -c \
 docker compose start control
 ```
 
+### PostgreSQL
+
+SQLite is the default. Set `AEGIS_DATABASE_URL` (for example `postgresql://aegis:<password>@db:5432/aegis`) and the control plane stores incidents, events, executions, the audit trail, notification state and principals there instead; `AEGIS_DB_PATH` is then unused. The URL carries the password, so keep it out of the repository: on Kubernetes put it in the `aegis-secrets` Secret, and the settings never print it. The image includes the driver; from a wheel install `aegis[postgres]`.
+
+The schema is versioned in an `aegis_schema` table and migrated on startup under an advisory lock, so several starting processes cannot race. The database must exist, and its user needs to create tables in its schema. A dropped connection is reopened on the next call. `/readyz` reports the database as unavailable while it cannot be queried.
+
+To move an existing SQLite history across, stop the control plane, point `AEGIS_DATABASE_URL` at an empty database and run:
+
+```bash
+python -m aegis.migrate_main [/data/aegis.db]
+```
+
+The source is opened read-only and must come from this release (start the control plane on it once if it is older). Everything is copied in one transaction with ids kept, and the command exits 1 and leaves PostgreSQL empty if anything fails or the target already holds rows. Then start the control plane with `AEGIS_DATABASE_URL` set.
+
+`make backup` and the Kubernetes backup CronJob only cover SQLite, and `python -m aegis.backup_main` refuses to run while `AEGIS_DATABASE_URL` is set. Back PostgreSQL up with `pg_dump` (or your provider's snapshots) and restore into an empty database.
+
 ### Backups and restore on Kubernetes
 
 `deploy/k8s/base/backup.yaml` adds a `backup` CronJob and an `aegis-backups` claim, separate from the `aegis-data` claim: a copy kept on the volume it protects is lost with it. Every night at 02:17 UTC the job runs `python -m aegis.backup_main /backups/aegis-<UTC timestamp>.db` (SQLite's online backup API, integrity-checked, safe while the control plane writes) and then deletes `aegis-*.db` files older than `BACKUP_RETENTION_DAYS` (default 14). The job passes the destination explicitly because the entrypoint's own default, `backups/` next to the database, would sit on the data claim. Edit the schedule and `BACKUP_RETENTION_DAYS` in the CronJob; the claim is 2 GiB (10 GiB in the production overlay), so size it for the retention you keep. The job is scheduled onto the control plane's node, because the data claim is `ReadWriteOnce` and WAL readers need the same host, and `concurrencyPolicy: Forbid` stops runs stacking up. Backups carry principals' token hashes, so protect the claim like a credential store.

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import sqlite3
 from typing import TYPE_CHECKING, Any, Protocol
 
 from prometheus_client import Counter, Histogram
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
+
+from aegis.storage import DATABASE_ERRORS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -117,9 +118,9 @@ class ControlPlaneCollector:
             statuses = self._store.incident_status_counts()
             events = self._store.event_counts(tuple(EXECUTION_EVENTS))
             size = self._store.size_bytes()
-        except sqlite3.Error:
+        except DATABASE_ERRORS:
             return
-        database = GaugeMetricFamily("aegis_database_size_bytes", "Size of the SQLite database file")
+        database = GaugeMetricFamily("aegis_database_size_bytes", "Size of the database")
         database.add_metric([], size)
         yield database
         open_incidents = GaugeMetricFamily("aegis_incidents_open", "Incidents not yet resolved")

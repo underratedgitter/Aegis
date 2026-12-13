@@ -74,8 +74,9 @@ changes that cannot schedule or become ready.
   setting must be added to `Settings`, to its Compose passthrough and to the
   docs; `tests/test_compose_env.py` derives the expected list from `Settings`
   and will fail until it is.
-- **Schema changes.** Add a new entry to `MIGRATIONS` in `aegis/storage.py`;
-  never edit an applied migration. Each migration runs in its own transaction.
+- **Schema changes.** Add a new entry to `MIGRATIONS` in `aegis/storage.py` and the
+  matching one to `MIGRATIONS` in `aegis/pg_storage.py` (a test keeps the two lists the same
+  length); never edit an applied migration. Each migration runs in its own transaction.
 - **Documentation lives with the code.** Update `README.md` and
   `ARCHITECTURE.md` when behaviour, routes or settings change;
   `tests/test_architecture_doc.py` checks the endpoint and rule tables against

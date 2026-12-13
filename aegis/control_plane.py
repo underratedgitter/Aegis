@@ -8,7 +8,6 @@ import csv
 import io
 import json
 import logging
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +36,7 @@ from aegis import __version__
 from aegis.agent import LLM_BREAKER_COOLDOWN_SECONDS, LLM_BREAKER_FAILURES, AgentInvestigator
 from aegis.auth import AuthFailureLimiter, bearer_header, presented_token, token_matches
 from aegis.breaker import CircuitBreaker
+from aegis.database import open_store
 from aegis.errors import error_summary
 from aegis.http_security import (
     DOCS_CSP,
@@ -97,7 +97,13 @@ from aegis.remediation import RemediationError, RemediationExecutor, no_remediat
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
 from aegis.setup import SetupCatalogRequest, build_catalog_toml, loki_check, prometheus_check
-from aegis.storage import CLOSED_STATUSES, DEFAULT_EVENT_LIMIT, Store, utc_now
+from aegis.storage import (
+    CLOSED_STATUSES,
+    DATABASE_ERRORS,
+    DEFAULT_EVENT_LIMIT,
+    INTEGRITY_ERRORS,
+    utc_now,
+)
 from aegis.supervisor import EngineStatus, SupervisedEngine
 from aegis.telemetry import Telemetry
 
@@ -109,9 +115,7 @@ logger = configure_logging("aegis-control-plane")
 logging.getLogger("uvicorn.access").addFilter(QueryRedactingFilter({"/auth/callback"}))
 settings = Settings()
 settings.ensure_dirs()
-store = Store(
-    settings.db_path, settings.max_evidence_history, settings.signal_event_interval
-)
+store = open_store(settings)
 telemetry = Telemetry(settings)
 notifier = WebhookNotifier(settings, history=store.record_notification_delivery)
 
@@ -184,7 +188,7 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
         detail = {**detail, "actor_verified": _audit_source.get() in VERIFIED_SOURCES}
     try:
         store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
 
 
@@ -638,7 +642,7 @@ def readyz() -> ReadyResponse | JSONResponse:
         checks["engine_reason"] = engine_status.reason
     try:
         store.ping()
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         logger.exception("readiness: database check failed")
         checks["database"] = "error"
     # Cached state only: a probe that queried the backends would outlast the kubelet's
@@ -1304,7 +1308,7 @@ def create_principal(request: PrincipalCreateRequest) -> dict[str, Any]:
         principal = store.create_principal(
             request.name, request.role.value, hash_token(token)
         )
-    except sqlite3.IntegrityError as exc:
+    except INTEGRITY_ERRORS as exc:
         raise HTTPException(
             status_code=409, detail="A principal with that name already exists."
         ) from exc
