@@ -130,20 +130,7 @@ def _restore_notification_state() -> None:
             notifier.set_pause_windows(destination, windows)
 llm_breaker = CircuitBreaker("llm", LLM_BREAKER_FAILURES, LLM_BREAKER_COOLDOWN_SECONDS)
 agent = AgentInvestigator(settings, store, telemetry, llm_breaker=llm_breaker)
-engine = SupervisedEngine(
-    settings,
-    store,
-    telemetry,
-    breakers={
-        "prometheus": telemetry.prometheus_breaker,
-        "loki": telemetry.loki_breaker,
-        "llm": llm_breaker,
-    },
-    notifier=notifier,
-    # Replicas of one shared database elect a leader for the engine; one process needs no election.
-    election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
-    on_promoted=lambda: _recover_after_failover(),
-)
+
 
 def _recover_after_failover() -> None:
     """Finish what a crashed replica left behind, without touching what live replicas are doing.
@@ -159,6 +146,21 @@ def _recover_after_failover() -> None:
     store.recover_interrupted_executions(stale_before=runs_before)
     remediation.resume_verifications(stale_before=verifications_before)
 
+
+engine = SupervisedEngine(
+    settings,
+    store,
+    telemetry,
+    breakers={
+        "prometheus": telemetry.prometheus_breaker,
+        "loki": telemetry.loki_breaker,
+        "llm": llm_breaker,
+    },
+    notifier=notifier,
+    # Replicas of one shared database elect a leader for the engine; one process needs no election.
+    election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
+    on_promoted=_recover_after_failover,
+)
 
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
 engine.agent = agent
