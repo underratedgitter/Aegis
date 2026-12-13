@@ -125,7 +125,7 @@ jobs:
 
       # Fixable critical and high findings stop the release before any credential is used.
       - name: Scan the image
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: aegis:scan
           severity: CRITICAL,HIGH
