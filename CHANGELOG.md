@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A Setup page in the control room: checks the configured Prometheus and Loki, lists the scrape jobs
+  Prometheus reports, generates a starter service catalog from the services and thresholds you pick,
+  and sends a test notification (`GET /api/setup/status`, `POST /api/setup/catalog`). Read-only: it
+  writes no file and fetches no address a caller supplies. See `docs/onboarding.md`.
 - Several control-plane replicas on one PostgreSQL database: they elect a leader through a lease
   row (`AEGIS_LEADER_LEASE_SECONDS`), only the leader runs detection and auto-resolution, and
   `/api/engine/status` reports the replica's `role`. Claiming a fix, opening an incident and merging

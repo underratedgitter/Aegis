@@ -26,6 +26,7 @@ const ROUTES = {
   telemetry: {title: "Telemetry", eyebrow: "Metrics and logs"},
   runbooks: {title: "Runbooks", eyebrow: "Knowledge base"},
   audit: {title: "Audit log", eyebrow: "Accountability"},
+  setup: {title: "Setup", eyebrow: "Guided onboarding"},
   settings: {title: "Settings", eyebrow: "Access and engine"},
 };
 
@@ -50,6 +51,7 @@ const state = {
   metrics: null,
   logs: null,
   ready: null,
+  setup: null,
   engine: null,
   notifications: null,
   notificationHistory: null,
@@ -1385,6 +1387,92 @@ function renderRunOnce() {
     : `<strong>No rules fired at ${esc(fmtClock(result.at.toISOString()))}.</strong> Everything is within thresholds.`);
 }
 
+// ── Guided setup ───────────────────────────────────────────────────────────────
+async function loadSetup() {
+  state.setup = await getJson("/api/setup/status");
+  delete state.errors.setup;
+}
+
+const setupBackendRow = (name, backend, found) =>
+  healthRow(name, backend.reachable, backend.reachable ? found : backend.error, backend.reachable ? "connected" : "unreachable");
+
+const setupServiceRow = (job) => `<div class="field" data-setup-row="${esc(job)}">
+  <label><input type="checkbox" checked> <strong>${esc(job)}</strong></label>
+  <div class="field-row">
+    <label class="field"><span>Error rate above</span><input type="number" data-setup-error min="0.001" max="1" step="any" value="0.05"></label>
+    <label class="field"><span>p95 latency above (s)</span><input type="number" data-setup-latency min="0.001" max="3600" step="any" value="1"></label>
+  </div></div>`;
+
+function setupNotificationsHtml(status) {
+  if (!status.notifications.length) {
+    return `<p class="muted">No destination is configured. Set one in the environment (see docs/notifications.md), then re-check.</p>`;
+  }
+  const names = status.notifications.map((name) => NOTIFICATION_LABELS[name] ?? name).join(", ");
+  const button = can("notifications")
+    ? `<div class="form-actions"><button type="button" class="btn" data-action="test-notification" data-destination="all"${state.busy !== null ? " disabled" : ""}>Send test notification</button></div>`
+    : `<p class="muted">Your role cannot send a test. Ask an admin.</p>`;
+  return `<p>Configured: <strong>${esc(names)}</strong>. A test goes to every configured destination without opening an incident.</p>${button}`;
+}
+
+function setupChecklistHtml(status) {
+  const {prometheus, loki, catalog, notifications} = status;
+  return `<ul class="health-list">${[
+    healthRow("Prometheus", prometheus.reachable, "Metrics source", prometheus.reachable ? "connected" : "not connected"),
+    healthRow("Loki", loki.reachable, "Log source", loki.reachable ? "ready" : "not ready"),
+    healthRow("Service catalog", catalog.demo ? "warn" : true, "Set AEGIS_CATALOG_PATH to your catalog file", catalog.demo ? "bundled demo" : `${catalog.services} services`),
+    healthRow("Notifications", notifications.length ? true : "warn", "At least one destination", notifications.length ? `${notifications.length} configured` : "none"),
+    healthRow("API key", status.api_key_set ? true : "warn", "AEGIS_API_KEY protects every action", status.api_key_set ? "set" : "not set"),
+  ].join("")}</ul>`;
+}
+
+function renderSetup() {
+  const status = state.setup;
+  if (!status) {
+    setHtml("setup-connect", state.errors.setup ? errorHtml(state.errors.setup) : loadingHtml(2));
+    return;
+  }
+  const {prometheus, loki} = status;
+  setHtml("setup-connect", `<ul class="health-list">${setupBackendRow("Prometheus", prometheus, `${prometheus.jobs.length} scrape jobs found`)}${setupBackendRow("Loki", loki, "Ready")}</ul>`);
+  setHtml("setup-services", prometheus.jobs.length
+    ? prometheus.jobs.map(setupServiceRow).join("")
+    : `<p class="muted">No scrape jobs found. Connect Prometheus first, then re-check.</p>`);
+  setDisabled("setup-generate", state.busy !== null || !prometheus.jobs.length);
+  setHtml("setup-notifications", setupNotificationsHtml(status));
+  setHtml("setup-checklist", setupChecklistHtml(status));
+}
+
+async function generateSetupCatalog(event) {
+  event.preventDefault();
+  const services = [...document.querySelectorAll("#setup-services [data-setup-row]")]
+    .filter((row) => row.querySelector('input[type="checkbox"]').checked)
+    .map((row) => ({
+      name: row.dataset.setupRow,
+      error_rate_threshold: Number(row.querySelector("[data-setup-error]").value),
+      p95_latency_seconds: Number(row.querySelector("[data-setup-latency]").value),
+    }));
+  if (!services.length) {
+    toast("Select at least one service.", "warn");
+    return;
+  }
+  await perform("setup-catalog", async () => {
+    const result = await post("/api/setup/catalog", {services});
+    $("setup-catalog-text").value = result.catalog;
+    $("setup-catalog").hidden = false;
+    toast(`Catalog generated for ${result.services} service${result.services === 1 ? "" : "s"}.`);
+  });
+}
+
+async function copySetupCatalog() {
+  const field = $("setup-catalog-text");
+  try {
+    await navigator.clipboard.writeText(field.value);
+    toast("Catalog copied.");
+  } catch {
+    field.select();
+    toast("Could not copy automatically. The text is selected: press Ctrl+C.", "warn");
+  }
+}
+
 // ── Named principals ───────────────────────────────────────────────────────────
 async function loadPrincipals() {
   try {
@@ -1631,6 +1719,7 @@ const VIEWS = {
   telemetry: {load: loadTelemetry, render: renderTelemetry},
   runbooks: {load: loadRunbooks, render: renderRunbooks},
   audit: {load: loadAudit, render: renderAudit},
+  setup: {load: ({poll}) => (poll && state.setup ? undefined : loadSetup()), render: renderSetup},
   settings: {load: loadSettings, render: renderSettings},
 };
 
@@ -1804,6 +1893,7 @@ const ACTIONS = {
   export: ({format}) => exportIncidents(format),
   download: ({url}) => download(url),
   "run-once": () => runEngineOnce(),
+  "setup-copy": () => copySetupCatalog(),
   "test-notification": ({destination}) => testNotification(destination),
   "pause-notification": ({destination}) => setNotificationPaused(destination, true),
   "resume-notification": ({destination}) => setNotificationPaused(destination, false),
@@ -1846,6 +1936,7 @@ document.addEventListener("submit", (event) => {
 $("chaos-form").addEventListener("submit", injectFault);
 $("key-form").addEventListener("submit", saveSettings);
 $("principal-form").addEventListener("submit", createPrincipal);
+$("setup-form").addEventListener("submit", generateSetupCatalog);
 $("chaos-intensity").addEventListener("input", (event) => { event.target.dataset.touched = "1"; });
 for (const radio of document.querySelectorAll('input[name="fault"]')) {
   radio.addEventListener("change", () => {
