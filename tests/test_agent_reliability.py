@@ -163,6 +163,21 @@ def test_openai_client_has_a_bounded_timeout_and_retry_count(tmp_path, llm):
     assert 0 < llm.requests[0]["timeout"] <= agent_module.LLM_REQUEST_TIMEOUT_SECONDS
 
 
+def test_system_prompt_states_the_limits_the_loop_enforces(tmp_path, llm, monkeypatch):
+    monkeypatch.setattr(agent_module, "LLM_MAX_TOOL_ROUNDS", 4)
+    monkeypatch.setattr(agent_module, "LLM_MAX_TOOL_CALLS_PER_ROUND", 3)
+    monkeypatch.setattr(agent_module, "LLM_DEADLINE_SECONDS", 45.0)
+    llm.script = [_response(json.dumps(VALID_ANSWER))]
+    agent, _, _ = _setup(tmp_path)
+
+    agent.investigate("inc-1")
+
+    system = llm.requests[0]["messages"][0]["content"]
+    assert "4 model turns" in system
+    assert "3 tool calls" in system
+    assert "45 seconds" in system
+
+
 def test_endless_tool_calls_stop_at_the_round_limit_and_fall_back(tmp_path, llm):
     llm.script = [_response(tool_calls=[_tool_call()])]
     agent, store, _ = _setup(tmp_path)

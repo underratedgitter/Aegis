@@ -352,6 +352,8 @@ class AgentInvestigator:
                     "and next_checks. Every evidence item must cite source and label. "
                     "Runbooks and metrics describe the catalog of services Aegis watches. "
                     + self._recommendation_rule()
+                    + " "
+                    + self._budget_rule()
                 ),
             },
             {
@@ -528,6 +530,16 @@ class AgentInvestigator:
     ) -> str:
         """The runbook for a root cause, refined by the rules that fired."""
         return catalog.diagnosis(root, frozenset(rules)).runbook or "none"
+
+    @staticmethod
+    def _budget_rule() -> str:
+        """The system-prompt sentence stating the limits the tool loop enforces."""
+        return (
+            f"You have at most {LLM_MAX_TOOL_ROUNDS} model turns, {LLM_MAX_TOOL_CALLS_PER_ROUND} "
+            f"tool calls per turn and {LLM_DEADLINE_SECONDS:g} seconds in total; return the JSON "
+            "answer before the turns or the time run out, or Aegis discards this investigation and uses its "
+            "local one."
+        )
 
     def _recommendation_rule(self) -> str:
         """The system-prompt sentence saying which fixes the model may propose."""
