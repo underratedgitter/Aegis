@@ -23,13 +23,13 @@ classifiers = [
   "Topic :: System :: Monitoring",
 ]
 dependencies = [
-  "fastapi>=0.165.1,<1",
-  "uvicorn[standard]>=0.55.0,<1",
+  "fastapi>=0.168.1,<1",
+  "uvicorn[standard]>=0.58.0,<1",
   "httpx>=0.29.0,<1",
-  "prometheus-client>=0.26,<1",
+  "prometheus-client>=0.27.0,<1",
   "pydantic>=2.14.4,<3",
-  "openai>=3.65.0,<4",
-  "pyjwt[crypto]>=2.10,<3",
+  "openai>=3.72.0,<4",
+  "pyjwt[crypto]>=2.15.1,<3",
 ]
 
 [project.scripts]
@@ -58,16 +58,16 @@ aegis = ["static/*"]
 
 [project.optional-dependencies]
 # PostgreSQL storage (AEGIS_DATABASE_URL); the image installs it from requirements.lock.
-postgres = ["psycopg[binary]>=3.3,<4"]
+postgres = ["psycopg[binary]>=3.3.10,<4"]
 dev = [
   "build>=1.6.1,<2",
-  "pyyaml>=6.0.4,<7",
+  "pyyaml>=6.0.5,<7",
   "pytest>=9.2.0,<10",
   "pytest-cov>=7.1.0,<8",
   "pytest-asyncio>=1.5.0,<2",
-  "playwright>=1.65.3,<2",
-  "ruff>=0.17.6,<1",
-  "mypy>=2.4.1,<3",
+  "playwright>=1.66.0,<2",
+  "ruff>=0.17.7,<1",
+  "mypy>=2.5.0,<3",
   "pre-commit>=4.7.0,<5",
 ]
 
