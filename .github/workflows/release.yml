@@ -12,8 +12,8 @@ concurrency:
 permissions: {}
 
 # Actions are pinned to a commit SHA (the comment names the release) where one was known
-# offline. actions/setup-python, docker/setup-qemu-action, docker/metadata-action and
-# aquasecurity/trivy-action are still on version tags: pin to a commit SHA before the next
+# offline. actions/setup-python, docker/setup-qemu-action and docker/metadata-action
+# are still on version tags: pin to a commit SHA before the next
 # release (Dependabot's github-actions updates keep SHA pins current once they are in).
 
 jobs:
@@ -124,13 +124,15 @@ jobs:
           cache-to: type=gha,mode=max
 
       # Fixable critical and high findings stop the release before any credential is used.
+      # Trivy runs from its image, pinned by digest: the trivy-action@0.33.1 tag no longer
+      # exists, and trivy-action's installer can no longer fetch Trivy releases.
       - name: Scan the image
-        uses: aquasecurity/trivy-action@0.33.1
-        with:
-          image-ref: aegis:scan
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.trivyignore.yaml:/.trivyignore.yaml:ro" \
+            aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa \
+            image --quiet --ignorefile /.trivyignore.yaml \
+            --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 aegis:scan
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0

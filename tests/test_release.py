@@ -128,17 +128,34 @@ def test_actions_are_pinned_to_commits_except_the_ones_named_in_the_note():
     assert "pin to a commit SHA" in text
 
 
+def _scan_command() -> str:
+    scan = next(step for step in _steps("image") if step.get("name") == "Scan the image")
+    return " ".join(scan["run"].replace("\\\n", " ").split())
+
+
 def test_release_builds_and_scans_the_image_before_it_publishes():
     steps = _steps("image")
     names = [step.get("name", "") for step in steps]
-    scan = next(step for step in steps if step.get("uses", "").startswith("aquasecurity/trivy-action@"))
+    scan = next(step for step in steps if step.get("name") == "Scan the image")
     push = next(step for step in steps if step.get("with", {}).get("push") is True)
+    command = _scan_command()
 
-    assert scan["with"]["exit-code"] == "1"
-    assert scan["with"]["severity"] == "CRITICAL,HIGH"
+    assert re.search(r"aquasec/trivy:[\w.]+@sha256:[0-9a-f]{64} ", command)  # pinned by digest
+    assert "--exit-code 1" in command
+    assert "--severity CRITICAL,HIGH" in command
+    assert command.endswith(" aegis:scan")
     assert steps.index(scan) < steps.index(push)
     assert "Log in to GHCR" in names
     assert names.index("Log in to GHCR") > steps.index(scan)  # no credentials until the scan passes
+
+
+def test_release_scan_accepts_only_scoped_findings_with_a_reason():
+    ignored = yaml.safe_load((ROOT / ".trivyignore.yaml").read_text())["vulnerabilities"]
+
+    assert "--ignorefile /.trivyignore.yaml" in _scan_command()
+    for finding in ignored:
+        assert finding.get("purls"), finding["id"]
+        assert finding.get("statement", "").strip(), finding["id"]
 
 
 def test_the_published_image_carries_an_sbom_and_provenance():
