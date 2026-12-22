@@ -14,6 +14,9 @@ from aegis.rbac import Role  # noqa: TC001
 # The telemetry backends a catalog signal can be read from.
 Source = Literal["prometheus", "datadog", "cloudwatch"]
 
+# How often a signal's usual pattern repeats.
+Season = Literal["day", "week"]
+
 # ─── Enums ────────────────────────────────────────────────────────────────────
 
 class IncidentStatus(StrEnum):
@@ -308,6 +311,8 @@ class AlertRule(BaseModel):
     direction: str = "gt"
     # Which backend answers `query`.
     source: Source = "prometheus"
+    # How often the signal repeats itself, for its anomaly score.
+    season: Season | None = None
 
     def fires(self, value: float | None) -> bool:
         if value is None:

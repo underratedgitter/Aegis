@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from aegis.agent import AgentInvestigator
 from aegis.alertmanager import map_alert
-from aegis.anomaly import RollingZScoreDetector
+from aegis.anomaly import RobustZScoreDetector
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.models import ALERTMANAGER_ROOT_PREFIX, BLIND_ROOT, AlertRule, Severity
@@ -102,7 +102,7 @@ class IncidentEngine:
         self.catalog = settings.catalog
         self.rules = rules_for(settings)
         self.rules_by_name = {rule.name: rule for rule in self.rules}
-        self.detector = RollingZScoreDetector()
+        self.detector = RobustZScoreDetector()
         self.agent = AgentInvestigator(settings, store, telemetry)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -311,7 +311,11 @@ class IncidentEngine:
             return None
         value = reading.value
         # Feeding an empty reading to the detector as 0.0 would corrupt its baseline.
-        anomaly = self.detector.observe(rule.name, value) if value is not None else None
+        anomaly = (
+            self.detector.observe(rule.name, value, at=time.time(), season=rule.season)
+            if value is not None
+            else None
+        )
 
         if not rule.fires(value):
             self._mark(rule, "ok")
