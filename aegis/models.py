@@ -112,38 +112,6 @@ class Investigation(BaseModel):
     fallback_reason: str | None = None
 
 
-# ─── Incident ─────────────────────────────────────────────────────────────────
-
-class IncidentData(BaseModel):
-    latest_evidence: dict[str, Any] | None = None
-    evidence: list[dict[str, Any]] = Field(default_factory=list)
-    investigation: Investigation | None = None
-    recommendation: Recommendation | None = None
-    approval: dict[str, Any] | None = None
-    remediation: dict[str, Any] | None = None
-
-
-class Incident(BaseModel):
-    id: str
-    title: str
-    severity: Severity
-    status: IncidentStatus
-    root_cause_key: str
-    first_seen: str
-    last_seen: str
-    resolved_at: str | None = None
-    data: IncidentData = Field(default_factory=IncidentData)
-
-
-class IncidentEvent(BaseModel):
-    id: int
-    incident_id: str
-    at: str
-    kind: str
-    message: str
-    data: dict[str, Any] = Field(default_factory=dict)
-
-
 # ─── API Requests ─────────────────────────────────────────────────────────────
 
 class ChaosRequest(BaseModel):
@@ -352,7 +320,3 @@ class AnomalyResult(BaseModel):
     baseline: float | None
     z_score: float | None
     anomalous: bool
-
-
-class EngineRunResult(BaseModel):
-    fired: list[dict[str, Any]]
