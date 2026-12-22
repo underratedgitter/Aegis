@@ -25,10 +25,6 @@ def _commands(job: str | None = None) -> str:
     return " ".join(step.get("run", "") for step in _steps(job))
 
 
-def _uses(prefix: str) -> list[dict]:
-    return [step for step in _steps() if step.get("uses", "").startswith(prefix + "@")]
-
-
 def _triggers() -> dict:
     return WORKFLOW.get("on", WORKFLOW.get(True))
 
