@@ -132,6 +132,18 @@ class TestIncidents:
         )
         assert (found[0]["verification"], found[0]["resolution_note"]) == ("verified", "fixed")
 
+    def test_a_related_incident_with_another_root_is_found_by_its_text(self, store):
+        for incident_id, title, root in (
+            ("pool", "Payments database timeouts", "svc:payments"),
+            ("disk", "Disk filling", "svc:search"),
+            ("now", "Orders database timeouts", "svc:orders"),
+        ):
+            store.upsert_incident(incident_id, title, "high", root, {"rule": incident_id})
+        for incident_id in ("pool", "disk"):
+            store.update_incident(incident_id, status="resolved", resolved_at="2026-01-01T00:00:00+00:00")
+
+        assert [f["id"] for f in store.similar_incidents("svc:orders", "now")] == ["pool"]
+
     def test_every_incident_is_exported_oldest_first_in_batches(self, store):
         for index in range(5):
             store.upsert_incident(f"inc-{index}", "t", "low", f"svc:{index}", evidence())

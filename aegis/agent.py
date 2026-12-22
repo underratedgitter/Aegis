@@ -56,7 +56,7 @@ LOG_FIELD_MAX_CHARS = 200
 # The only log fields the model sees. Request ids and routes are client-supplied text, so
 # they stay out; everything else a log line carries is of no use for diagnosis.
 LOG_FIELDS = ("ts", "level", "service", "message", "status", "duration_ms", "fault", "dependency")
-# Past incidents with the same root cause are cited as context, never as proof.
+# Past incidents are cited as context, never as proof.
 INCIDENT_MEMORY_LIMIT = 3
 # Log lines a local investigation reads from the incident's services.
 INCIDENT_LOG_LINES = 12
@@ -233,7 +233,7 @@ class AgentInvestigator:
             Evidence(
                 source="incident_memory",
                 label=f"{item.get('id')} ({item.get('resolved_at') or 'closed'})",
-                detail=self._memory_detail(item),
+                detail=self._memory_detail(item, root),
             )
             for item in memory[:INCIDENT_MEMORY_LIMIT]
         ]
@@ -470,7 +470,7 @@ class AgentInvestigator:
     def _similar_incidents_tool(
         self, incident_id: str, limit: int = INCIDENT_MEMORY_LIMIT
     ) -> list[dict[str, Any]]:
-        """Past resolved incidents with the same root cause, reduced to what fixed them."""
+        """Past resolved incidents with the same root cause or similar text, reduced to what fixed them."""
         incident = self.store.get_incident(incident_id)
         if not incident:
             raise ValueError("Incident not found")
@@ -483,7 +483,7 @@ class AgentInvestigator:
         )
 
     @staticmethod
-    def _memory_detail(item: dict[str, Any]) -> str:
+    def _memory_detail(item: dict[str, Any], root: str) -> str:
         """One line of past-incident context: what was concluded and what fixed it."""
         fix = "no automated fix"
         if item.get("action"):
@@ -493,8 +493,11 @@ class AgentInvestigator:
         hypothesis = _clip(str(item.get("hypothesis") or "no hypothesis recorded"), 240)
         note = item.get("resolution_note")
         resolution = f" Manual resolution: {_clip(str(note), 160)}." if note else ""
+        occurrence = "Previous occurrence"
+        if item["root_cause_key"] != root:
+            occurrence = f"Related incident with another root cause, {item['root_cause_key']},"
         return (
-            f"Previous occurrence ({item.get('resolved_at') or 'closed'}) used {fix}; "
+            f"{occurrence} ({item.get('resolved_at') or 'closed'}) used {fix}; "
             f"verification={verification}. Then: {hypothesis}{resolution}"
         )
 
@@ -609,9 +612,10 @@ class AgentInvestigator:
                 "function": {
                     "name": "find_similar_incidents",
                     "description": (
-                        "Read up to 5 past resolved incidents with the same root cause: what "
-                        "was concluded, what fixed it, and whether that fix verified. Use it "
-                        "as context, not as proof."
+                        "Read up to 5 past resolved incidents: those with the same root cause "
+                        "first, then related ones with another root_cause_key. Each says what was "
+                        "concluded, what fixed it, and whether that fix verified. Use it as "
+                        "context, not as proof."
                     ),
                     "parameters": {
                         "type": "object",

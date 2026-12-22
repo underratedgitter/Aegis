@@ -743,16 +743,17 @@ function timelineHtml(events, total = events.length) {
     <ol class="timeline">${shown.map((e) => `<li class="timeline-item kind-${esc(e.kind)}"><small>${esc(fmtStamp(e.at))} · ${esc(e.kind)}</small><p>${esc(e.message)}</p></li>`).join("")}</ol>`;
 }
 
-function similarIncidentsHtml(incidents) {
+function similarIncidentsHtml(incidents, root) {
   const rows = (incidents ?? []).map((past) => {
     const fix = past.action
       ? `${past.action} on ${past.target ?? "unknown"}${past.fault ? ` (${past.fault})` : ""}`
       : "no automated fix";
-    const outcome = [fix, past.verification].filter(Boolean).join(" · ");
+    const cause = past.root_cause_key === root ? "" : `other root cause: ${past.root_cause_key}`;
+    const outcome = [cause, fix, past.verification].filter(Boolean).join(" · ");
     const when = past.resolved_at ? fmtStamp(past.resolved_at) : "closed";
     return `<li><a href="${incidentHref(past.id)}"><strong>${esc(past.title)}</strong><small>${esc(when)} · ${esc(outcome)}</small></a>${past.hypothesis ? `<p>${esc(past.hypothesis)}</p>` : ""}</li>`;
   }).join("");
-  return `<h3 class="section-title">Similar past incidents</h3>${rows ? `<ul class="similar-list">${rows}</ul>` : `<p class="muted">No finished incident with this root cause yet.</p>`}`;
+  return `<h3 class="section-title">Similar past incidents</h3>${rows ? `<ul class="similar-list">${rows}</ul>` : `<p class="muted">No similar finished incident yet.</p>`}`;
 }
 
 function detailHtml(incident) {
@@ -786,7 +787,7 @@ function detailHtml(incident) {
     ${blockedNote(pending, approved)}
     ${recommendationHtml(incident)}
     <div class="columns"><section aria-label="Investigation">${investigationHtml(incident)}</section><section aria-label="Timeline">${timelineHtml(incident.events ?? [], incident.events_total)}</section></div>
-    ${similarIncidentsHtml(incident.similar_incidents)}
+    ${similarIncidentsHtml(incident.similar_incidents, incident.root_cause_key)}
   </div>`;
 }
 

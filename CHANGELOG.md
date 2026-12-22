@@ -154,6 +154,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Incident memory also finds finished incidents with another root cause when their text is related
+  (BM25), after those with the same root cause. `similar_incidents` entries gained `signal`.
 
 - The engine reads a cycle's signals in parallel (at most 8 at a time, evaluated in catalog
   order so results are unchanged) and runs investigations on a pool of 4 threads instead of
