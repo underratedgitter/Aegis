@@ -35,12 +35,13 @@ CHECKOUT_DOWN: Final = '1 - min(up{job="checkout"})'
 
 CHECKOUT_CPU_BURN: Final = 'aegis_cpu_burn_active{service="checkout"}'
 
-CHECKOUT_REQUESTS_30M: Final = (
-    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES}}}[30m]))'
+# $window is filled in per use: the SLO card's window, and each burn-rate window (aegis/slo.py).
+CHECKOUT_REQUESTS: Final = (
+    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES}}}[$window]))'
 )
 
-CHECKOUT_ERRORS_30M: Final = (
-    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES},status=~"5.."}}[30m]))'
+CHECKOUT_ERRORS: Final = (
+    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES},status=~"5.."}}[$window]))'
 )
 
 # Checkout availability SLO defaults; Settings can override the target and windows.

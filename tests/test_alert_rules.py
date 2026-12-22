@@ -105,7 +105,7 @@ def test_non_aegis_metrics_are_the_kubernetes_ones_and_the_docs_say_so():
 def test_compose_prometheus_loads_the_rules_file():
     prometheus = COMPOSE["services"]["prometheus"]
 
-    assert PROMETHEUS["rule_files"] == ["/etc/prometheus/aegis-alerts.yml"]
+    assert PROMETHEUS["rule_files"] == ["/etc/prometheus/aegis-alerts.yml", "/etc/prometheus/slo-rules.yml"]
     assert "./observability/aegis-alerts.yml:/etc/prometheus/aegis-alerts.yml:ro" in prometheus["volumes"]
 
 

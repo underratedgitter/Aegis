@@ -76,8 +76,11 @@ runbook = "ledger-dependency-failure"
 absorbs = ["payments_error_rate", "payments_p95_latency"]
 via = "ledger_dependency_errors"
 
-# Optional availability SLO shown in the control room.
+# Optional availability SLO shown in the control room. $window is filled in with AEGIS_SLO_WINDOW.
+# Add service = "payments" and cause = "service:payments" to also get the burn-rate alerts
+# slo_burn_1h, slo_burn_6h and slo_burn_3d; Prometheus must then load the recording rules that
+# `python -m aegis.slo_main <this file>` prints (docs/catalog.md).
 [slo]
 name = "payments availability"
-requests_query = 'sum(increase(http_requests_total{job="payments"}[30m]))'
-errors_query = 'sum(increase(http_requests_total{job="payments",code=~"5.."}[30m]))'
+requests_query = 'sum(increase(http_requests_total{job="payments"}[$window]))'
+errors_query = 'sum(increase(http_requests_total{job="payments",code=~"5.."}[$window]))'
