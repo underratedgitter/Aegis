@@ -1,0 +1,9 @@
+# Findings the release scan accepts, each scoped as narrowly as Trivy allows.
+vulnerabilities:
+  # pip's vendored SBOM lists setuptools 70.3.0 because pip vendors its pkg_resources.
+  # The CVE is in setuptools.package_index, which pip does not vendor. The installed
+  # setuptools (requirements.lock) is a fixed version.
+  - id: CVE-2025-47273
+    purls:
+      - pkg:pypi/setuptools@70.3.0
+    statement: pip vendors only pkg_resources from setuptools 70.3.0, not the vulnerable PackageIndex
