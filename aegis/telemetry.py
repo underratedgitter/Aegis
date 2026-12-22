@@ -50,8 +50,8 @@ def query_source(telemetry: Any, source: str, query: str) -> dict[str, Any]:
     if source == "prometheus":
         result: dict[str, Any] = telemetry.prometheus_query(query)
         return result
-    result = telemetry.external_query(source, query)
-    return result
+    external: dict[str, Any] = telemetry.external_query(source, query)
+    return external
 
 
 def _auth_headers(token: str, username: str, password: str) -> dict[str, str]:

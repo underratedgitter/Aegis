@@ -47,6 +47,7 @@
           <li><a href="#/telemetry" data-route="telemetry"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-telemetry"/></svg><span>Telemetry</span></a></li>
           <li><a href="#/runbooks" data-route="runbooks"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runbooks"/></svg><span>Runbooks</span></a></li>
           <li><a href="#/audit" data-route="audit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-audit"/></svg><span>Audit log</span></a></li>
+          <li><a href="#/setup" data-route="setup"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"/></svg><span>Setup</span></a></li>
           <li><a href="#/settings" data-route="settings"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"/></svg><span>Settings</span></a></li>
         </ul>
       </nav>
@@ -228,6 +229,41 @@
             </div>
             <div id="audit" class="panel-body panel-body-audit"></div>
           </section>
+        </section>
+
+        <section id="view-setup" class="view" aria-labelledby="page-title" hidden>
+          <div class="grid-2">
+            <section class="panel" aria-labelledby="setup-connect-h">
+              <div class="panel-head"><div><p class="eyebrow">Step 1</p><h2 id="setup-connect-h">Connect</h2></div><button type="button" class="btn btn-ghost" data-action="refresh">Re-check</button></div>
+              <div class="panel-body form-stack">
+                <p class="muted">Aegis reads Prometheus (PROMETHEUS_URL) and Loki (LOKI_URL). Point them at your stack in the environment and re-check; this page never connects anywhere else.</p>
+                <div id="setup-connect"></div>
+              </div>
+            </section>
+            <section class="panel" aria-labelledby="setup-services-h">
+              <div class="panel-head"><div><p class="eyebrow">Step 2</p><h2 id="setup-services-h">Services and thresholds</h2></div></div>
+              <form id="setup-form" class="panel-body form-stack">
+                <p class="muted">Pick the services to watch and when each should open an incident. The starter catalog assumes http_requests_total (with a code label) and http_request_duration_seconds_bucket, and you can edit the queries.</p>
+                <div id="setup-services"></div>
+                <div class="form-actions"><button type="submit" id="setup-generate" class="btn">Generate catalog</button></div>
+                <div id="setup-catalog" class="form-stack" hidden>
+                  <label class="field"><span>Starter catalog</span><textarea id="setup-catalog-text" rows="14" readonly spellcheck="false"></textarea></label>
+                  <p class="muted">Save this as a .toml file, set AEGIS_CATALOG_PATH to its path and restart the control plane. Aegis never writes it for you.</p>
+                  <div class="form-actions"><button type="button" class="btn btn-ghost" data-action="setup-copy">Copy catalog</button></div>
+                </div>
+              </form>
+            </section>
+            <section class="panel" aria-labelledby="setup-notify-h">
+              <div class="panel-head"><div><p class="eyebrow">Step 3</p><h2 id="setup-notify-h">Notifications</h2></div></div>
+              <div class="panel-body form-stack">
+                <div id="setup-notifications"></div>
+              </div>
+            </section>
+            <section class="panel" aria-labelledby="setup-done-h">
+              <div class="panel-head"><div><p class="eyebrow">Step 4</p><h2 id="setup-done-h">Ready to go</h2></div></div>
+              <div class="panel-body"><div id="setup-checklist"></div></div>
+            </section>
+          </div>
         </section>
 
         <section id="view-settings" class="view" aria-labelledby="page-title" hidden>

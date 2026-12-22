@@ -98,6 +98,7 @@ from aegis.rbac import (
 from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
+from aegis.setup import SetupCatalogRequest, build_catalog_toml, loki_check, prometheus_check
 from aegis.storage import (
     CLOSED_STATUSES,
     DATABASE_ERRORS,
@@ -1451,6 +1452,25 @@ def catalog() -> dict[str, Any]:
         "services": [{"name": s.name, "fixable": bool(s.admin_url)} for s in current.services],
         "slo": {"name": slo.name, "target": settings.slo_target, "window": settings.slo_window} if slo else None,
     }
+
+
+@app.get("/api/setup/status", dependencies=READ)
+def setup_status() -> dict[str, Any]:
+    """What the guided setup shows: backend reachability, scrape jobs, catalog, key and destinations."""
+    destinations = notifier.status()["destinations"]
+    return {
+        "prometheus": prometheus_check(telemetry),
+        "loki": loki_check(telemetry),
+        "catalog": {"demo": not settings.catalog_path, "services": len(settings.catalog.services)},
+        "api_key_set": bool(API_KEY),
+        "notifications": [name for name, state in destinations.items() if state["configured"]],
+    }
+
+
+@app.post("/api/setup/catalog", dependencies=READ)
+def setup_catalog(request: SetupCatalogRequest) -> dict[str, Any]:
+    """A starter catalog for the chosen services, as text to save; the server writes nothing."""
+    return {"catalog": build_catalog_toml(request.services), "services": len(request.services)}
 
 
 @app.get("/api/metrics", dependencies=READ)
