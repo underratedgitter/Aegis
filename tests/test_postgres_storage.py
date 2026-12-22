@@ -9,34 +9,11 @@ import threading
 import pytest
 
 from aegis.models import ExecutionState
-from aegis.storage import INTEGRITY_ERRORS, MIGRATIONS, Store
+from aegis.storage import INTEGRITY_ERRORS, MIGRATIONS
 
 psycopg = pytest.importorskip("psycopg")
 
 from aegis.pg_storage import PostgresStore  # noqa: E402
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def make_store(request, tmp_path):
-    """Opens the same database again on each call, on whichever backend the case runs."""
-    opened = []
-
-    def make(**options):
-        if request.param == "sqlite":
-            store = Store(str(tmp_path / "aegis.db"), **options)
-        else:
-            store = PostgresStore(request.getfixturevalue("postgres_url"), **options)
-        opened.append(store)
-        return store
-
-    yield make
-    for store in opened:
-        store.close()
-
-
-@pytest.fixture
-def store(make_store):
-    return make_store(signal_event_interval=0)
 
 
 def evidence(rule="latency", **extra):

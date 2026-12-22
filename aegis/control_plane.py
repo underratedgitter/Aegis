@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any
@@ -47,6 +48,7 @@ from aegis.http_security import (
     internal_error_response,
     request_id,
 )
+from aegis.leadership import LeaderElection
 from aegis.logging_utils import QueryRedactingFilter, configure_logging, log_safe
 from aegis.models import (
     AlertmanagerWebhook,
@@ -96,6 +98,7 @@ from aegis.rbac import (
 from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
+from aegis.setup import SetupCatalogRequest, build_catalog_toml, loki_check, prometheus_check
 from aegis.storage import (
     CLOSED_STATUSES,
     DATABASE_ERRORS,
@@ -128,6 +131,23 @@ def _restore_notification_state() -> None:
             notifier.set_pause_windows(destination, windows)
 llm_breaker = CircuitBreaker("llm", LLM_BREAKER_FAILURES, LLM_BREAKER_COOLDOWN_SECONDS)
 agent = AgentInvestigator(settings, store, telemetry, llm_breaker=llm_breaker)
+
+
+def _recover_after_failover() -> None:
+    """Finish what a crashed replica left behind, without touching what live replicas are doing.
+
+    A single process recovers everything at startup. With replicas sharing the database, a new
+    leader only takes runs and verifications that are older than any can last.
+    """
+    grace = max(RECOVERY_GRACE_SECONDS, 10 * settings.remediation_timeout_seconds)
+    runs_before = (datetime.now(UTC) - timedelta(seconds=grace)).isoformat()
+    verifications_before = (
+        datetime.now(UTC) - timedelta(seconds=grace + settings.remediation_verify_seconds)
+    ).isoformat()
+    store.recover_interrupted_executions(stale_before=runs_before)
+    remediation.resume_verifications(stale_before=verifications_before)
+
+
 engine = SupervisedEngine(
     settings,
     store,
@@ -138,7 +158,11 @@ engine = SupervisedEngine(
         "llm": llm_breaker,
     },
     notifier=notifier,
+    # Replicas of one shared database elect a leader for the engine; one process needs no election.
+    election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
+    on_promoted=_recover_after_failover,
 )
+
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
 engine.agent = agent
 REGISTRY.register(ControlPlaneCollector(store, engine))
@@ -200,6 +224,8 @@ remediation = RemediationExecutor(
 
 _rate_limits: dict[str, list[float]] = {}
 _rate_limit_lock = threading.Lock()
+# A run or verification older than this is a crashed replica's, never a live one's.
+RECOVERY_GRACE_SECONDS = 300
 RATE_LIMIT_WINDOW = settings.rate_limit_window
 RATE_LIMIT_MAX_REQUESTS = settings.rate_limit_max
 RATE_LIMIT_MUTATION_MAX_REQUESTS = settings.rate_limit_mutation_max
@@ -501,8 +527,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     _warn_if_unauthenticated()
     _restore_notification_state()
     notifier.start()
-    store.recover_interrupted_executions()
-    remediation.resume_verifications()
+    if not store.shared:
+        store.recover_interrupted_executions()
+        remediation.resume_verifications()
     engine.start()
     try:
         yield
@@ -1425,6 +1452,25 @@ def catalog() -> dict[str, Any]:
         "services": [{"name": s.name, "fixable": bool(s.admin_url)} for s in current.services],
         "slo": {"name": slo.name, "target": settings.slo_target, "window": settings.slo_window} if slo else None,
     }
+
+
+@app.get("/api/setup/status", dependencies=READ)
+def setup_status() -> dict[str, Any]:
+    """What the guided setup shows: backend reachability, scrape jobs, catalog, key and destinations."""
+    destinations = notifier.status()["destinations"]
+    return {
+        "prometheus": prometheus_check(telemetry),
+        "loki": loki_check(telemetry),
+        "catalog": {"demo": not settings.catalog_path, "services": len(settings.catalog.services)},
+        "api_key_set": bool(API_KEY),
+        "notifications": [name for name, state in destinations.items() if state["configured"]],
+    }
+
+
+@app.post("/api/setup/catalog", dependencies=READ)
+def setup_catalog(request: SetupCatalogRequest) -> dict[str, Any]:
+    """A starter catalog for the chosen services, as text to save; the server writes nothing."""
+    return {"catalog": build_catalog_toml(request.services), "services": len(request.services)}
 
 
 @app.get("/api/metrics", dependencies=READ)

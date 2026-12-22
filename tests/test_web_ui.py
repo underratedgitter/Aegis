@@ -12,7 +12,7 @@ INDEX = (STATIC / "index.html").read_text()
 APP_JS = (STATIC / "app.js").read_text()
 CSS = (STATIC / "styles.css").read_text()
 
-VIEWS = ("overview", "incidents", "chaos", "telemetry", "runbooks", "audit", "settings")
+VIEWS = ("overview", "incidents", "chaos", "telemetry", "runbooks", "audit", "setup", "settings")
 
 
 class TestShell:
@@ -98,6 +98,23 @@ class TestEveryEndpointIsReachable:
                 if piece and piece not in APP_JS:
                     missing.append((route.path, piece))
         assert not missing
+
+
+class TestSetupView:
+    def test_the_wizard_has_its_four_steps_and_actions(self):
+        for element in ("setup-connect", "setup-form", "setup-catalog", "setup-notifications", "setup-checklist"):
+            assert f'id="{element}"' in INDEX, element
+        assert 'data-action="setup-copy"' in INDEX
+        assert "/api/setup/status" in APP_JS
+        assert "/api/setup/catalog" in APP_JS
+        assert "AEGIS_CATALOG_PATH" in APP_JS + INDEX
+
+    def test_the_test_notification_step_reuses_the_gated_action(self):
+        assert 'can("notifications")' in APP_JS
+        assert 'data-action="test-notification"' in APP_JS
+
+    def test_the_view_does_not_requery_the_backends_on_every_poll(self):
+        assert re.search(r"setup: \{load: \(\{poll\}\) =>", APP_JS)
 
 
 class TestSloAndIncidentMemory:

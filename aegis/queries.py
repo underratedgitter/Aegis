@@ -45,7 +45,6 @@ CHECKOUT_ERRORS_30M: Final = (
 
 # Checkout availability SLO defaults; Settings can override the target and windows.
 SLO_TARGET: Final = 0.995
-SLO_WINDOW: Final = "30m"
 # Fast burn: 6x the sustainable error rate over a short window, with a traffic floor
 # so one error on a nearly idle service cannot look like a budget emergency.
 SLO_BURN_WINDOW: Final = "2m"

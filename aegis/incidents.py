@@ -125,11 +125,14 @@ class IncidentEngine:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        self._resume_interrupted_investigations()
+        self._on_start()
         self._thread = threading.Thread(
             target=self._run, name="aegis-incident-engine", daemon=True
         )
         self._thread.start()
+
+    def _on_start(self) -> None:
+        self._resume_interrupted_investigations()
 
     @property
     def is_running(self) -> bool:
