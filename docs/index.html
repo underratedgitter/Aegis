@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aegis: incident response that asks before it acts</title>
+  <meta name="description" content="Aegis investigates incidents from your Prometheus and Loki signals and proposes a fix. A named person approves it. Runs entirely on your own infrastructure.">
+  <link rel="icon" href="images/aegis-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top wrap">
+    <a class="brand" href="#main"><img src="images/aegis-mark.svg" width="34" height="34" alt="">Aegis</a>
+    <nav aria-label="Main">
+      <a href="#security">Security</a>
+      <a href="#license">Licensing</a>
+      <a href="https://github.com/underratedgitter/Aegis/blob/main/docs/README.md">Docs</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap">
+      <div class="pitch">
+        <h1>It finds the cause. You approve the fix.</h1>
+        <p class="lead">Aegis watches your Prometheus and Loki signals, opens one incident per root cause, and investigates it with your own metrics, logs and runbooks. Then it stops and waits for a named person.</p>
+        <p class="actions">
+          <a class="button" href="https://github.com/underratedgitter/Aegis/issues/new?title=Commercial%20license">Ask about a license</a>
+          <a href="https://github.com/underratedgitter/Aegis#quickstart">Run the demo yourself</a>
+        </p>
+      </div>
+
+      <section class="incident" aria-labelledby="incident-title">
+        <p class="note">Example incident. Try approving it.</p>
+        <h2 id="incident-title">Checkout error rate is elevated</h2>
+        <ol id="timeline">
+          <li><time>14:02:10</time><span>Error rate held above 5% for two checks. Incident opened.</span></li>
+          <li><time>14:02:14</time><span>Checkout is healthy on its own. The inventory service it calls is failing, so both alerts become one incident.</span></li>
+          <li><time>14:02:21</time><span>Proposed fix: restart the inventory deployment. The evidence is attached.</span></li>
+        </ol>
+        <div id="gate" class="gate">
+          <p>Waiting for a person. Nothing has been changed.</p>
+          <button type="button" class="button" id="approve">Approve the fix</button>
+        </div>
+        <p id="outcome" class="outcome" role="status"></p>
+      </section>
+    </section>
+
+    <section class="proof">
+      <div class="wrap">
+        <h2>Every claim points at its evidence</h2>
+        <p>The investigation shows the metrics, log lines, runbooks and past incidents it relied on. If they do not support a safe action, Aegis says so and leaves the incident with your operator.</p>
+        <img src="images/incident.png" width="2160" height="1350" loading="lazy" alt="An incident in the Aegis control room, with the hypothesis, the cited evidence and a fix waiting for approval">
+      </div>
+    </section>
+
+    <section id="security" class="wrap questions">
+      <h2>What your security team will ask</h2>
+      <dl>
+        <div><dt>Where does our data go?</dt><dd>It stays with you. Aegis runs on your infrastructure and stores incidents in SQLite or your PostgreSQL. The license is checked offline, and nothing is reported to us.</dd></div>
+        <div><dt>Does it need an AI provider?</dt><dd>No. A deterministic investigator does the full workflow. You can add a local model through Ollama, or OpenAI. Recognised credentials, email addresses and IP addresses are redacted before anything is sent to a model.</dd></div>
+        <div><dt>What can it change?</dt><dd>Only actions you allow: clear a fault through a service's admin API, or restart, scale or roll back a Kubernetes Deployment you name. It has no shell. Kubernetes actions are off until you turn them on.</dd></div>
+        <div><dt>Who can approve?</dt><dd>People with the approver or admin role. Sign-in works with your OIDC provider, such as Okta, Entra ID or Keycloak. Every approval and execution is in the audit log.</dd></div>
+        <div><dt>What if a fix does not work?</dt><dd>Aegis reads the signal again after every fix. If it has not recovered, the incident is raised to critical and your team is notified.</dd></div>
+        <div><dt>What if our license lapses?</dt><dd>Detection, approvals and fixes keep working. You see a renewal notice, not an outage.</dd></div>
+      </dl>
+    </section>
+
+    <section class="wrap fits">
+      <h2>Fits the tools you already run</h2>
+      <dl>
+        <div><dt>Reads</dt><dd>Prometheus, Loki, Datadog metrics, AWS CloudWatch and Alertmanager alerts</dd></div>
+        <div><dt>Notifies</dt><dd>Slack, PagerDuty, Opsgenie, Microsoft Teams, email and signed webhooks</dd></div>
+        <div><dt>Deploys with</dt><dd>Docker Compose, Helm or Kustomize</dd></div>
+      </dl>
+    </section>
+
+    <section id="license" class="license">
+      <div class="wrap">
+        <h2>Licensing</h2>
+        <div class="terms">
+          <div>
+            <h3>Evaluate it</h3>
+            <p>Free outside production, with every feature. The source is on GitHub, so your team can read it before you talk to us.</p>
+            <p><a href="https://github.com/underratedgitter/Aegis#quickstart">Run the demo</a></p>
+          </div>
+          <div>
+            <h3>Run it in production</h3>
+            <p>A yearly license for your organization, paid by invoice. You receive a signed key and set it once. Tell us how many services you run and we will quote.</p>
+            <p><a class="button" href="https://github.com/underratedgitter/Aegis/issues/new?title=Commercial%20license">Ask about a license</a></p>
+            <p class="small">This opens a GitHub issue, which is public. Leave out anything confidential.</p>
+          </div>
+        </div>
+        <p class="status">Aegis is in beta and ready for pilots. It works beside your alerting, on-call and change-management tools and does not replace them.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <p>Source-available under the <a href="https://github.com/underratedgitter/Aegis/blob/main/LICENSE">Business Source License 1.1</a>. Report a vulnerability through the <a href="https://github.com/underratedgitter/Aegis/blob/main/SECURITY.md">security policy</a>.</p>
+  </footer>
+  <script src="site.js"></script>
+</body>
+</html>
