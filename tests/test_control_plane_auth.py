@@ -198,7 +198,10 @@ class TestWebUiSendsKey:
 
     def test_reads_and_downloads_send_the_key(self):
         # getJson attaches the key when the caller passes no options of its own.
-        assert "fetch(url, options ?? {headers: authHeaders()})" in self.APP_JS
+        assert (
+            "fetch(url, options ?? {headers: authHeaders(), signal: AbortSignal.timeout(READ_TIMEOUT_MS)})"
+            in self.APP_JS
+        )
         # Links to protected downloads are fetched with the key instead of navigated to.
         assert 'data-action="download"' in self.APP_JS
         assert "async function download(" in self.APP_JS

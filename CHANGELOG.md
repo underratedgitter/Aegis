@@ -193,6 +193,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The control room gives up on a read that gets no answer within 15 seconds and tries again. One
+  stalled request used to block every later refresh, including after switching views.
 - `AEGIS_SLO_WINDOW` changed only the label of the SLO card; it now changes the queried window too.
 - A Prometheus outage is logged once ("Prometheus unreachable, check PROMETHEUS_URL (...)") with a
   line when it recovers, instead of a warning per query and per rule every cycle.

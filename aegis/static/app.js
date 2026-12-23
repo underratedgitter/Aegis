@@ -2,6 +2,9 @@
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const POLL_MS = 5000;
+// Longer than the server's own worst case for a hung Prometheus and Loki (about 11 s), so
+// its "unreachable" answer still arrives.
+const READ_TIMEOUT_MS = 15000;
 const TIMELINE_LIMIT = 20;
 const EVIDENCE_LIMIT = 10;
 const INCIDENT_LIMIT = 200;
@@ -284,12 +287,18 @@ async function getJson(url, options) {
   const sentKey = getApiKey();
   let response;
   try {
-    response = await fetch(url, options ?? {headers: authHeaders()});
+    // Only reads are retried by the dashboard. A mutation may still be running.
+    response = await fetch(url, options ?? {headers: authHeaders(), signal: AbortSignal.timeout(READ_TIMEOUT_MS)});
   } catch {
     throw new ApiError("Cannot reach the control plane.", 0);
   }
   // A proxy error page or 5xx may not be JSON; keep the HTTP status as the message.
-  const payload = await response.json().catch(() => ({detail: `HTTP ${response.status}`}));
+  const payload = await response.json().catch((error) => {
+    if (response.ok && (error.name === "AbortError" || error.name === "TimeoutError")) {
+      throw new ApiError("Control plane response timed out.", 0);
+    }
+    return {detail: `HTTP ${response.status}`};
+  });
   if (response.status === 401) {
     // Drop a key the server rejects: polling with it would trip the failed-key lockout.
     // Only if it is still the stored one: a new key saved meanwhile must survive.
@@ -1026,7 +1035,7 @@ async function injectFault(event) {
 async function fetchReady() {
   let response;
   try {
-    response = await fetch("/readyz");
+    response = await fetch("/readyz", {signal: AbortSignal.timeout(READ_TIMEOUT_MS)});
   } catch {
     throw new ApiError("Cannot reach the control plane.", 0);
   }
@@ -1038,7 +1047,7 @@ async function fetchReady() {
 
 async function fetchLive() {
   try {
-    const response = await fetch("/healthz");
+    const response = await fetch("/healthz", {signal: AbortSignal.timeout(READ_TIMEOUT_MS)});
     return response.ok;
   } catch {
     return false;
@@ -1359,7 +1368,7 @@ async function loadAudit() {
   }
   const action = $("audit-action").value;
   const filter = action ? `&action=${encodeURIComponent(action)}` : "";
-  const audit = await getJson(`/api/audit?limit=${encodeURIComponent($("audit-limit").value)}${filter}`, {headers: authHeaders()});
+  const audit = await getJson(`/api/audit?limit=${encodeURIComponent($("audit-limit").value)}${filter}`);
   state.audit = audit;
   syncAuditActions(audit.entries);
   delete state.errors.audit;
