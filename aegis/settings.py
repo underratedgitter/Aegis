@@ -39,6 +39,9 @@ _KUBERNETES_NAME_PATTERN = re.compile(KUBERNETES_NAME)
 # the health checks and the services themselves use to reach each other.
 DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "control", "checkout", "inventory")
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# Where the OpenAI library sends requests when nothing else is configured.
+PUBLIC_OPENAI_URL = "https://api.openai.com/v1"
+_PRINTABLE_ASCII = re.compile(r"[!-~]+")
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _SMTP_HOST_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
 _EMAIL_PATTERN = re.compile(r"[^@\s<>,;\"]+@[^@\s<>,;\"]+")
@@ -65,6 +68,22 @@ def oidc_url_problem(value: str) -> str | None:
     if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
         return None
     return "must use https (http is only accepted for localhost)"
+
+
+def ai_address_problem(value: str) -> str | None:
+    """Why this cannot be the address of an AI gateway; never repeats the value, which may hold a password."""
+    if not _PRINTABLE_ASCII.fullmatch(value):
+        return "must be a URL without spaces, control characters or non-ASCII characters"
+    if problem := oidc_url_problem(value):
+        return problem
+    parts = urlsplit(value)
+    if "@" in parts.netloc:
+        return "must not contain a user name or password (the key belongs in OPENAI_API_KEY)"
+    if "?" in value or "#" in value:
+        return "must not contain a query or fragment"
+    if not _SMTP_HOST_PATTERN.fullmatch(parts.hostname or ""):
+        return "must have a plain host name such as ai-gateway.example.com"
+    return None
 
 
 def email_recipients(value: str) -> tuple[str, ...]:
@@ -276,6 +295,13 @@ class Settings:
 
     # LLM
     openai_model: str = _env("OPENAI_MODEL", "gpt-4.1-mini")
+    # An OpenAI-format gateway to use instead of the public service; empty is the public service.
+    # This is the variable the OpenAI library also reads by itself, so there is only one address
+    # and it is always the validated one. Kept out of repr(): a refused value may hold a password.
+    openai_base_url: str = _secret_env("OPENAI_BASE_URL")
+    # Certificate authorities (PEM) trusted for these requests, instead of the public ones. The file
+    # is read by the control plane only: the backup job shares these settings without the file.
+    openai_ca_file: str = _env("AEGIS_OPENAI_CA_FILE", "")
     # Which model answers the tool-calling investigation (aegis/ai_providers.py): "auto" uses
     # OpenAI only while OPENAI_API_KEY is set; "ollama" a local server and never anything
     # implicitly; "none" always the deterministic investigator.
@@ -420,6 +446,8 @@ class Settings:
                 problems.append(f"AEGIS_OLLAMA_URL {problem}")
             if not self.ollama_model.strip():
                 problems.append("AEGIS_OLLAMA_MODEL must name a model when AEGIS_AI_PROVIDER=ollama")
+        elif self.ai_provider != "none" and (problem := ai_address_problem(self.openai_address)):
+            problems.append(f"OPENAI_BASE_URL {problem}")
         if self.database_url and not self.database_url.startswith(POSTGRES_URL_SCHEMES):
             problems.append("AEGIS_DATABASE_URL must be a postgresql:// or postgres:// URL")
         if self.webhook_url:
@@ -571,6 +599,11 @@ class Settings:
             raise SettingsError(
                 "Invalid configuration:\n" + "\n".join(f"  - {item}" for item in problems)
             )
+
+    @property
+    def openai_address(self) -> str:
+        """Where OpenAI-format requests go: OPENAI_BASE_URL, or the public service when it is blank."""
+        return self.openai_base_url.strip() or PUBLIC_OPENAI_URL
 
     def _oidc_problems(self) -> list[str]:
         """Describe what is missing or unsafe once AEGIS_OIDC_ISSUER turns single sign-on on."""

@@ -156,7 +156,9 @@ def test_openai_client_has_a_bounded_timeout_and_retry_count(tmp_path, llm):
     result = agent.investigate("inc-1")
 
     assert result["mode"] == "llm_tool_calling"
+    assert llm.init_kwargs.pop("http_client").follow_redirects is False
     assert llm.init_kwargs == {
+        "base_url": "https://api.openai.com/v1",
         "timeout": agent_module.LLM_REQUEST_TIMEOUT_SECONDS,
         "max_retries": agent_module.LLM_MAX_RETRIES,
     }

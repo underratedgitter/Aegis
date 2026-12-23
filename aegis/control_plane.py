@@ -36,6 +36,7 @@ from starlette.concurrency import run_in_threadpool
 
 from aegis import __version__
 from aegis.agent import LLM_BREAKER_COOLDOWN_SECONDS, LLM_BREAKER_FAILURES, AgentInvestigator
+from aegis.ai_providers import ai_destination, check_ca_file
 from aegis.auth import AuthFailureLimiter, bearer_header, presented_token, token_matches
 from aegis.breaker import CircuitBreaker
 from aegis.database import open_store
@@ -320,6 +321,12 @@ def _log_license() -> None:
     logger.log(logging.WARNING if status.attention else logging.INFO, "License: %s", log_safe(status.message))
 
 
+def _log_ai_destination() -> None:
+    """Refuse to start with an unusable gateway certificate file, and say where AI requests go."""
+    check_ca_file(settings)
+    logger.info("%s", log_safe(ai_destination(settings).message))
+
+
 async def verify_api_key(request: Request) -> None:
     """
     Authenticate the caller and remember the principal for permission checks.
@@ -539,6 +546,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     _warn_if_unauthenticated()
     _restore_notification_state()
     _log_license()
+    _log_ai_destination()
     notifier.start()
     if not store.shared:
         store.recover_interrupted_executions()
@@ -1471,6 +1479,12 @@ def catalog() -> dict[str, Any]:
 def read_license_status() -> dict[str, Any]:
     """The license or trial of this installation (never the key). Nothing is enforced from it."""
     return asdict(_license_status())
+
+
+@app.get("/api/ai", dependencies=READ)
+def read_ai_destination() -> dict[str, Any]:
+    """Where AI requests go: the host name only, never the key or the full address."""
+    return asdict(ai_destination(settings))
 
 
 @app.get("/api/setup/status", dependencies=READ)
