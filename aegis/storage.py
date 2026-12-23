@@ -202,6 +202,13 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
           expires_at TEXT NOT NULL
         )""",
     ),
+    # 10: when this installation first ran, for the trial period.
+    (
+        """CREATE TABLE installation (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          trial_started_at TEXT NOT NULL
+        )""",
+    ),
 )
 
 
@@ -315,6 +322,21 @@ class Store:
         with self.lock:
             self.db.execute("DELETE FROM leader_lease WHERE name = ? AND holder = ?", (name, holder))
             self.db.commit()
+
+    def trial_started_at(self) -> str:
+        """When this installation first ran: recorded on the first call and never changed."""
+        query = "SELECT trial_started_at FROM installation WHERE id = 1"
+        with self.lock:
+            row = self.db.execute(query).fetchone()
+            if row is None:
+                # Replicas may start together: the first insert wins and everyone reads it back.
+                self.db.execute(
+                    "INSERT INTO installation(id,trial_started_at) VALUES(1,?) ON CONFLICT(id) DO NOTHING",
+                    (utc_now(),),
+                )
+                self.db.commit()
+                row = self.db.execute(query).fetchone()
+        return str(row["trial_started_at"])
 
     def lease_holder(self, name: str) -> str | None:
         """Who holds the lease now, or None when nobody does or it has lapsed."""

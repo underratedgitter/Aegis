@@ -107,7 +107,7 @@ def test_a_version_8_database_gains_the_leader_lease_and_keeps_its_rows(tmp_path
 
     store = Store(path)
     try:
-        assert version(path) == len(MIGRATIONS) == 9
+        assert version(path) == len(MIGRATIONS)
         assert store.acquire_lease("engine", "a", 30) is True
         assert store.find_active_by_root("service:a")["id"] == "inc-2"
     finally:

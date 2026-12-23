@@ -28,6 +28,7 @@ TABLES = (
     "notification_deliveries",
     "principals",
     "leader_lease",
+    "installation",
 )
 # Tables whose id PostgreSQL generates: after copying explicit ids the sequence must catch up.
 IDENTITY_TABLES = ("events", "remediation_executions", "audit_log", "notification_deliveries", "principals")

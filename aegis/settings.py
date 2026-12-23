@@ -271,6 +271,9 @@ class Settings:
     # Replicas on one PostgreSQL database: how long the engine leader's claim lasts without renewal.
     leader_lease_seconds: int = _env_int("AEGIS_LEADER_LEASE_SECONDS", 30)
 
+    # The license key for production use, checked offline (aegis/license.py); empty is the trial.
+    license_key: str = _secret_env("AEGIS_LICENSE_KEY")
+
     # LLM
     openai_model: str = _env("OPENAI_MODEL", "gpt-4.1-mini")
     # Which model answers the tool-calling investigation (aegis/ai_providers.py): "auto" uses

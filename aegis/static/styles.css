@@ -254,6 +254,8 @@ input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding
 /* ── Banner ────────────────────────────────────────────────────────────── */
 .banner { display:flex; align-items:flex-start; gap:10px; padding:11px 14px; margin-bottom:16px; border:1px solid #7a3340; border-left:3px solid var(--red); border-radius:10px; background:#2a1820; font-size:13px; }
 .banner .icon { margin-top:2px; color:var(--red); }
+.banner-warn { border-color:#6b552a; border-left-color:var(--amber); background:#2a2314; }
+.banner-warn .icon { color:var(--amber); }
 .banner[hidden] { display:none; }
 
 /* ── States ────────────────────────────────────────────────────────────── */

@@ -82,6 +82,7 @@ Other control-plane routes:
 - `POST /api/v1/alertmanager` (requires a key with the `ingest` permission, held by `responder` and above): Alertmanager webhook receiver; see [Alertmanager](#alertmanager) below.
 - `POST /api/incidents/batch/approve` (requires key): Batch-approve the incidents in `recommendation_pending` that can be approved one by one; those with no automated fix or a recommendation the allowlist refuses are skipped.
 - `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
+- `GET /api/license`: Whether this installation is on its trial, licensed or past either (`state`, `message`, `ends_at`, `days_left`, `customer`, `plan`, `license_id`); see [Licensing](licensing.md). It never returns the key.
 - `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
 - `GET /api/engine/status`: Engine heartbeat (last success, last error, consecutive failures, cycle counts, and `role`: `single`, or `leader`/`standby` when replicas share a PostgreSQL database) and the state of the Prometheus, Loki and LLM circuit breakers.
 - `GET /api/notifications/status`: Per-destination delivery counts, paused/active state, last success/failure times, the next scheduled quiet-window change (`pause_next_change`, with the earliest in `next_pause_change`), queue depth and worker state. It never returns endpoint URLs or credentials.

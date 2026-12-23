@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import mean
@@ -49,6 +50,7 @@ from aegis.http_security import (
     request_id,
 )
 from aegis.leadership import LeaderElection
+from aegis.license import LicenseStatus, license_status
 from aegis.logging_utils import QueryRedactingFilter, configure_logging, log_safe
 from aegis.models import (
     AlertmanagerWebhook,
@@ -308,6 +310,16 @@ def _warn_if_unauthenticated() -> None:
         )
 
 
+def _license_status() -> LicenseStatus:
+    return license_status(settings.license_key, store.trial_started_at(), datetime.now(UTC))
+
+
+def _log_license() -> None:
+    """Start the trial clock on the first run and say where this installation stands."""
+    status = _license_status()
+    logger.log(logging.WARNING if status.attention else logging.INFO, "License: %s", log_safe(status.message))
+
+
 async def verify_api_key(request: Request) -> None:
     """
     Authenticate the caller and remember the principal for permission checks.
@@ -526,6 +538,7 @@ PRINCIPALS = [
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     _warn_if_unauthenticated()
     _restore_notification_state()
+    _log_license()
     notifier.start()
     if not store.shared:
         store.recover_interrupted_executions()
@@ -1452,6 +1465,12 @@ def catalog() -> dict[str, Any]:
         "services": [{"name": s.name, "fixable": bool(s.admin_url)} for s in current.services],
         "slo": {"name": slo.name, "target": settings.slo_target, "window": settings.slo_window} if slo else None,
     }
+
+
+@app.get("/api/license", dependencies=READ)
+def read_license_status() -> dict[str, Any]:
+    """The license or trial of this installation (never the key). Nothing is enforced from it."""
+    return asdict(_license_status())
 
 
 @app.get("/api/setup/status", dependencies=READ)
