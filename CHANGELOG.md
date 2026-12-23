@@ -158,6 +158,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Incident memory also finds finished incidents with another root cause when their text is related
+  (BM25), after those with the same root cause. `similar_incidents` entries gained `signal`.
 - Anomaly scores use the median and MAD instead of the mean and standard deviation, so an outage in
   the recent history no longer hides the next anomaly. Catalog signals take an optional `season`
   (`day` or `week`) to be scored against the same time in past seasons.

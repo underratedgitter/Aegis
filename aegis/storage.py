@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from aegis.memory import rank
 from aegis.models import ExecutionState, Severity
 
 if TYPE_CHECKING:
@@ -72,6 +73,13 @@ BUSY_TIMEOUT_MS = 10_000
 DEFAULT_EVENT_LIMIT = 100
 # Recent detected/signal events inspected when deciding whether another one is due.
 SIGNAL_LOOKBACK = 200
+# Finished incidents with other root causes, newest first, that are searched for a related one.
+MEMORY_CANDIDATES = 500
+# Fields of a finished incident that say what it was, what was done about it and how that went.
+SUMMARY_FIELDS = (
+    "title", "signal", "hypothesis", "action", "target", "fault", "verification",
+    "resolution_note",
+)
 # Delivery history is for the Settings view, not an audit trail; keep it small.
 NOTIFICATION_HISTORY_LIMIT = 200
 
@@ -229,6 +237,13 @@ def _principal_row(row: Row | None) -> dict[str, Any] | None:
     principal = dict(row)
     principal["disabled"] = bool(principal["disabled"])
     return principal
+
+
+def _summary(memory: dict[str, Any]) -> str:
+    """An incident as a short text: signals, hypothesis, fix and outcome."""
+    # Without the kind in front ("service:"), which unrelated root causes share.
+    subject = memory["root_cause_key"].rpartition(":")[2]
+    return " ".join([subject, *(str(memory[field]) for field in SUMMARY_FIELDS if memory[field])])
 
 
 class Store:
@@ -515,7 +530,8 @@ class Store:
     def similar_incidents(
         self, root_cause_key: str, exclude_id: str, limit: int = 3
     ) -> list[dict[str, Any]]:
-        """Finished incidents with the same root cause, newest first.
+        """Finished incidents like the one named by `exclude_id`: those with the same root cause,
+        newest first, then those whose summary reads most like it.
 
         Only the fields that make a usable memory are returned: what the agent
         concluded, what was proposed, and whether that fix verified. The evidence
@@ -523,22 +539,37 @@ class Store:
         without loading its whole record.
         """
         limit = max(1, min(int(limit), 20))
+        finished = "id != ? AND status IN ('resolved', 'closed')"
         with self.lock:
-            value = self._json_value
-            rows = self.db.execute(
-                "SELECT id, title, severity, root_cause_key, first_seen, resolved_at, "
-                f"{value('investigation.hypothesis')} AS hypothesis, "
-                f"{value('investigation.confidence')} AS confidence, "
-                f"{value('recommendation.action')} AS action, "
-                f"{value('recommendation.target')} AS target, "
-                f"{value('recommendation.parameters.fault')} AS fault, "
-                f"{value('remediation.verification.state')} AS verification, "
-                f"{value('resolution.note')} AS resolution_note "
-                "FROM incidents WHERE root_cause_key = ? AND id != ? "
-                "AND status IN ('resolved', 'closed') "
-                "ORDER BY COALESCE(resolved_at, last_seen) DESC LIMIT ?",
-                (root_cause_key, exclude_id, limit),
-            ).fetchall()
+            found = self._memories(
+                f"root_cause_key = ? AND {finished}", (root_cause_key, exclude_id), limit
+            )
+            current = self._memories("id = ?", (exclude_id,), 1)
+            if len(found) == limit or not current:
+                return found
+            others = self._memories(
+                f"root_cause_key != ? AND {finished}", (root_cause_key, exclude_id), MEMORY_CANDIDATES
+            )
+        related = rank(_summary(current[0]), [_summary(other) for other in others])
+        return found + [others[index] for index in related[: limit - len(found)]]
+
+    def _memories(self, where: str, parameters: tuple[str, ...], limit: int) -> list[dict[str, Any]]:
+        """The newest incidents matching a condition, reduced to what makes a usable memory."""
+        value = self._json_value
+        rows = self.db.execute(
+            "SELECT id, title, severity, root_cause_key, first_seen, resolved_at, "
+            f"{value('latest_evidence.rule')} AS signal, "
+            f"{value('investigation.hypothesis')} AS hypothesis, "
+            f"{value('investigation.confidence')} AS confidence, "
+            f"{value('recommendation.action')} AS action, "
+            f"{value('recommendation.target')} AS target, "
+            f"{value('recommendation.parameters.fault')} AS fault, "
+            f"{value('remediation.verification.state')} AS verification, "
+            f"{value('resolution.note')} AS resolution_note "
+            f"FROM incidents WHERE {where} "
+            "ORDER BY COALESCE(resolved_at, last_seen) DESC LIMIT ?",
+            (*parameters, limit),
+        ).fetchall()
         return [dict(row) for row in rows]
 
     def upsert_incident(
