@@ -19,6 +19,7 @@ from aegis.errors import error_summary, redact_urls
 from aegis.external_sources import CloudWatchSource, DatadogSource
 from aegis.models import MetricSnapshot, SLOSnapshot, TelemetryStatus
 from aegis.selfmetrics import BACKEND_ERRORS
+from aegis.slo import at_window
 
 if TYPE_CHECKING:
     from aegis.settings import Settings
@@ -225,10 +226,10 @@ class Telemetry:
         slo = self.settings.catalog.slo
         if slo is None:
             return None
-        total = self.prometheus_query(slo.requests_query).get("value")
-        errors = self.prometheus_query(slo.errors_query).get("value")
         target = self.settings.slo_target
         window = self.settings.slo_window
+        total = self.prometheus_query(at_window(slo.requests_query, window)).get("value")
+        errors = self.prometheus_query(at_window(slo.errors_query, window)).get("value")
         if not total:
             return SLOSnapshot(
                 name=slo.name,

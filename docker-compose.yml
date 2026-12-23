@@ -237,10 +237,12 @@ services:
     image: prom/prometheus:v3.17.0
     command:
       - --config.file=/etc/prometheus/prometheus.yml
-      - --storage.tsdb.retention.time=2d
+      # Longer than the 3d window of the slowest SLO alert.
+      - --storage.tsdb.retention.time=4d
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/aegis-alerts.yml:/etc/prometheus/aegis-alerts.yml:ro
+      - ./observability/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       - prometheus-data:/prometheus
     ports:
       - "${AEGIS_BIND_ADDR:-127.0.0.1}:9091:9090"

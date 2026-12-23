@@ -705,7 +705,11 @@ class RemediationExecutor:
         return self._signals_clear(self._signal_readings(incident))
 
     def _signal_readings(self, incident: dict[str, Any]) -> list[dict[str, Any]]:
-        """Re-read every alert rule that fired for the incident."""
+        """Re-read every alert rule that fired for the incident.
+
+        Burn-rate alerts keep firing until their window has passed, long after a fix worked, so
+        the live signals of the same cause are read instead where there are any.
+        """
         assert self.telemetry is not None
         rules = {rule.name: rule for rule in self.catalog.rules()}
         data = incident["data"]
@@ -715,10 +719,16 @@ class RemediationExecutor:
             for entry in entries
             if isinstance(entry, dict) and entry.get("rule") in rules
         )
+        burn_alerts = self.catalog.burn_alerts
+        live = [name for name in names if name not in burn_alerts] or [
+            name
+            for name, rule in rules.items()
+            if name not in burn_alerts and rule.root_cause_key == incident["root_cause_key"]
+        ]
         readings: list[dict[str, Any]] = []
         # Per liveness signal: whether its service answers scrapes, read at most once.
         quiet: dict[str, bool] = {}
-        for name in names:
+        for name in (live if live and names else names):
             rule = rules[name]
             result = query_source(self.telemetry, rule.source, rule.query)
             value = result.get("value")

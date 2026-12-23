@@ -1,0 +1,89 @@
+# promtool test rules tests/slo_rules_promtool.yml
+# Checks the generated recording rules against synthetic checkout traffic.
+rule_files:
+  - ../observability/slo-rules.yml
+evaluation_interval: 1m
+tests:
+  # 10 requests a second for 5 hours, then half of them fail for 10 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'aegis_http_requests_total{service="checkout",route="/api/checkout",status="200"}'
+        values: '0+600x300 180300+300x10 183600+600x60'
+      - series: 'aegis_http_requests_total{service="checkout",route="/api/checkout",status="500"}'
+        values: '0+0x300 300+300x10 3300+0x60'
+    promql_expr_test:
+      - expr: aegis:slo_error_ratio:5m
+        eval_time: 200m
+        exp_samples:
+          - labels: 'aegis:slo_error_ratio:5m{slo="checkout availability"}'
+            value: 0
+      - expr: round(aegis:slo_error_ratio:5m, 0.01)
+        eval_time: 310m
+        exp_samples:
+          - labels: '{slo="checkout availability"}'
+            value: 0.5
+      - expr: aegis:slo_error_ratio:1h > bool 0.072
+        eval_time: 310m
+        exp_samples:
+          - labels: '{slo="checkout availability"}'
+            value: 1
+      # What the engine's slo_burn_1h signal reads: the lower burn rate of the two windows.
+      - expr: ((aegis:slo_error_ratio:1h <= aegis:slo_error_ratio:5m) or (aegis:slo_error_ratio:5m < aegis:slo_error_ratio:1h)) / 0.005 == bool aegis:slo_error_ratio:1h / 0.005
+        eval_time: 310m
+        exp_samples:
+          - labels: '{slo="checkout availability"}'
+            value: 1
+      # The short window clears soon after the errors stop; the long one still holds them.
+      - expr: round(aegis:slo_error_ratio:5m, 0.01)
+        eval_time: 320m
+        exp_samples:
+          - labels: '{slo="checkout availability"}'
+            value: 0
+      - expr: aegis:slo_error_ratio:1h > bool 0.072
+        eval_time: 320m
+        exp_samples:
+          - labels: '{slo="checkout availability"}'
+            value: 1
+      # Five hours of history are not three days.
+      - expr: aegis:slo_error_ratio:3d
+        eval_time: 320m
+        exp_samples:
+          - labels: 'aegis:slo_error_ratio:3d{slo="checkout availability"}'
+            value: 0
+  # An outage in the first minutes of a new Prometheus counts for no window longer than its history.
+  - interval: 1m
+    input_series:
+      - series: 'aegis_http_requests_total{service="checkout",route="/api/checkout",status="500"}'
+        values: '0+600x15'
+    promql_expr_test:
+      - expr: aegis:slo_error_ratio:1h
+        eval_time: 15m
+        exp_samples:
+          - labels: 'aegis:slo_error_ratio:1h{slo="checkout availability"}'
+            value: 0
+      - expr: round(aegis:slo_error_ratio:5m, 0.01)
+        eval_time: 15m
+        exp_samples:
+          - labels: '{slo="checkout availability"}'
+            value: 1
+  # A few errors on a nearly idle service, and no series at all, are not a budget emergency.
+  - interval: 1m
+    input_series:
+      - series: 'aegis_http_requests_total{service="checkout",route="/api/checkout",status="500"}'
+        values: '0+0x100 1+1x20'
+    promql_expr_test:
+      - expr: aegis:slo_error_ratio:1h < bool 0.072
+        eval_time: 120m
+        exp_samples:
+          - labels: '{slo="checkout availability"}'
+            value: 1
+  - interval: 1m
+    input_series:
+      - series: up{job="checkout"}
+        values: '1x10'
+    promql_expr_test:
+      - expr: aegis:slo_error_ratio:3d
+        eval_time: 10m
+        exp_samples:
+          - labels: 'aegis:slo_error_ratio:3d{slo="checkout availability"}'
+            value: 0
