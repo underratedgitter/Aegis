@@ -21,9 +21,9 @@ from aegis.queries import (
     CHECKOUT_CPU_BURN,
     CHECKOUT_DOWN,
     CHECKOUT_ERROR_RATE,
-    CHECKOUT_ERRORS_30M,
+    CHECKOUT_ERRORS,
     CHECKOUT_P95_LATENCY,
-    CHECKOUT_REQUESTS_30M,
+    CHECKOUT_REQUESTS,
     DEPENDENCY_ERROR_THRESHOLD,
     INVENTORY_DEPENDENCY_ERRORS,
     SLO_BURN_THRESHOLD,
@@ -32,6 +32,7 @@ from aegis.queries import (
     SNAPSHOT_QUERIES,
     build_slo_burn_rate,
 )
+from aegis.slo import BURN_ALERTS, WINDOW_TOKEN, BurnAlert, burn_rate_query
 
 NAME = r"^[a-z][a-z0-9_-]{0,62}$"
 # A Kubernetes DNS label: namespaces and Deployment names end up in an API path, so nothing else is allowed.
@@ -133,11 +134,44 @@ class CauseSpec(_Spec):
 
 
 class SLOSpec(_Spec):
-    """An availability SLO computed from request and error counts over the SLO window."""
+    """An availability SLO computed from request and error counts over the SLO window.
+
+    `$window` in the queries stands for the window. With a `service` and `cause` the SLO also
+    raises the burn-rate alerts of aegis/slo.py, filed under that cause.
+    """
 
     name: str = Field(min_length=1, max_length=100)
     requests_query: str = Field(min_length=1, max_length=4000)
     errors_query: str = Field(min_length=1, max_length=4000)
+    service: str | None = None
+    cause: str | None = None
+
+    @model_validator(mode="after")
+    def _alertable(self) -> SLOSpec:
+        if (self.service is None) != (self.cause is None):
+            raise ValueError("burn-rate alerts need both service and cause")
+        if self.service is not None:
+            for field in ("requests_query", "errors_query"):
+                if WINDOW_TOKEN not in getattr(self, field):
+                    raise ValueError(f"burn-rate alerts need {WINDOW_TOKEN} in {field}")
+        return self
+
+    def burn_signals(self, target: float) -> tuple[SignalSpec, ...]:
+        """The burn-rate alerts as signals reading the recorded ratios; none without a cause."""
+        if self.service is None or self.cause is None:
+            return ()
+        return tuple(
+            SignalSpec(
+                name=alert.name,
+                title=f"{self.name}: error budget burning over {alert.factor:g}x for {alert.long}",
+                severity=alert.severity,
+                query=burn_rate_query(self.name, alert, target),
+                threshold=alert.factor,
+                service=self.service,
+                cause=self.cause,
+            )
+            for alert in BURN_ALERTS
+        )
 
 
 class Catalog(_Spec):
@@ -253,6 +287,13 @@ class Catalog(_Spec):
         return self
 
     # ─── Lookups ───────────────────────────────────────────────────────────
+
+    @property
+    def burn_alerts(self) -> dict[str, BurnAlert]:
+        """Signal name -> the burn-rate alert behind it, for a catalog whose SLO raises them."""
+        if self.slo is None or self.slo.cause is None:
+            return {}
+        return {alert.name: alert for alert in BURN_ALERTS}
 
     def rules(self) -> tuple[AlertRule, ...]:
         """The alert rules, in catalog order."""
@@ -435,7 +476,7 @@ def _fault_problems(
     return []
 
 
-def load_catalog(path: str) -> Catalog:
+def load_catalog(path: str, slo_target: float = SLO_TARGET) -> Catalog:
     """Read and validate a TOML catalog; CatalogError explains everything wrong with it."""
     try:
         with open(path, "rb") as handle:
@@ -444,6 +485,12 @@ def load_catalog(path: str) -> Catalog:
         raise CatalogError(f"cannot read {path}: {exc.strerror or exc}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise CatalogError(f"{path} is not valid TOML: {exc}") from exc
+    try:
+        burn_signals = SLOSpec.model_validate(raw.get("slo")).burn_signals(slo_target)
+    except ValidationError:  # no SLO, or a broken one, which the whole catalog's check reports
+        burn_signals = ()
+    if isinstance(raw.get("signals"), list):
+        raw["signals"] += burn_signals
     try:
         return Catalog.model_validate(raw)
     except ValidationError as exc:
@@ -477,6 +524,13 @@ def demo_catalog(
 ) -> Catalog:
     """The checkout/inventory demo, as a catalog."""
     slo_burn = build_slo_burn_rate(slo_target, slo_burn_window)
+    slo = SLOSpec(
+        name="checkout availability",
+        requests_query=CHECKOUT_REQUESTS,
+        errors_query=CHECKOUT_ERRORS,
+        service="checkout",
+        cause="service:checkout",
+    )
     return Catalog(
         services=(
             ServiceSpec(
@@ -554,6 +608,7 @@ def demo_catalog(
                 service="checkout",
                 cause="service:checkout",
             ),
+            *slo.burn_signals(slo_target),
         ),
         causes=(
             CauseSpec(
@@ -594,16 +649,17 @@ def demo_catalog(
                     "it does not grant arbitrary command execution."
                 ),
                 next_checks=DEMO_NEXT_CHECKS,
-                absorbs=("checkout_error_rate", "checkout_slo_burn", "checkout_p95_latency"),
+                absorbs=(
+                    "checkout_error_rate",
+                    "checkout_slo_burn",
+                    "checkout_p95_latency",
+                    *(alert.name for alert in BURN_ALERTS),
+                ),
                 via="inventory_dependency_errors",
             ),
         ),
         metrics={**SNAPSHOT_QUERIES, "checkout_slo_burn_rate": slo_burn},
-        slo=SLOSpec(
-            name="checkout availability",
-            requests_query=CHECKOUT_REQUESTS_30M,
-            errors_query=CHECKOUT_ERRORS_30M,
-        ),
+        slo=slo,
     )
 
 

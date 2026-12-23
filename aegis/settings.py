@@ -798,9 +798,11 @@ class Settings:
         """Build the catalog; a broken catalog file is reported, never silently replaced."""
         if self.catalog_path:
             try:
-                catalog = load_catalog(self.catalog_path)
+                catalog = load_catalog(self.catalog_path, self.slo_target)
             except CatalogError as exc:
                 return [f"AEGIS_CATALOG_PATH {exc}"]
+            except TypeError:  # the SLO target is not a number, and its own check says so
+                return []
         else:
             try:
                 catalog = demo_catalog(

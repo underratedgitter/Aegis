@@ -10,6 +10,26 @@ from __future__ import annotations
 
 from typing import Final
 
+# Other modules import these; several are not used in this one.
+__all__ = [
+    "API_ROUTES",
+    "CHECKOUT_CPU_BURN",
+    "CHECKOUT_DOWN",
+    "CHECKOUT_ERRORS",
+    "CHECKOUT_ERROR_RATE",
+    "CHECKOUT_P95_LATENCY",
+    "CHECKOUT_REQUESTS",
+    "CHECKOUT_SLO_BURN_RATE",
+    "DEPENDENCY_ERROR_THRESHOLD",
+    "INVENTORY_DEPENDENCY_ERRORS",
+    "SLO_BURN_THRESHOLD",
+    "SLO_BURN_WINDOW",
+    "SLO_MIN_REQUEST_RATE",
+    "SLO_TARGET",
+    "SNAPSHOT_QUERIES",
+    "build_slo_burn_rate",
+]
+
 # Only API routes count: Prometheus scrapes /metrics and Docker probes /healthz every few
 # seconds, and those fast successes would dilute the error rate and pull p95 down.
 API_ROUTES: Final = 'route=~"/api/.*"'
@@ -35,12 +55,13 @@ CHECKOUT_DOWN: Final = '1 - min(up{job="checkout"})'
 
 CHECKOUT_CPU_BURN: Final = 'aegis_cpu_burn_active{service="checkout"}'
 
-CHECKOUT_REQUESTS_30M: Final = (
-    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES}}}[30m]))'
+# $window is filled in per use: the SLO card's window, and each burn-rate window (aegis/slo.py).
+CHECKOUT_REQUESTS: Final = (
+    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES}}}[$window]))'
 )
 
-CHECKOUT_ERRORS_30M: Final = (
-    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES},status=~"5.."}}[30m]))'
+CHECKOUT_ERRORS: Final = (
+    f'sum(increase(aegis_http_requests_total{{service="checkout",{API_ROUTES},status=~"5.."}}[$window]))'
 )
 
 # Checkout availability SLO defaults; Settings can override the target and windows.

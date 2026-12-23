@@ -86,7 +86,7 @@ That is a complete catalog. Signals, liveness checks, dependency correlation, ru
 
 ## What you get
 
-- **Detection that waits for proof.** Threshold alerts that must hold for several cycles, a rolling z-score per signal, and an SLO burn-rate alert (6x over 2 minutes by default) that opens an incident before the error rate itself looks alarming.
+- **Detection that waits for proof.** Threshold alerts that must hold for several cycles, a rolling z-score per signal, and an SLO burn-rate alert (6x over 2 minutes by default) that opens an incident before the error rate itself looks alarming. Multiwindow burn-rate alerts (14.4x over 1 h, 6x over 6 h, 1x over 3 d) catch the slow burns that short rule misses.
 - **An investigator that cites its sources.** Five read-only tools (current metrics, recent logs, runbooks, the incident timeline and past incidents), and every claim in an investigation points at the evidence behind it.
 - **Memory.** An investigation reads finished incidents with the same root cause and says what fixed them last time.
 - **Postmortems for free.** Every resolved incident downloads as a Markdown postmortem with its timeline, evidence, fix and verification.
