@@ -29,6 +29,13 @@ data:
   # control Service directly, and never use "*" unless only the proxy can reach it.
   # AEGIS_FORWARDED_ALLOW_IPS: 10.244.0.0/16
 
+  # Send AI requests to an OpenAI-format gateway instead of the public OpenAI service. For a
+  # private certificate, create the ConfigMap aegis-openai-ca with a ca.crt key as well, and
+  # uncomment its mount in control-plane.yaml. OPENAI_API_KEY stays in aegis-secrets
+  # (docs/operations.md, "Use a company AI gateway").
+  # OPENAI_BASE_URL: https://ai-gateway.example.com/v1
+  # AEGIS_OPENAI_CA_FILE: /etc/aegis/openai-ca/ca.crt
+
   AEGIS_POLL_SECONDS: "5"
   AEGIS_DETECTION_CYCLES: "2"
   AEGIS_RESOLUTION_CYCLES: "2"

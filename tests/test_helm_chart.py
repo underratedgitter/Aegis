@@ -311,6 +311,24 @@ class TestRendering:
         assert {"name": "catalog", "mountPath": "/etc/aegis/catalog", "readOnly": True} in pod["containers"][0]["volumeMounts"]
         assert {"name": "catalog", "configMap": {"name": "aegis-catalog"}} in pod["volumes"]
 
+    def test_an_ai_gateway_and_its_certificate_are_passed_to_the_control_plane(self):
+        documents = _template(
+            "--set", "openai.baseUrl=https://ai-gateway.example.com/v1", "--set", "openai.caConfigMap=corp-ca"
+        )
+        pod = _pod(_one(documents, "Deployment"))
+        config = _one(documents, "ConfigMap", "aegis-config")["data"]
+
+        assert config["OPENAI_BASE_URL"] == "https://ai-gateway.example.com/v1"
+        assert config["AEGIS_OPENAI_CA_FILE"] == "/etc/aegis/openai-ca/ca.crt"
+        assert {"name": "openai-ca", "mountPath": "/etc/aegis/openai-ca", "readOnly": True} in pod["containers"][0]["volumeMounts"]
+        assert {"name": "openai-ca", "configMap": {"name": "corp-ca"}} in pod["volumes"]
+
+    def test_no_ai_gateway_is_configured_by_default(self):
+        documents = _template()
+
+        assert not {"OPENAI_BASE_URL", "AEGIS_OPENAI_CA_FILE"} & set(_one(documents, "ConfigMap", "aegis-config")["data"])
+        assert "openai-ca" not in {volume["name"] for volume in _pod(_one(documents, "Deployment"))["volumes"]}
+
     def test_a_config_change_restarts_the_pod(self):
         def checksum(*arguments: str) -> str:
             deployment = _one(_template(*arguments), "Deployment")
