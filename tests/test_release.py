@@ -13,7 +13,6 @@ WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 CODEQL = yaml.safe_load((ROOT / ".github/workflows/codeql.yml").read_text())
 SMOKE = yaml.safe_load((ROOT / ".github/workflows/k8s-smoke.yml").read_text())
 HEALTH = yaml.safe_load((ROOT / ".github/workflows/weekly-health.yml").read_text())
-DEPENDABOT = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
 
 
 def _steps(job: str | None = None) -> list[dict]:
@@ -108,8 +107,7 @@ def test_the_changelog_is_checked_before_the_image_is_pushed():
 
 def test_actions_are_pinned_to_commits_except_the_ones_named_in_the_note():
     sha = re.compile(r"^[\w./-]+@[0-9a-f]{40}$")
-    # No commit for these could be resolved offline; the workflow says so and Dependabot's
-    # github-actions updates keep them current until they are pinned.
+    # No commit for these could be resolved offline; the workflow says so.
     unresolved = {
         "actions/setup-python",
         "docker/setup-qemu-action",
@@ -195,17 +193,6 @@ def test_release_notes_come_from_the_changelog():
 
     assert "CHANGELOG.md" in commands
     assert "--notes-file release-notes.md" in commands
-
-
-def test_dependabot_keeps_every_ecosystem_current():
-    assert DEPENDABOT["version"] == 2
-    assert {update["package-ecosystem"] for update in DEPENDABOT["updates"]} == {
-        "pip",
-        "docker",
-        "docker-compose",
-        "github-actions",
-    }
-    assert all(update["schedule"]["interval"] == "weekly" for update in DEPENDABOT["updates"])
 
 
 def test_the_kind_smoke_test_applies_every_release_manifest():

@@ -60,8 +60,7 @@ administrators too. The live rule in **Settings → Branches** is:
   tags, so a published version cannot be moved; tag only commits already on
   `main`.
 
-Do not require `Release` or `Dependabot Updates`: they run on tags and on
-Dependabot's own schedule, not on pull requests. The required checks are the
+Do not require `Release`: it runs on tags, not on pull requests. The required checks are the
 ones a pull request can actually produce; `apply on kind` catches manifest
 changes that cannot schedule or become ready.
 
@@ -85,7 +84,7 @@ changes that cannot schedule or become ready.
   and the existing stack. Test-only dependencies go in the `dev` extra.
 - **Keep the lock current.** The image installs `requirements.lock` with
   `pip --require-hashes`. After changing `dependencies` or `build-system` in
-  `pyproject.toml` (a Dependabot bump included), run `make lock` (needs
+  `pyproject.toml`, run `make lock` (needs
   [uv](https://docs.astral.sh/uv/)) and commit the result; CI fails while the
   lock is stale. `make lock UV_FLAGS=--upgrade` refreshes every pin.
 - **Never log secrets or payloads.** Incident summaries only, as in

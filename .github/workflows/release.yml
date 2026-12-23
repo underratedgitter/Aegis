@@ -14,7 +14,7 @@ permissions: {}
 # Actions are pinned to a commit SHA (the comment names the release) where one was known
 # offline. actions/setup-python, docker/setup-qemu-action and docker/metadata-action
 # are still on version tags: pin to a commit SHA before the next
-# release (Dependabot's github-actions updates keep SHA pins current once they are in).
+# release. Action pins are updated by hand.
 
 jobs:
   verify:
