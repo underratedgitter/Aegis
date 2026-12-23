@@ -10,6 +10,26 @@ from __future__ import annotations
 
 from typing import Final
 
+# Other modules import these; several are not used in this one.
+__all__ = [
+    "API_ROUTES",
+    "CHECKOUT_CPU_BURN",
+    "CHECKOUT_DOWN",
+    "CHECKOUT_ERRORS",
+    "CHECKOUT_ERROR_RATE",
+    "CHECKOUT_P95_LATENCY",
+    "CHECKOUT_REQUESTS",
+    "CHECKOUT_SLO_BURN_RATE",
+    "DEPENDENCY_ERROR_THRESHOLD",
+    "INVENTORY_DEPENDENCY_ERRORS",
+    "SLO_BURN_THRESHOLD",
+    "SLO_BURN_WINDOW",
+    "SLO_MIN_REQUEST_RATE",
+    "SLO_TARGET",
+    "SNAPSHOT_QUERIES",
+    "build_slo_burn_rate",
+]
+
 # Only API routes count: Prometheus scrapes /metrics and Docker probes /healthz every few
 # seconds, and those fast successes would dilute the error rate and pull p95 down.
 API_ROUTES: Final = 'route=~"/api/.*"'
