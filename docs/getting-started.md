@@ -86,6 +86,8 @@ OPENAI_MODEL=gpt-4.1-mini
 
 The key is only used by the control-plane investigator. The agent still has the same narrow read tools and the same remediation approval gate.
 
+If your company allows AI calls only through its own gateway, set `OPENAI_BASE_URL` as well: see [Use a company AI gateway](operations.md#use-a-company-ai-gateway).
+
 To keep prompts on your own host, point the investigator at a local [Ollama](https://ollama.com) server instead. Ollama is never used unless you ask for it, and the model must support tool calling:
 
 ```dotenv
