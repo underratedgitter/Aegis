@@ -227,6 +227,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   write to the database (about 3 ms for a cached poll). The migration builds the indexes
   at first start, which takes a moment on a large database.
 
+### Removed
+
+- Dependabot configuration. Dependencies are now updated by hand.
+
 ## [2.3.0] - 2026-12-08
 
 ### Added
