@@ -2,7 +2,9 @@
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 const POLL_MS = 5000;
-const READ_TIMEOUT_MS = 10000;
+// Longer than the server's own worst case for a hung Prometheus and Loki (about 11 s), so
+// its "unreachable" answer still arrives.
+const READ_TIMEOUT_MS = 15000;
 const TIMELINE_LIMIT = 20;
 const EVIDENCE_LIMIT = 10;
 const INCIDENT_LIMIT = 200;

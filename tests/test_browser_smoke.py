@@ -555,7 +555,7 @@ def test_stalled_overview_does_not_block_the_next_view(tmp_path):
                 with page.expect_request("**/api/overview") as overview:
                     page.goto(f"{base_url}/#/overview", wait_until="domcontentloaded")
                 assert overview.value.headers["authorization"] == "Bearer browser-admin-key"
-                with page.expect_response("**/api/incidents?limit=*", timeout=15_000):
+                with page.expect_response("**/api/incidents?limit=*", timeout=25_000):
                     page.locator('a[data-route="incidents"]').click()
             finally:
                 browser.close()
