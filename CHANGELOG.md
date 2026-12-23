@@ -158,6 +158,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Anomaly scores use the median and MAD instead of the mean and standard deviation, so an outage in
+  the recent history no longer hides the next anomaly. Catalog signals take an optional `season`
+  (`day` or `week`) to be scored against the same time in past seasons.
 
 - The engine reads a cycle's signals in parallel (at most 8 at a time, evaluated in catalog
   order so results are unchanged) and runs investigations on a pool of 4 threads instead of

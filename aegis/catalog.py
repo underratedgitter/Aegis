@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aegis.models import BLIND_ROOT, AlertRule, Severity, Source
+from aegis.models import BLIND_ROOT, AlertRule, Season, Severity, Source
 from aegis.queries import (
     CHECKOUT_CPU_BURN,
     CHECKOUT_DOWN,
@@ -92,6 +92,9 @@ class SignalSpec(_Spec):
     query: str = Field(min_length=1, max_length=4000)
     threshold: float
     direction: Literal["gt", "lt"] = "gt"
+    # Set for a signal with a daily or weekly pattern: its anomaly score then compares a reading
+    # with the same time in past seasons.
+    season: Season | None = None
     # The service whose telemetry this is, and the cause it points to.
     service: str
     cause: str
@@ -109,6 +112,7 @@ class SignalSpec(_Spec):
             root_cause_key=self.cause,
             direction=self.direction,
             source=self.source,
+            season=self.season,
         )
 
 
