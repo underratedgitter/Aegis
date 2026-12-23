@@ -262,10 +262,16 @@ def test_the_weekly_health_report_summarizes_ci_and_releases():
 def test_codeql_scans_python_and_can_upload_results():
     triggers = CODEQL.get("on", CODEQL.get(True))
     steps = [step for job in CODEQL["jobs"].values() for step in job["steps"]]
-    init = next(step for step in steps if step.get("uses") == "github/codeql-action/init@v4")
+    # Found by action name, and only when pinned to a full commit SHA rather than a movable tag.
+    pinned = {
+        match[1]: step
+        for step in steps
+        if (match := re.fullmatch(r"github/codeql-action/([\w-]+)@[0-9a-f]{40}", step.get("uses", "")))
+    }
+    init = pinned["init"]
 
     assert {"push", "pull_request", "schedule"} <= set(triggers)
     assert CODEQL["permissions"]["security-events"] == "write"
     assert init["with"]["languages"] == "python"
     assert init["with"]["queries"] == "security-and-quality"
-    assert any(step.get("uses") == "github/codeql-action/analyze@v4" for step in steps)
+    assert "analyze" in pinned

@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Multiwindow, multi-burn-rate SLO alerts (`slo_burn_1h`, `slo_burn_6h`, `slo_burn_3d`), from
+  Prometheus recording rules generated from the catalog's SLO (`make slo-rules`,
+  `python -m aegis.slo_main`). They skip `AEGIS_DETECTION_CYCLES`. A custom catalog opts in with
+  `service` and `cause` under `[slo]`. Compose Prometheus now keeps 4 days of data, not 2.
 - A Setup page in the control room: checks the configured Prometheus and Loki, lists the scrape jobs
   Prometheus reports, generates a starter service catalog from the services and thresholds you pick,
   and sends a test notification (`GET /api/setup/status`, `POST /api/setup/catalog`). Read-only: it
@@ -156,6 +160,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Incident memory also finds finished incidents with another root cause when their text is related
   (BM25), after those with the same root cause. `similar_incidents` entries gained `signal`.
+- Anomaly scores use the median and MAD instead of the mean and standard deviation, so an outage in
+  the recent history no longer hides the next anomaly. Catalog signals take an optional `season`
+  (`day` or `week`) to be scored against the same time in past seasons.
 
 - The engine reads a cycle's signals in parallel (at most 8 at a time, evaluated in catalog
   order so results are unchanged) and runs investigations on a pool of 4 threads instead of
@@ -186,6 +193,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `AEGIS_SLO_WINDOW` changed only the label of the SLO card; it now changes the queried window too.
 - A Prometheus outage is logged once ("Prometheus unreachable, check PROMETHEUS_URL (...)") with a
   line when it recovers, instead of a warning per query and per rule every cycle.
 - A crashed investigation's timeline entry shows the error class (and Aegis's own messages)

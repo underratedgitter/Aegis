@@ -268,9 +268,12 @@ The incident engine evaluates these in-process with the queries in `aegis/querie
 |------|-----------|----------|
 | `checkout_error_rate` | Checkout 5xx share of API requests > 15% (2 m rate) | high |
 | `checkout_slo_burn` | Checkout error-budget burn rate > 6x by default (2 m rate, 99.5% SLO; target, window, and threshold configurable) | high |
+| `slo_burn_1h` | Error budget burning over 14.4x in both the last 1 h and 5 m | high |
+| `slo_burn_6h` | Error budget burning over 6x in both the last 6 h and 30 m | high |
+| `slo_burn_3d` | Error budget burning over 1x in both the last 3 d and 6 h | medium |
 | `checkout_p95_latency` | Checkout p95 API latency > 0.75 s | medium |
 | `inventory_dependency_errors` | Checkout's inventory dependency errors > 0.05/s | high |
 | `checkout_cpu_burn` | Synthetic CPU stress active on checkout | medium |
 | `checkout_down` | A checkout target fails its Prometheus scrape | high |
 
-A rule must breach for `AEGIS_DETECTION_CYCLES` consecutive cycles before an incident opens. A signal that stays unreadable for `AEGIS_BLIND_SECONDS` opens one `telemetry:blind` incident.
+A rule must breach for `AEGIS_DETECTION_CYCLES` consecutive cycles before an incident opens. The `slo_burn_*` rules open one on the first breach: their long and short windows already filter blips. They read the error ratios that Prometheus records from `observability/slo-rules.yml`, which `make slo-rules` generates from the catalog's SLO. A window counts only once Prometheus holds 75% of it, so on a fresh demo these rules stay quiet. A signal that stays unreadable for `AEGIS_BLIND_SECONDS` opens one `telemetry:blind` incident.
