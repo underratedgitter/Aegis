@@ -40,6 +40,7 @@ def populate(path):
     store.set_notification_paused("slack", True)
     store.set_notification_windows("webhook", "22:00-07:00")
     store.record_notification_delivery("slack", "detected", "sent", "inc-1")
+    store.trial_started_at()
     expected = snapshot(store)
     store.close()
     return expected

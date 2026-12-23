@@ -9,6 +9,7 @@ The project overview, architecture and license are in the [main README](../READM
 - [Configuration](configuration.md): every environment variable the control plane reads, plus HTTP hardening and startup checks.
 - [API reference](api.md): useful control-plane and demo-service API calls, with their routes and rate limits.
 - [Operations and deployment](operations.md): containers, shutdown, engine supervision, backups, reliability behavior, releases and Kubernetes deployment.
+- [Licensing](licensing.md): the trial, installing a license key, what happens when it ends, and how the vendor issues keys.
 - [Release checklist](releasing.md): the version bump, pull request, tag and post-release verification used to cut a release.
 - [Remediation](remediation.md): the layered safety checks around executing a fix and the design decisions behind them.
 - [Proposed additional use grant](proposed-additional-use-grant.md): a draft grant of free production use for small teams, for the licensor to review. Not in force.

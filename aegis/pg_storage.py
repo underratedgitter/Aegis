@@ -152,6 +152,13 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
           expires_at TEXT NOT NULL
         )""",
     ),
+    # 10: when this installation first ran, for the trial period.
+    (
+        """CREATE TABLE installation (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          trial_started_at TEXT NOT NULL
+        )""",
+    ),
 )
 
 _PLACEHOLDER = re.compile(r"\?")

@@ -18,7 +18,7 @@ fullnameOverride: ""
 # Secrets are never created by this chart: create them first (docs/operations.md, "Deploy on
 # Kubernetes") and name them here. Nothing secret belongs in values.yaml.
 secrets:
-  # Holds AEGIS_API_KEY (and optionally OPENAI_API_KEY, AEGIS_WEBHOOK_SECRET,
+  # Holds AEGIS_API_KEY (and optionally AEGIS_LICENSE_KEY, OPENAI_API_KEY, AEGIS_WEBHOOK_SECRET,
   # AEGIS_OIDC_CLIENT_SECRET, ...). Only the control plane reads it.
   existingSecret: aegis-secrets
   # Holds AEGIS_SERVICE_KEY, the credential sent to services' admin APIs. It must differ from

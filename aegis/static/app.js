@@ -64,6 +64,7 @@ const state = {
   principals: null,
   session: null,
   live: false,
+  license: null,
   audit: null,
   runbooks: null,
   detail: {id: null, incident: null},
@@ -593,6 +594,36 @@ function applyCatalog() {
   setText("kpi-services-sub", names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", "));
   syncLogServices(names.map((service) => ({service})));
   if (state.route.name === "chaos") renderChaos();
+}
+
+// ── License ────────────────────────────────────────────────────────────────────
+const LICENSE_LABELS = {
+  trial: "trial",
+  trial_expired: "trial ended",
+  licensed: "licensed",
+  expired: "expired",
+  invalid: "key not accepted",
+};
+
+async function loadLicense() {
+  try {
+    state.license = await getJson("/api/license");
+  } catch {
+    return;
+  }
+  renderLicenseBanner();
+}
+
+function renderLicenseBanner() {
+  const {attention, message} = state.license;
+  setText("license-banner-text", message);
+  if ($("license-banner").hidden === attention) $("license-banner").hidden = !attention;
+}
+
+function licenseHtml(license) {
+  const details = [license.plan && `Plan: ${license.plan}`, license.license_id && `License ID: ${license.license_id}`].filter(Boolean);
+  return `<ul class="health-list">${healthRow(license.customer ?? "This installation", license.attention ? "warn" : true, license.message, LICENSE_LABELS[license.state] ?? license.state)}</ul>
+    ${details.map((line) => `<p class="muted">${esc(line)}</p>`).join("")}`;
 }
 
 async function loadOverview() {
@@ -1587,6 +1618,7 @@ function renderSettings() {
   setHtml("set-principals", mayManagePrincipals
     ? principalsHtml(state.principals)
     : `<p class="muted">Your role cannot manage principals. Ask an admin.</p>`);
+  setHtml("set-license", state.license ? licenseHtml(state.license) : pendingHtml("settings", 1));
   if (!state.ready) {
     setHtml("set-health", pendingHtml("settings", 4));
     return;
@@ -1874,7 +1906,7 @@ function refresh({poll = false} = {}) {
   const name = state.route.name;
   inFlight = (async () => {
     try {
-      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog(), loadSession()]);
+      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog(), loadSession(), loadLicense()]);
       setConnection(true);
     } catch (error) {
       state.errors[name] = error;

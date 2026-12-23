@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- License keys: `AEGIS_LICENSE_KEY` holds a signed key that is checked offline, and an installation
+  without one shows a 30-day trial counted from its first start on this release. Settings and
+  `GET /api/license` show the state, and a banner appears near the end and after it. Nothing is
+  switched off when a trial or license ends. See `docs/licensing.md`.
 - Multiwindow, multi-burn-rate SLO alerts (`slo_burn_1h`, `slo_burn_6h`, `slo_burn_3d`), from
   Prometheus recording rules generated from the catalog's SLO (`make slo-rules`,
   `python -m aegis.slo_main`). They skip `AEGIS_DETECTION_CYCLES`. A custom catalog opts in with
