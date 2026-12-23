@@ -61,10 +61,6 @@ INCIDENT_MEMORY_LIMIT = 3
 # Log lines a local investigation reads from the incident's services.
 INCIDENT_LOG_LINES = 12
 
-# Statuses in which a finished investigation may (re)propose a recommendation.
-# Later statuses keep their status: the approved proposal is stored separately.
-_REVIEWABLE_STATUSES = frozenset({"open", "investigating", "recommendation_pending"})
-
 
 def _clip(text: str, limit: int) -> str:
     """Truncate text to a character budget, saying how much was cut."""
@@ -135,19 +131,9 @@ class AgentInvestigator:
             result = self._local_investigation(incident)
             result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
 
-        # Merge under the store lock: the snapshot read above is stale by now, and
-        # writing it back would drop evidence appended while the investigation ran.
-        data = {"investigation": result, "recommendation": result["recommendation"]}
-        updated = self.store.merge_incident(
-            incident_id,
-            data,
-            # With nothing to approve the incident goes back to open for an operator.
-            status="recommendation_pending" if result["recommendation"] else "open",
-            only_if_status=_REVIEWABLE_STATUSES,
-        )
-        if updated is None:
-            # Approved, executing or resolved while we worked: keep the status.
-            self.store.merge_incident(incident_id, data)
+        # The snapshot read above is stale by now: evidence may have been appended, or the
+        # incident approved, executed or resolved, while the investigation ran.
+        self.store.record_investigation(incident_id, result)
         self.store.add_event(
             incident_id,
             "agent_completed",

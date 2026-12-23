@@ -11,15 +11,16 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from aegis.memory import rank
-from aegis.models import ExecutionState, Severity
+from aegis.models import ExecutionState, Severity, recommendation_revision
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator, Sequence
 
 try:
     import psycopg
@@ -213,6 +214,8 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
 
 
 CLOSED_STATUSES = ("resolved", "closed")
+# Nothing is approved yet, so a finished investigation decides the status.
+_REVIEWABLE_STATUSES = frozenset({"open", "investigating", "recommendation_pending"})
 # Open work first, finished incidents last, newest first within a status.
 _STATUS_ORDER = (
     "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'investigating' THEN 1 "
@@ -220,16 +223,50 @@ _STATUS_ORDER = (
     "ELSE 4 END, last_seen DESC"
 )
 # What an incident list row needs from the stored data: the remediation's verification
-# state and the runbooks the investigation cited. The evidence history stays in the row.
+# state, the runbooks the investigation cited and the recommendation to review. The evidence
+# history stays in the row.
 _SUMMARY_COLUMNS = (
     "id, title, severity, status, root_cause_key, first_seen, last_seen, resolved_at, "
     "json_extract(data_json, '$.remediation.verification.state') AS verification_state, "
+    "json_extract(data_json, '$.recommendation') AS recommendation, "
     "(SELECT json_group_array(DISTINCT json_extract(e.value, '$.label')) "
     "FROM json_each(incidents.data_json, '$.investigation.evidence') AS e "
     "WHERE json_extract(e.value, '$.source') = 'runbook') AS runbooks"
 )
 
 SEVERITY_RANK = {severity.value: rank for rank, severity in enumerate(Severity)}
+
+
+@dataclass(frozen=True)
+class _Change:
+    """What to write to an incident: top-level data keys to set, its status, timeline events."""
+
+    data: dict[str, Any]
+    status: str | None = None
+    resolved_at: str | None = None
+    events: tuple[tuple[str, str, dict[str, Any]], ...] = ()
+
+
+def _withdrawal(incident: dict[str, Any], recommendation: dict[str, Any] | None) -> _Change | None:
+    """Take back an approval when `recommendation` is not the action that was approved.
+
+    None when the approval still stands. The approval itself is never edited: it is removed from
+    the incident and kept whole in the timeline.
+    """
+    approval = incident["data"].get("approval") or {}
+    approved = recommendation_revision(approval.get("recommendation"))
+    if approved is None or approved == recommendation_revision(recommendation):
+        return None
+    return _Change(
+        {"approval": None},
+        status="recommendation_pending" if recommendation else "open",
+        events=((
+            "approval_withdrawn",
+            f"Approval from {approval.get('approver')} withdrawn: the investigation now proposes "
+            + ("a different action, which needs its own approval" if recommendation else "no automated fix"),
+            {"approval": approval, "recommendation": recommendation},
+        ),),
+    )
 
 
 def utc_now() -> str:
@@ -259,6 +296,8 @@ class Store:
     # The few places where the SQL differs between backends; PostgresStore overrides them.
     _investigated_count_sql = _INVESTIGATED_COUNT_SQL
     _summary_columns = _SUMMARY_COLUMNS
+    # Appended to the read of a read-modify-write. The store lock is enough for one process.
+    _row_lock = ""
     _principal_name_order = "name COLLATE NOCASE"
     # Whether several processes use one database, so leader election and cross-process locks apply.
     shared = False
@@ -488,6 +527,7 @@ class Store:
         result = dict(row)
         state = result.pop("verification_state")
         labels = json.loads(result.pop("runbooks") or "[]")
+        recommendation = json.loads(result.pop("recommendation") or "null")
         data: dict[str, Any] = {}
         if state is not None:
             data["remediation"] = {"verification": {"state": state}}
@@ -495,6 +535,9 @@ class Store:
             data["investigation"] = {
                 "evidence": [{"source": "runbook", "label": label} for label in labels]
             }
+        if result["status"] == "recommendation_pending" and recommendation:
+            data["recommendation"] = recommendation
+            result["recommendation_revision"] = recommendation_revision(recommendation)
         result["data"] = data
         return result
 
@@ -706,6 +749,8 @@ class Store:
         status: str | None = None,
         resolved_at: str | None = None,
         only_if_status: Collection[str] | None = None,
+        only_if: Callable[[dict[str, Any]], bool] | None = None,
+        event: tuple[str, str, dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically merge top-level keys into an incident's data and optionally set its status.
 
@@ -719,31 +764,92 @@ class Store:
             resolved_at: New resolution timestamp, if it should change.
             only_if_status: Apply the change only when the incident currently has
                 one of these statuses.
+            only_if: Apply the change only when this accepts the incident as stored
+                now. It runs under the lock and must not call the store.
+            event: A timeline event (kind, message, data) saved together with the change.
 
         Returns:
-            The updated incident, or None if it is missing or its status is not allowed.
+            The updated incident, or None if it is missing or a condition refused the change.
         """
-        with self.lock, self._exclusive("incidents"):
-            row = self.db.execute(
-                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-            ).fetchone()
-            current = self._row(row)
-            if current is None:
-                return None
+
+        def decide(current: dict[str, Any]) -> _Change | None:
             if only_if_status is not None and current["status"] not in only_if_status:
                 return None
-            merged = {**current["data"], **(data or {})}
-            updates: dict[str, Any] = {"data_json": json.dumps(merged)}
-            if status is not None:
-                updates["status"] = status
-            if resolved_at is not None:
-                updates["resolved_at"] = resolved_at
+            if only_if is not None and not only_if(current):
+                return None
+            return _Change(data or {}, status, resolved_at, (event,) if event else ())
+
+        return self._change_incident(incident_id, decide)
+
+    def record_investigation(self, incident_id: str, investigation: dict[str, Any]) -> None:
+        """Store a finished investigation and its recommendation against the current status.
+
+        Before an approval the recommendation decides the status: pending review, or open when
+        there is nothing to approve. An approval stands only while the investigation proposes the
+        approved action; otherwise it is withdrawn. Executing and finished incidents keep their
+        status, see `release_execution`.
+        """
+        recommendation = investigation["recommendation"]
+        data = {"investigation": investigation, "recommendation": recommendation}
+
+        def decide(current: dict[str, Any]) -> _Change:
+            if current["status"] in _REVIEWABLE_STATUSES:
+                return _Change(data, status="recommendation_pending" if recommendation else "open")
+            withdrawal = _withdrawal(current, recommendation) if current["status"] == "approved" else None
+            if withdrawal is None:
+                return _Change(data)
+            return replace(withdrawal, data={**data, **withdrawal.data})
+
+        self._change_incident(incident_id, decide)
+
+    def release_execution(
+        self, incident_id: str, event: tuple[str, str, dict[str, Any]] | None = None
+    ) -> None:
+        """Give back an "executing" incident whose action did not complete, so it can be retried.
+
+        It returns to approved, unless an investigation that finished meanwhile proposes another
+        action: then the approval is withdrawn.
+        """
+
+        def decide(current: dict[str, Any]) -> _Change | None:
+            if current["status"] != "executing":
+                return None
+            data = current["data"]
+            withdrawal = _withdrawal(current, data["recommendation"]) if "recommendation" in data else None
+            change = withdrawal or _Change({}, status="approved")
+            return replace(change, events=((event,) if event else ()) + change.events)
+
+        self._change_incident(incident_id, decide)
+
+    def _change_incident(
+        self, incident_id: str, decide: Callable[[dict[str, Any]], _Change | None]
+    ) -> dict[str, Any] | None:
+        """Read an incident, let `decide` choose the change, and write it, all under the lock.
+
+        Returns:
+            The updated incident, or None if it is missing or `decide` returned None.
+        """
+        with self.lock, self._exclusive("incidents"):
+            current = self._row(
+                self.db.execute(
+                    f"SELECT * FROM incidents WHERE id = ?{self._row_lock}", (incident_id,)
+                ).fetchone()
+            )
+            change = decide(current) if current else None
+            if current is None or change is None:
+                return None
+            updates: dict[str, Any] = {"data_json": json.dumps({**current["data"], **change.data})}
+            if change.status is not None:
+                updates["status"] = change.status
+            if change.resolved_at is not None:
+                updates["resolved_at"] = change.resolved_at
             sql = ", ".join(f"{key} = ?" for key in updates)
             self.db.execute(
                 f"UPDATE incidents SET {sql} WHERE id = ?",
                 (*updates.values(), incident_id),
             )
-            self.db.commit()
+            for kind, message, detail in change.events:
+                self.add_event(incident_id, kind, message, detail, commit=False)
             return self.get_incident(incident_id)
 
     def transition_status(self, incident_id: str, expected: str, new: str) -> bool:
@@ -798,15 +904,14 @@ class Store:
                         {"idempotency_key": execution["idempotency_key"]},
                     )
                     continue
-                self.db.execute(
-                    "UPDATE incidents SET status = 'approved' WHERE id = ?", (incident_id,)
-                )
-                self.add_event(
+                self.release_execution(
                     incident_id,
-                    "recovery",
-                    "Remediation was interrupted by a control-plane restart; the action may or "
-                    "may not have been applied. Check the target, then retry Execute if needed.",
-                    commit=False,
+                    (
+                        "recovery",
+                        "Remediation was interrupted by a control-plane restart; the action may or "
+                        "may not have been applied. Check the target, then retry Execute if needed.",
+                        {},
+                    ),
                 )
             self.db.execute(
                 "UPDATE remediation_executions SET state = ?, finished_at = ?, detail_json = ? "

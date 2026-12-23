@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Pydantic resolves field annotations at class creation, so Role cannot move under TYPE_CHECKING.
 from aegis.rbac import Role  # noqa: TC001
@@ -102,6 +104,21 @@ class Recommendation(BaseModel):
     reason: str = ""
 
 
+def recommendation_revision(recommendation: dict[str, Any] | None) -> str | None:
+    """Identify what a stored recommendation would do: its action, target and parameters.
+
+    An approval names the revision the person reviewed. The wording of `reason` is left out, so a
+    re-investigation that reaches the same fix keeps the revision. None without a recommendation.
+    """
+    if not recommendation:
+        return None
+    identity = json.dumps(
+        [recommendation.get("action"), recommendation.get("target"), recommendation.get("parameters") or {}],
+        sort_keys=True,
+    )
+    return hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
 class Investigation(BaseModel):
     mode: InvestigationMode
     hypothesis: str
@@ -126,7 +143,7 @@ class ChaosRequest(BaseModel):
     intensity: float = Field(default=1, ge=0.1, le=10)
 
 
-class ApprovalRequest(BaseModel):
+class ApproverRequest(BaseModel):
     """Approver names are stored in events and the audit log and rendered in the UI, so keep them plain."""
 
     model_config = ConfigDict(extra="forbid")
@@ -134,6 +151,40 @@ class ApprovalRequest(BaseModel):
     approver: str = Field(
         default="human-operator", min_length=2, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._@+-]*$"
     )
+
+
+class ApprovalRequest(ApproverRequest):
+    """`recommendation_revision` is the one read with the recommendation the person reviewed."""
+
+    recommendation_revision: str = Field(min_length=1, max_length=64)
+
+
+class ReviewedIncident(BaseModel):
+    """One entry of a batch approval: the incident and the recommendation revision reviewed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    recommendation_revision: str = Field(min_length=1, max_length=64)
+
+
+class BatchApprovalRequest(ApproverRequest):
+    """Only the incidents listed here are approved, each at the revision that was reviewed."""
+
+    incidents: list[ReviewedIncident] = Field(min_length=1, max_length=500)
+
+    @field_validator("incidents")
+    @classmethod
+    def _each_incident_once(cls, incidents: list[ReviewedIncident]) -> list[ReviewedIncident]:
+        if len({incident.id for incident in incidents}) != len(incidents):
+            raise ValueError("an incident is listed more than once")
+        return incidents
+
+
+class ExecuteRequest(ApproverRequest):
+    """With `recommendation_revision`, execution is refused unless that is the approved action."""
+
+    recommendation_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class AlertmanagerAlert(BaseModel):
@@ -152,7 +203,7 @@ class AlertmanagerWebhook(BaseModel):
     alerts: list[AlertmanagerAlert] = Field(max_length=500)
 
 
-class ResolveRequest(ApprovalRequest):
+class ResolveRequest(ApproverRequest):
     """Closing an incident by hand records who did it and why."""
 
     note: str = Field(min_length=3, max_length=500)
@@ -257,6 +308,8 @@ class ApprovalResponse(BaseModel):
     resolved_at: str | None
     data: dict[str, Any]
     events: list[dict[str, Any]]
+    recommendation_revision: str | None
+    approved_revision: str | None
 
 
 class ExecuteResponse(BaseModel):

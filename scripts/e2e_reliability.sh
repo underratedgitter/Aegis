@@ -221,10 +221,17 @@ quiesce() {
   snapshot
 }
 
+# Approve the recommendation an incident shows now. Without one there is no revision to send, and
+# the placeholder leaves the refusal to the server.
+approve() {
+  api POST "/api/incidents/$1/approve" \
+    "{\"approver\":\"e2e-operator\",\"recommendation_revision\":\"$(incf "$1" '.recommendation_revision // "none"')\"}"
+}
+
 # Approve and execute an incident's recommendation through the API; an incident left waiting for
 # an operator is never auto-resolved, so this is how a scenario finishes its incident. Sets REM_CODE.
 remediate() {
-  api POST "/api/incidents/$1/approve" '{"approver":"e2e-operator"}'
+  approve "$1"
   REM_CODE="$API_CODE"
   [[ "$API_CODE" == 200 ]] || return 1
   api POST "/api/incidents/$1/execute" '{"approver":"e2e-operator"}'
@@ -252,7 +259,7 @@ s1_latency() {
   check "1.recommendation clears the injected latency fault" "fault=$(incf "$inc" .data.recommendation.parameters.fault)" "$([[ "$(incf "$inc" .data.recommendation.parameters.fault)" == latency ]] && echo 0 || echo 1)"
 
   clears_before="$(cleared_count)"
-  api POST "/api/incidents/$inc/approve" '{"approver":"e2e-operator"}'
+  approve "$inc"
   check "1.approve" "HTTP $API_CODE" "$([[ $API_CODE == 200 ]] && echo 0 || echo 1)"
   f1="$WORK/exec1"
   f2="$WORK/exec2"
@@ -327,7 +334,7 @@ s3_prometheus() {
   check "3.blind incident offers no remediation" "status=$(incf "${blind:-x}" .status), recommendation=$(incf "${blind:-x}" '.data.recommendation // "none"')" \
     "$([[ -n $blind && $(incf "$blind" '.data.recommendation // "none"') == none && $(incf "$blind" .status) == open ]] && echo 0 || echo 1)"
   if [[ -n "$blind" ]]; then
-    api POST "/api/incidents/$blind/approve" '{"approver":"e2e-operator"}'
+    approve "$blind"
     check "3.blind incident cannot be approved" "HTTP $API_CODE" "$([[ $API_CODE == 409 ]] && echo 0 || echo 1)"
   fi
   ready="$(curl -s -m 10 -o "$WORK/ready.json" -w '%{http_code}' "$CONTROL/readyz")"
@@ -378,7 +385,7 @@ s5_restart() {
   wait_for 120 has_new dependency:inventory
   inc="$(first_new dependency:inventory)"
   wait_for 90 has_recommendation "$inc"
-  api POST "/api/incidents/$inc/approve" '{"approver":"e2e-operator"}'
+  approve "$inc"
   # Hold the admin call open so the restart lands while the execution is in flight.
   dc pause inventory >/dev/null 2>&1
   (curl -sS -m 60 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -423,7 +430,7 @@ s6_checkout_down() {
   wait_for 60 status_not "$inc" investigating
   check "6.no recommendation is offered" "status=$(incf "$inc" .status), recommendation=$(incf "$inc" '.data.recommendation // "none"')" \
     "$([[ $(incf "$inc" '.data.recommendation // "none"') == none && $(incf "$inc" .status) == open ]] && echo 0 || echo 1)"
-  api POST "/api/incidents/$inc/approve" '{"approver":"e2e-operator"}'
+  approve "$inc"
   check "6.approve is refused" "HTTP $API_CODE" "$([[ $API_CODE == 409 ]] && echo 0 || echo 1)"
   check "6.no telemetry:blind incident just because checkout is down" "telemetry:blind incidents=$(count_new telemetry:blind)" "$([[ $(count_new telemetry:blind) == 0 ]] && echo 0 || echo 1)"
   dc start checkout >/dev/null 2>&1

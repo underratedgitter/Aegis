@@ -175,7 +175,7 @@ def test_no_automated_fix_can_be_approved_for_them(client):
     client.post(URL, json=payload(alert()), headers=ADMIN)
     (incident,) = alertmanager_incidents()
 
-    approved = client.post(f"/api/incidents/{incident['id']}/approve", json={}, headers=ADMIN)
+    approved = client.post(f"/api/incidents/{incident['id']}/approve", json={"recommendation_revision": "0"}, headers=ADMIN)
 
     assert approved.status_code == 409
 

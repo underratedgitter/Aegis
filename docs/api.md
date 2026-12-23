@@ -64,14 +64,22 @@ curl 'http://localhost:8000/api/incidents/export?format=csv'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/investigate \
   -H "Authorization: Bearer $AEGIS_API_KEY"
 
-# The UI normally performs these two calls after investigation
+# The UI normally performs these two calls after investigation. Read the recommendation first:
+# the approval names the revision you reviewed.
+curl http://localhost:8000/api/incidents/<incident-id> \
+  -H "Authorization: Bearer $AEGIS_API_KEY" | jq '{recommendation_revision, recommendation: .data.recommendation}'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/approve \
   -H "Authorization: Bearer $AEGIS_API_KEY" \
-  -H 'content-type: application/json' -d '{"approver":"demo-operator"}'
+  -H 'content-type: application/json' \
+  -d '{"approver":"demo-operator","recommendation_revision":"<recommendation_revision>"}'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
   -H "Authorization: Bearer $AEGIS_API_KEY" \
   -H 'content-type: application/json' -d '{"approver":"demo-operator"}'
 ```
+
+`recommendation_revision` identifies the action, target and parameters of a recommendation; its wording and new evidence do not change it. The incident detail returns it, and the incident list does for incidents in `recommendation_pending`. `approve` requires it (422 without) and answers HTTP 409 when the stored recommendation is no longer that one: read the incident and review it again. The detail also returns `approved_revision`, the revision of the approved action. If a later investigation proposes something else before the fix runs, the approval is withdrawn (an `approval_withdrawn` timeline event) and the incident needs a new one.
+
+`execute` always runs the approved action. It accepts an optional `recommendation_revision` and answers 409 unless that is the approved one; the control room sends the revision its dialog showed.
 
 `execute` returns `status` `executed`, `already_executed` (this approval already ran; nothing was called) or `dry_run`, plus the `idempotency_key`, `attempts` and initial `verification` state. It answers HTTP 409 when refused (not approved, already executing, not permitted, target busy), 429 with `Retry-After` over the per-target limit, and 502 when the service did not accept the action.
 
@@ -80,7 +88,7 @@ curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
 Other control-plane routes:
 - `POST /api/incidents/{id}/resolve` (requires key): Close an incident by hand with `{"approver": "...", "note": "why"}` (note required, 3 to 500 characters). Allowed from `open`, `investigating`, `recommendation_pending` and `approved`; refused with 409 for `executing` (a remediation owns the incident until it finishes) and for incidents already resolved or closed. It records a `resolved` event, an `incident_resolve` audit entry and `data.resolution`. The Resolve button in the incident detail does the same after a confirmation that asks for the note. If the signal is still firing the incident reopens within `AEGIS_REOPEN_COOLDOWN_SECONDS`.
 - `POST /api/v1/alertmanager` (requires a key with the `ingest` permission, held by `responder` and above): Alertmanager webhook receiver; see [Alertmanager](#alertmanager) below.
-- `POST /api/incidents/batch/approve` (requires key): Batch-approve the incidents in `recommendation_pending` that can be approved one by one; those with no automated fix or a recommendation the allowlist refuses are skipped.
+- `POST /api/incidents/batch/approve` (requires key): Approve the listed incidents and no others: `{"approver": "...", "incidents": [{"id": "...", "recommendation_revision": "..."}]}` with 1 to 500 entries, each incident once. Every entry is checked as if approved on its own. The response has `approved` (ids), `count`, and `skipped` (`id` and `reason`) for entries that changed, are no longer pending, have no automated fix or are refused by the allowlist.
 - `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
 - `GET /api/license`: Whether this installation is on its trial, licensed or past either (`state`, `message`, `ends_at`, `days_left`, `customer`, `plan`, `license_id`); see [Licensing](licensing.md). It never returns the key.
 - `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).

@@ -83,6 +83,17 @@ def test_postmortem_includes_the_timeline_evidence_and_outcome():
     assert "Confirm the dependency error rate" in markdown
 
 
+def test_postmortem_names_the_approved_action_rather_than_the_latest_proposal():
+    incident = _finish("inc-postmortem-approved")
+    approved = {"action": "scale_simulation", "target": "checkout", "parameters": {"replicas": 3}}
+    incident["data"]["approval"]["recommendation"] = approved
+
+    markdown = render_postmortem(incident, [])
+
+    line = next(line for line in markdown.splitlines() if "demo-operator" in line and "pproved" in line)
+    assert all(part in line for part in ("scale_simulation", "checkout", "replicas", "3"))
+
+
 def test_postmortem_shows_no_duration_when_the_timestamps_cannot_be_compared():
     incident = {
         "id": "inc-mixed-zones",

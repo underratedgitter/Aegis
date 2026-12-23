@@ -147,8 +147,15 @@ def render_postmortem(
     else:
         lines.append("- No automated remediation was proposed.")
     if approval:
+        approved = approval.get("recommendation") or {}
+        action = (
+            f"{_cell(approved.get('action'))} on {_cell(approved.get('target'))} "
+            f"({_parameters(approved.get('parameters'))}) approved"
+            if approved
+            else "Approved"
+        )
         lines.append(
-            f"- Approved by **{_cell(approval.get('approver'))}** at "
+            f"- {action} by **{_cell(approval.get('approver'))}** at "
             f"{_cell(approval.get('approved_at'))}"
         )
     else:

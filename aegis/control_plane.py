@@ -56,8 +56,11 @@ from aegis.models import (
     AlertmanagerWebhook,
     ApprovalRequest,
     ApprovalResponse,
+    ApproverRequest,
+    BatchApprovalRequest,
     ChaosRequest,
     ChaosResponse,
+    ExecuteRequest,
     ExecuteResponse,
     HealthResponse,
     InvestigateResponse,
@@ -72,6 +75,7 @@ from aegis.models import (
     Runbook,
     ServiceStatus,
     TelemetryStatus,
+    recommendation_revision,
 )
 from aegis.notifications import DESTINATIONS, EVENT_RESOLVED, WebhookNotifier
 from aegis.oidc import (
@@ -940,35 +944,74 @@ def export_incidents(
     return StreamingResponse(_incidents_json(), media_type="application/json")
 
 
-@app.post("/api/incidents/batch/approve", dependencies=APPROVE)
-def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, Any]:
+RECOMMENDATION_CHANGED = "The recommendation changed after it was reviewed; review it again before approving"
+
+
+def _approve_reviewed(
+    incident_id: str, revision: str, request: ApproverRequest, http_request: Request, message: str
+) -> str:
+    """Approve one incident at the recommendation revision a person reviewed; returns the approver.
+
+    Raises:
+        HTTPException: 404 unknown incident, 409 nothing to approve or the recommendation is no
+            longer the reviewed one, 400 the action is not permitted.
+    """
+    incident = store.get_incident(incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    if incident["status"] != "recommendation_pending":
+        raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
+    if reason := no_remediation_reason(incident, settings.catalog):
+        raise HTTPException(status_code=409, detail=reason)
+    recommendation = incident["data"].get("recommendation") or {}
+    if recommendation_revision(recommendation) != revision:
+        raise HTTPException(status_code=409, detail=RECOMMENDATION_CHANGED)
+    try:
+        remediation.ensure_permitted(recommendation)
+    except RemediationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     approver, verified = _actor(http_request, request.approver)
-    pending = [i for i in store.active_incidents() if i["status"] == "recommendation_pending"]
-    approved = []
-    for inc in pending:
-        if no_remediation_reason(inc, settings.catalog):
-            continue
-        rec = inc["data"].get("recommendation") or {}
+    approval = {
+        "approver": approver,
+        "actor_verified": verified,
+        **_subject(http_request),
+        "approved_at": utc_now(),
+        "recommendation": recommendation,
+    }
+    # Atomic: refused if another approval or an investigation got in since the read above, while
+    # evidence appended since then is kept.
+    if not store.merge_incident(
+        incident_id,
+        {"approval": approval},
+        status="approved",
+        only_if_status={"recommendation_pending"},
+        only_if=lambda current: recommendation_revision(current["data"].get("recommendation")) == revision,
+        event=("approval", f"{message} from {approver}", approval),
+    ):
+        latest = store.get_incident(incident_id)
+        pending = latest is not None and latest["status"] == "recommendation_pending"
+        raise HTTPException(
+            status_code=409,
+            detail=RECOMMENDATION_CHANGED if pending else "Incident has no pending recommendation",
+        )
+    return approver
+
+
+@app.post("/api/incidents/batch/approve", dependencies=APPROVE)
+def batch_approve(request: BatchApprovalRequest, http_request: Request) -> dict[str, Any]:
+    """Approve the listed incidents, and only those; `skipped` says why an entry was not approved."""
+    approved: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for entry in request.incidents:
         try:
-            remediation.ensure_permitted(rec)
-        except RemediationError:
-            continue
-        approval = {
-            "approver": approver,
-            "actor_verified": verified,
-            **_subject(http_request),
-            "approved_at": utc_now(),
-            "recommendation": rec,
-        }
-        # Atomic: skips an incident that left recommendation_pending since the listing.
-        if not store.merge_incident(
-            inc["id"], {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
-        ):
-            continue
-        store.add_event(inc["id"], "approval", f"Batch approval from {approver}", approval)
-        approved.append(inc["id"])
+            _approve_reviewed(entry.id, entry.recommendation_revision, request, http_request, "Batch approval")
+        except HTTPException as exc:
+            skipped.append({"id": entry.id, "reason": exc.detail})
+        else:
+            approved.append(entry.id)
+    approver, _ = _actor(http_request, request.approver)
     _audit("batch_approve", {"approver": approver, "count": len(approved)})
-    return {"approved": approved, "count": len(approved)}
+    return {"approved": approved, "count": len(approved), "skipped": skipped}
 
 
 @app.get("/api/incidents/{incident_id}", dependencies=READ)
@@ -1027,32 +1070,9 @@ def investigate(incident_id: str) -> InvestigateResponse:
 def approve(
     incident_id: str, request: ApprovalRequest, http_request: Request
 ) -> ApprovalResponse:
-    incident = store.get_incident(incident_id)
-    if not incident:
-        raise HTTPException(status_code=404, detail="Incident not found")
-    if incident["status"] != "recommendation_pending":
-        raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
-    if reason := no_remediation_reason(incident, settings.catalog):
-        raise HTTPException(status_code=409, detail=reason)
-    recommendation = incident["data"].get("recommendation") or {}
-    try:
-        remediation.ensure_permitted(recommendation)
-    except RemediationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    approver, verified = _actor(http_request, request.approver)
-    approval = {
-        "approver": approver,
-        "actor_verified": verified,
-        **_subject(http_request),
-        "approved_at": utc_now(),
-        "recommendation": recommendation,
-    }
-    # Atomic: a concurrent approval, or evidence appended since the read above, is not overwritten.
-    if not store.merge_incident(
-        incident_id, {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
-    ):
-        raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
-    store.add_event(incident_id, "approval", f"Human approval recorded from {approver}", approval)
+    approver = _approve_reviewed(
+        incident_id, request.recommendation_revision, request, http_request, "Human approval recorded"
+    )
     _audit("approve", {"incident_id": incident_id, "approver": approver})
     return ApprovalResponse(**_incident_with_events(incident_id))
 
@@ -1126,11 +1146,11 @@ def resolve_incident(
 
 @app.post("/api/incidents/{incident_id}/execute", response_model=ExecuteResponse, dependencies=EXECUTE)
 def execute(
-    incident_id: str, request: ApprovalRequest, http_request: Request
+    incident_id: str, request: ExecuteRequest, http_request: Request
 ) -> ExecuteResponse:
     try:
         approver, _ = _actor(http_request, request.approver)
-        result = remediation.execute(incident_id, approver)
+        result = remediation.execute(incident_id, approver, request.recommendation_revision)
     except RemediationError as exc:
         # 409 refused, 429 over the limit, 502 the service did not accept the action.
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
@@ -1556,8 +1576,11 @@ def _incident_with_events(
     incident = store.get_incident(incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
+    approval = incident["data"].get("approval") or {}
     return {
         **incident,
+        "recommendation_revision": recommendation_revision(incident["data"].get("recommendation")),
+        "approved_revision": recommendation_revision(approval.get("recommendation")),
         "events": store.events(incident_id, events_limit, events_before),
         "events_total": store.count_events(incident_id),
         "similar_incidents": store.similar_incidents(

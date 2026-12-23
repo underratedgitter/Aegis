@@ -269,7 +269,10 @@ class TestBodyLimit:
         assert response.status_code == 413
 
     def test_normal_bodies_pass(self, client):
-        response = client.post("/api/incidents/batch/approve", json={"approver": "tester"})
+        response = client.post(
+            "/api/incidents/batch/approve",
+            json={"approver": "tester", "incidents": [{"id": "x", "recommendation_revision": "0"}]},
+        )
         assert response.status_code == 200
 
     def test_limit_is_exact_and_rejects_bad_content_length(self):
@@ -338,7 +341,7 @@ class TestInputValidation:
     def test_approve_rejects_markup_in_approver(self, client, with_api_key):
         response = client.post(
             "/api/incidents/x/approve",
-            json={"approver": "<img src=x onerror=alert(1)>"},
+            json={"approver": "<img src=x onerror=alert(1)>", "recommendation_revision": "0"},
             headers={"Authorization": f"Bearer {with_api_key}"},
         )
         assert response.status_code == 422

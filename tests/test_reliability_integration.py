@@ -10,6 +10,7 @@ from prometheus_client import REGISTRY
 from aegis import control_plane
 from aegis.agent import AgentInvestigator
 from aegis.incidents import BLIND_ROOT, RULES
+from aegis.models import recommendation_revision
 from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
 from aegis.settings import Settings
 from aegis.storage import Store
@@ -188,6 +189,7 @@ def client(monkeypatch):
 
 
 RECOMMENDATION = {"action": "clear_fault", "target": "checkout", "parameters": {"fault": "errors"}}
+REVISION = recommendation_revision(RECOMMENDATION)
 
 
 def stale_recommendation(incident_id, status):
@@ -204,7 +206,7 @@ def stale_recommendation(incident_id, status):
 def test_a_recommendation_is_not_approvable_once_checkout_is_down(client):
     stale_recommendation("inc-down-approve", "recommendation_pending")
 
-    response = client.post("/api/incidents/inc-down-approve/approve", json={"approver": "op"})
+    response = client.post("/api/incidents/inc-down-approve/approve", json={"approver": "op", "recommendation_revision": REVISION})
 
     assert response.status_code == 409
     assert "not answering" in response.json()["detail"]

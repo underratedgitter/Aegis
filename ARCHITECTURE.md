@@ -91,7 +91,7 @@ flowchart TB
 | `POST` | `/api/incidents/{incident_id}/approve` | Approve remediation | Yes |
 | `POST` | `/api/incidents/{incident_id}/execute` | Execute approved fix | Yes |
 | `POST` | `/api/incidents/{incident_id}/resolve` | Close an incident manually with a note | Yes |
-| `POST` | `/api/incidents/batch/approve` | Batch approve all | Yes |
+| `POST` | `/api/incidents/batch/approve` | Approve the listed incidents | Yes |
 | `POST` | `/api/chaos` | Inject chaos fault | Yes (503 while no key is set) |
 | `GET` | `/api/catalog` | Services, SLO and mode (demo or catalog) the control room adapts to | Yes |
 | `GET` | `/api/license` | Trial or license state of this installation (never the key; nothing is enforced from it) | Yes |
@@ -123,7 +123,8 @@ stateDiagram-v2
     [*] --> Open: Alert fires
     Open --> Investigating: Engine creates incident
     Investigating --> RecommendationPending: Agent completes investigation
-    RecommendationPending --> Approved: Operator approves
+    RecommendationPending --> Approved: Operator approves the reviewed revision
+    Approved --> RecommendationPending: New investigation proposes a different fix
     Approved --> Open: Remediation executed
     Open --> Resolved: 2+ healthy cycles
     Resolved --> [*]
@@ -213,7 +214,7 @@ Status: recommendation_pending
         ↓
 Operator clicks "Approve" in dashboard
         ↓
-POST /api/incidents/{id}/approve
+POST /api/incidents/{id}/approve (with the reviewed recommendation_revision)
         ↓
 Operator clicks "Execute fix"
         ↓

@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app, store
+from aegis.models import recommendation_revision
 from aegis.rbac import ROLE_PERMISSIONS, Permission, Role
 
 RECOMMENDATION = {
@@ -12,6 +13,7 @@ RECOMMENDATION = {
     "target": "checkout",
     "parameters": {"fault": "latency"},
 }
+REVISION = recommendation_revision(RECOMMENDATION)
 ADMIN = {"Authorization": "Bearer admin-key"}
 
 
@@ -108,7 +110,7 @@ def test_approver_token_is_recorded_as_the_approver(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-approve/approve",
-        json={"approver": "someone-else"},
+        json={"approver": "someone-else", "recommendation_revision": REVISION},
         headers=_auth(token),
     )
 
@@ -131,7 +133,7 @@ def test_shared_key_keeps_the_typed_approver(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-shared/approve",
-        json={"approver": "tester"},
+        json={"approver": "tester", "recommendation_revision": REVISION},
         headers=ADMIN,
     )
 
@@ -296,7 +298,7 @@ def test_shared_key_approval_is_marked_unverified(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-unverified/approve",
-        json={"approver": "ada"},
+        json={"approver": "ada", "recommendation_revision": REVISION},
         headers=ADMIN,
     )
 
@@ -318,7 +320,7 @@ def test_token_approval_is_marked_verified(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-verified/approve",
-        json={"approver": "someone-else"},
+        json={"approver": "someone-else", "recommendation_revision": REVISION},
         headers=_auth(token),
     )
 
@@ -357,7 +359,7 @@ def test_an_admin_erases_a_principals_audit_identity_and_the_erasure_is_audited(
     _pending("inc-erase-1")
     approved = client.post(
         "/api/incidents/inc-erase-1/approve",
-        json={"approver": "ada"},
+        json={"approver": "ada", "recommendation_revision": REVISION},
         headers=_auth(token),
     )
     assert approved.status_code == 200, approved.text

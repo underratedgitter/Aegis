@@ -25,6 +25,7 @@ from aegis.models import (
     ExecutionState,
     RemediationAction,
     VerificationState,
+    recommendation_revision,
 )
 from aegis.notifications import EVENT_ESCALATED
 from aegis.storage import Store, utc_now
@@ -174,13 +175,17 @@ class RemediationExecutor:
         )
         return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
-    def execute(self, incident_id: str, approver: str) -> dict[str, Any]:
+    def execute(
+        self, incident_id: str, approver: str, reviewed_revision: str | None = None
+    ) -> dict[str, Any]:
         """
         Execute an approved remediation action, at most once per approval.
 
         Args:
             incident_id: The incident to remediate.
             approver: The human approver's identifier.
+            reviewed_revision: The recommendation revision the caller was shown, if it sent one;
+                anything but the approved action is refused.
 
         Returns:
             Execution result dictionary. `status` is "executed", "already_executed"
@@ -191,7 +196,7 @@ class RemediationExecutor:
                 RemediationActionError means the action itself did not go through.
         """
         try:
-            result = self._execute(incident_id, approver)
+            result = self._execute(incident_id, approver, reviewed_revision)
         except RemediationError as exc:
             kind = "execute_failed" if isinstance(exc, RemediationActionError) else "execute_refused"
             self._record(kind, incident_id=incident_id, approver=approver, reason=str(exc), **exc.detail)
@@ -216,14 +221,18 @@ class RemediationExecutor:
                 detail["remediation_action"] = detail.pop("action")
             self._audit(kind, detail)
 
-    def _execute(self, incident_id: str, approver: str) -> dict[str, Any]:
+    @staticmethod
+    def _approved_action(incident: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+        """The approval and the exact proposal the operator approved."""
+        approval = incident["data"].get("approval") or {}
+        return approval, approval.get("recommendation") or incident["data"].get("recommendation")
+
+    def _execute(self, incident_id: str, approver: str, reviewed_revision: str | None) -> dict[str, Any]:
         incident = self.store.get_incident(incident_id)
         if not incident:
             raise RemediationError("Incident not found")
 
-        approval = incident["data"].get("approval") or {}
-        # Execute the exact proposal the operator approved
-        recommendation = approval.get("recommendation") or incident["data"].get("recommendation")
+        approval, recommendation = self._approved_action(incident)
         key = self.idempotency_key(incident_id, {**approval, "recommendation": recommendation})
         if incident["status"] != "approved":
             replay = self._replay(incident, key)
@@ -232,6 +241,8 @@ class RemediationExecutor:
             if incident["status"] == "executing":
                 raise RemediationError("Remediation is already executing")
             raise RemediationError("Remediation requires an approved recommendation")
+        if reviewed_revision is not None and reviewed_revision != recommendation_revision(recommendation):
+            raise RemediationError("The approved action is not the one you reviewed; review it again")
 
         if reason := no_remediation_reason(incident, self.catalog):
             raise RemediationError(reason)
@@ -257,13 +268,19 @@ class RemediationExecutor:
                 "result": {"endpoint": call.url, "payload": call.payload},
             }
 
-        # Claim the incident atomically so concurrent calls cannot both fire the action.
-        if not self.store.transition_status(incident_id, "approved", "executing"):
+        # Claim the incident atomically so concurrent calls cannot both fire the action, and only
+        # while it still carries the approval read above: that is the action about to run.
+        if not self.store.merge_incident(
+            incident_id,
+            status="executing",
+            only_if_status={"approved"},
+            only_if=lambda current: self._approved_action(current) == (approval, recommendation),
+        ):
             raise RemediationError("Remediation is already executing or no longer approved")
         try:
             return self._run(incident, key, action, target, call, approver)
         except RemediationError:
-            self.store.transition_status(incident_id, "executing", "approved")
+            self.store.release_execution(incident_id)
             raise
 
     def _replay(self, incident: dict[str, Any], key: str) -> dict[str, Any] | None:
@@ -352,7 +369,7 @@ class RemediationExecutor:
             # Whatever happened, the target may have seen the request: keep the target
             # reconcilable instead of leaving the incident or the execution stuck.
             self.store.finish_execution(key, ExecutionState.UNKNOWN, 0, {"error": "unexpected error"})
-            self.store.transition_status(incident_id, "executing", "approved")
+            self.store.release_execution(incident_id)
             raise
         if sent.result is None:
             self._fail(incident_id, key, action, target, approver, sent)

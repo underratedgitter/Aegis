@@ -28,6 +28,8 @@ import pytest
 pytest.importorskip("playwright.sync_api")
 from playwright.sync_api import expect, sync_playwright
 
+from aegis.storage import Store
+
 ROOT = Path(__file__).resolve().parent.parent
 SECRET = "0123456789abcdef"
 
@@ -557,6 +559,102 @@ def test_stalled_overview_does_not_block_the_next_view(tmp_path):
                 assert overview.value.headers["authorization"] == "Bearer browser-admin-key"
                 with page.expect_response("**/api/incidents?limit=*", timeout=25_000):
                     page.locator('a[data-route="incidents"]').click()
+            finally:
+                browser.close()
+    finally:
+        _stop(process)
+
+
+def test_approvals_and_execution_cover_what_the_dialog_shows(tmp_path):
+    """Investigations and incidents that arrive behind an open dialog are never acted on."""
+    chrome = chrome_or_skip()
+
+    def fix(target: str) -> dict:
+        return {
+            "action": "clear_fault", "target": target, "parameters": {"fault": "latency"}, "reason": "r",
+        }
+
+    def investigated(store: Store, incident_id: str, target: str) -> None:
+        store.upsert_incident(incident_id, f"Title {incident_id}", "high", f"service:{incident_id}", {})
+        store.record_investigation(
+            incident_id,
+            {"mode": "local_fallback", "hypothesis": "h", "confidence": "low", "recommendation": fix(target)},
+        )
+
+    # No signal fires here, so the engine would resolve the seeded incidents within seconds.
+    process, base_url = _start_control_plane(tmp_path, "browser-key", {"AEGIS_RESOLUTION_CYCLES": "1000"})
+    try:
+        wait_for_health(base_url, process)
+        store = Store(str(tmp_path / "aegis.db"))
+        for incident_id in ("inc-one", "inc-old"):
+            investigated(store, incident_id, "checkout")
+        # Stored by a release that kept an approval when a later investigation disagreed with it.
+        store.merge_incident(
+            "inc-old",
+            {
+                "approval": {
+                    "approver": "ada", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": fix("checkout"),
+                },
+                "recommendation": fix("inventory"),
+            },
+            status="approved",
+        )
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=True, args=["--no-sandbox"]
+            )
+            try:
+                page = browser.new_page()
+                page.add_init_script("sessionStorage.setItem('aegis-api-key', 'browser-key')")
+                dialog = page.locator("#confirm-body")
+                confirm = page.locator("#confirm-ok")
+                toasts = page.locator("#toasts")
+
+                # The recommendation changes while the approval dialog is open.
+                page.goto(f"{base_url}/#/incidents/inc-one", wait_until="domcontentloaded")
+                page.get_by_role("button", name="Approve remediation").click(timeout=10_000)
+                expect(dialog).to_contain_text("clear_fault on checkout")
+                expect(dialog).to_contain_text("fault=latency")
+                investigated(store, "inc-one", "inventory")
+                confirm.click()
+                expect(toasts).to_contain_text("review it again", timeout=10_000)
+                assert store.get_incident("inc-one")["status"] == "recommendation_pending"
+
+                # The page then offers the new action for a fresh review.
+                expect(page.locator("main")).to_contain_text("inventory", timeout=10_000)
+                expect(page.get_by_role("button", name="Approve remediation")).to_be_enabled()
+                page.get_by_role("button", name="Approve remediation").click()
+                expect(dialog).to_contain_text("clear_fault on inventory")
+                confirm.click()
+                expect(toasts).to_contain_text("Remediation approved", timeout=10_000)
+                approval = store.get_incident("inc-one")["data"]["approval"]
+                assert approval["recommendation"]["target"] == "inventory"
+
+                # The execution dialog shows the approved action, not the latest proposal.
+                page.goto(f"{base_url}/#/incidents/inc-old", wait_until="domcontentloaded")
+                expect(page.locator("main")).to_contain_text("Title inc-old", timeout=10_000)
+                page.get_by_role("button", name="Execute fix").click()
+                expect(dialog).to_contain_text("Title inc-old")
+                expect(dialog).to_contain_text("clear_fault on checkout")
+                expect(dialog).not_to_contain_text("inventory")
+                page.locator("#confirm-cancel").click()
+
+                # Batch approval: one listed incident changes and another arrives behind the dialog.
+                investigated(store, "inc-batch-ok", "checkout")
+                investigated(store, "inc-batch-changed", "checkout")
+                batch = page.locator("#batch-approve")
+                expect(batch).to_have_text("Approve pending (2)", timeout=15_000)
+                batch.click()
+                expect(dialog).to_contain_text("inc-batch-ok")
+                expect(dialog).to_contain_text("inc-batch-changed")
+                investigated(store, "inc-batch-changed", "inventory")
+                investigated(store, "inc-batch-late", "checkout")
+                confirm.click()
+                expect(toasts).to_contain_text("Approved 1 incident; 1 not approved", timeout=10_000)
+                expect(toasts).to_contain_text("inc-batch-changed")
+                assert store.get_incident("inc-batch-ok")["status"] == "approved"
+                for untouched in ("inc-batch-changed", "inc-batch-late"):
+                    assert store.get_incident(untouched)["status"] == "recommendation_pending"
             finally:
                 browser.close()
     finally:

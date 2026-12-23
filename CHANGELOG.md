@@ -164,6 +164,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking for API clients:** `POST /api/incidents/{id}/approve` requires `recommendation_revision`,
+  and `POST /api/incidents/batch/approve` requires `incidents`, a list of 1 to 500
+  `{"id", "recommendation_revision"}` entries; without them both answer 422. Read the revision from
+  the incident detail, or from the list for incidents waiting for approval. The batch response gained
+  `skipped` with a reason per entry. The incident detail also returns `approved_revision`, and
+  `POST /api/incidents/{id}/execute` accepts an optional `recommendation_revision`.
 - Incident memory also finds finished incidents with another root cause when their text is related
   (BM25), after those with the same root cause. `similar_incidents` entries gained `signal`.
 - Anomaly scores use the median and MAD instead of the mean and standard deviation, so an outage in
@@ -199,6 +205,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An approval covers only the recommendation that was reviewed. When an investigation changed the
+  action, target or parameters in between, approving answers 409 and the control room asks for a
+  fresh review; it used to record the new action under the reviewer's name.
+- The Execute dialog shows the action that will run. It used to show the latest recommendation, while
+  the approved one ran. An investigation that proposes something else now withdraws an approval that
+  has not run (`approval_withdrawn` in the timeline), and the new action needs its own approval.
+- Batch approval covers only the incidents listed in its dialog. It used to approve everything pending
+  on the server, including incidents that arrived after the list was loaded.
 - The control room gives up on a read that gets no answer within 15 seconds and tries again. One
   stalled request used to block every later refresh, including after switching views.
 - `AEGIS_SLO_WINDOW` changed only the label of the SLO card; it now changes the queried window too.

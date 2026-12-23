@@ -8,12 +8,14 @@ from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app, store
+from aegis.models import recommendation_revision
 
 RECOMMENDATION = {
     "action": "clear_fault",
     "target": "inventory",
     "parameters": {"fault": "dependency"},
 }
+REVISION = recommendation_revision(RECOMMENDATION)
 
 
 class Ok:
@@ -56,6 +58,10 @@ def approved(incident_id, root=None, recommendation=RECOMMENDATION):
     approval = {"approver": "op", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": recommendation}
     store.merge_incident(incident_id, {"recommendation": recommendation, "approval": approval}, status="approved")
     return incident_id
+
+
+def batch_of(incident_id):
+    return {"approver": "op", "incidents": [{"id": incident_id, "recommendation_revision": REVISION}]}
 
 
 def audit_actions(client, incident_id):
@@ -148,12 +154,13 @@ def test_approval_refuses_what_the_allowlist_does_not_permit(client, monkeypatch
     store.upsert_incident("inc-api-7", "t", "high", "service:inc-api-7", {"n": 0})
     store.merge_incident("inc-api-7", {"recommendation": RECOMMENDATION}, status="recommendation_pending")
 
-    response = client.post("/api/incidents/inc-api-7/approve", json={"approver": "op"})
-    batch = client.post("/api/incidents/batch/approve", json={"approver": "op"})
+    response = client.post("/api/incidents/inc-api-7/approve", json={"approver": "op", "recommendation_revision": REVISION})
+    batch = client.post("/api/incidents/batch/approve", json=batch_of("inc-api-7"))
 
     assert response.status_code == 400
     assert "not permitted" in response.json()["detail"]
     assert "inc-api-7" not in batch.json()["approved"]
+    assert batch.json()["skipped"] == [{"id": "inc-api-7", "reason": response.json()["detail"]}]
     assert store.get_incident("inc-api-7")["status"] == "recommendation_pending"
 
 
@@ -163,11 +170,12 @@ def test_batch_approval_skips_what_single_approval_refuses_as_unfixable(client):
     store.upsert_incident("inc-api-8", "t", "high", "service:inc-api-8", {"rule": "checkout_down"})
     store.merge_incident("inc-api-8", {"recommendation": RECOMMENDATION}, status="recommendation_pending")
 
-    single = client.post("/api/incidents/inc-api-8/approve", json={"approver": "op"})
-    batch = client.post("/api/incidents/batch/approve", json={"approver": "op"})
+    single = client.post("/api/incidents/inc-api-8/approve", json={"approver": "op", "recommendation_revision": REVISION})
+    batch = client.post("/api/incidents/batch/approve", json=batch_of("inc-api-8"))
 
     assert single.status_code == 409
     assert "inc-api-8" not in batch.json()["approved"]
+    assert batch.json()["skipped"] == [{"id": "inc-api-8", "reason": single.json()["detail"]}]
     assert store.get_incident("inc-api-8")["status"] == "recommendation_pending"
 
 
