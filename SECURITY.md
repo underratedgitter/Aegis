@@ -46,7 +46,8 @@ direct exposure to the public internet. Before running it anywhere shared:
 - **Give services their own key.** The control plane sends `AEGIS_SERVICE_KEY`
   to services' admin APIs; never give a service `AEGIS_API_KEY`, which is an
   admin credential on the control plane. Startup fails if the two are equal.
-- **Rotate credentials** for the Slack webhook, PagerDuty routing key,
+- **Rotate credentials** for the Slack webhook, PagerDuty routing key, Opsgenie API key, Teams
+  workflow URL, SMTP password, Datadog and AWS keys,
   `AEGIS_WEBHOOK_SECRET`, `AEGIS_API_KEY` and `AEGIS_SERVICE_KEY` if they may have leaked. The
   notification endpoints are never returned by the API.
 - **Never commit `.env`.** It holds the API key and optional provider keys; it

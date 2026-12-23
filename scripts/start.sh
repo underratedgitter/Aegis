@@ -7,6 +7,11 @@ cd "$project_dir"
 
 # shellcheck source=scripts/ports.sh
 source "$project_dir/scripts/ports.sh"
+# shellcheck source=scripts/preflight.sh
+source "$project_dir/scripts/preflight.sh"
+
+# Check the host before anything is written to .env or built.
+preflight || exit 1
 
 # Fault injection and remediation are disabled without the admin key and the separate
 # key the control plane sends to the services. Generate each once, independently, so
@@ -99,7 +104,9 @@ for attempt in {1..30}; do
 
   if [[ "$attempt" == "30" ]]; then
     echo "The stack started, but the control room did not respond in time." >&2
-    echo "Check the service logs with: make logs" >&2
+    echo "Last lines of the control container's log:" >&2
+    docker compose logs --no-color --tail=30 control >&2 2>&1 || true
+    echo "Follow all service logs with: make logs" >&2
     exit 1
   fi
 
@@ -108,6 +115,15 @@ done
 
 echo "Aegis is running:"
 printf '  %s\n' "${urls[@]}"
+
+cat <<'NEXT'
+
+Next:
+  1. Open the control room (first URL) and paste AEGIS_API_KEY into the API key box.
+     Read it with: grep '^AEGIS_API_KEY=' .env | cut -d= -f2-
+  2. Open Chaos lab, break inventory, and watch the incident arrive and wait for your approval.
+  3. Stop everything with: make down
+NEXT
 
 if [[ "$open_browser" == "1" ]]; then
   if command -v open >/dev/null 2>&1; then

@@ -12,8 +12,9 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from aegis.catalog import Catalog, CatalogError, demo_catalog, load_catalog
-from aegis.models import RemediationAction
+from aegis.catalog import KUBERNETES_NAME, Catalog, CatalogError, demo_catalog, load_catalog
+from aegis.kubernetes import KubernetesScope
+from aegis.models import KUBERNETES_ACTIONS, RemediationAction
 from aegis.rbac import Role
 
 MAX_PORT = 65535
@@ -22,18 +23,28 @@ MAX_SHUTDOWN_GRACE_SECONDS = 15
 MAX_REMEDIATION_ATTEMPTS = 10
 MAX_WEBHOOK_ATTEMPTS = 5
 MAX_PAGERDUTY_ROUTING_KEY_CHARS = 255
+POSTGRES_URL_SCHEMES = ("postgresql://", "postgres://")
+MAX_CHANNEL_KEY_CHARS = 255
+SMTP_SECURITY_MODES = ("starttls", "ssl", "none")
 MIN_WEBHOOK_SECRET_CHARS = 16
 REMEDIATION_TARGETS = frozenset({"checkout", "inventory"})
+# Kubernetes actions are left out on purpose: they have to be listed explicitly.
+AI_PROVIDERS = ("auto", "openai", "ollama", "none")
+ADMIN_ACTIONS = tuple(action for action in RemediationAction if action.value not in KUBERNETES_ACTIONS)
 DEFAULT_REMEDIATION_ALLOWED = ",".join(
-    f"{target}:{action.value}" for target in sorted(REMEDIATION_TARGETS) for action in RemediationAction
+    f"{target}:{action.value}" for target in sorted(REMEDIATION_TARGETS) for action in ADMIN_ACTIONS
 )
+_KUBERNETES_NAME_PATTERN = re.compile(KUBERNETES_NAME)
 # Host headers always accepted: local access, and the Compose service names that Prometheus,
 # the health checks and the services themselves use to reach each other.
 DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "control", "checkout", "inventory")
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_SMTP_HOST_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
+_EMAIL_PATTERN = re.compile(r"[^@\s<>,;\"]+@[^@\s<>,;\"]+")
 # Loki tenant IDs; | joins several tenants for a federated query.
 _TENANT_PATTERN = re.compile(r"[A-Za-z0-9!_.*'()|-]{1,150}")
+_REGION_PATTERN = re.compile(r"[a-z]{2}(-[a-z]+)+-\d")
 _HOST_PATTERN = re.compile(r"(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
 _DURATION_PATTERN = re.compile(r"^[1-9]\d*[smhd]$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -54,6 +65,11 @@ def oidc_url_problem(value: str) -> str | None:
     if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS):
         return None
     return "must use https (http is only accepted for localhost)"
+
+
+def email_recipients(value: str) -> tuple[str, ...]:
+    """A comma-separated address list, trimmed, with empty entries dropped."""
+    return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
 def _duration_seconds(value: str) -> int:
@@ -231,6 +247,8 @@ class Settings:
 
     # Storage
     db_path: str = _env("AEGIS_DB_PATH", "./data/aegis.db")
+    # A PostgreSQL URL (postgresql://user:password@host/db) replaces the SQLite file at db_path.
+    database_url: str = _secret_env("AEGIS_DATABASE_URL")
     log_dir: str = _env("AEGIS_LOG_DIR", "./logs")
     runbook_dir: str = _env("AEGIS_RUNBOOK_DIR", "./runbooks")
 
@@ -250,9 +268,17 @@ class Settings:
     engine_stale_intervals: int = _env_int("AEGIS_ENGINE_STALE_INTERVALS", 3)
     engine_max_backoff_seconds: int = _env_int("AEGIS_ENGINE_MAX_BACKOFF_SECONDS", 60)
     shutdown_grace_seconds: int = _env_int("AEGIS_SHUTDOWN_GRACE_SECONDS", 10)
+    # Replicas on one PostgreSQL database: how long the engine leader's claim lasts without renewal.
+    leader_lease_seconds: int = _env_int("AEGIS_LEADER_LEASE_SECONDS", 30)
 
     # LLM
     openai_model: str = _env("OPENAI_MODEL", "gpt-4.1-mini")
+    # Which model answers the tool-calling investigation (aegis/ai_providers.py): "auto" uses
+    # OpenAI only while OPENAI_API_KEY is set; "ollama" a local server and never anything
+    # implicitly; "none" always the deterministic investigator.
+    ai_provider: str = _env("AEGIS_AI_PROVIDER", "auto")
+    ollama_url: str = _env("AEGIS_OLLAMA_URL", "http://localhost:11434")
+    ollama_model: str = _env("AEGIS_OLLAMA_MODEL", "llama3.1")
 
     # Security
     api_key: str = _secret_env("AEGIS_API_KEY")
@@ -317,6 +343,31 @@ class Settings:
     remediation_allowed_actions_raw: str = _env(
         "AEGIS_REMEDIATION_ALLOWED_ACTIONS", DEFAULT_REMEDIATION_ALLOWED
     )
+    # Kubernetes remediation: restart, scale or roll back a catalog service's Deployment.
+    # Off by default; see docs/remediation.md.
+    kubernetes_enabled: bool = _env_bool("AEGIS_KUBERNETES_ENABLED", False)
+    kubernetes_api_url: str = _env("AEGIS_KUBERNETES_API_URL", "https://kubernetes.default.svc")
+    kubernetes_token_file: str = _env(
+        "AEGIS_KUBERNETES_TOKEN_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    )
+    kubernetes_ca_file: str = _env(
+        "AEGIS_KUBERNETES_CA_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    )
+    # The only namespaces Aegis may act in; a Deployment elsewhere is refused.
+    kubernetes_namespaces_raw: str = _env("AEGIS_KUBERNETES_NAMESPACES", "")
+    kubernetes_min_replicas: int = _env_int("AEGIS_KUBERNETES_MIN_REPLICAS", 1)
+    kubernetes_max_replicas: int = _env_int("AEGIS_KUBERNETES_MAX_REPLICAS", 3)
+
+    # Optional telemetry sources for catalog signals with source = "datadog" or "cloudwatch".
+    datadog_api_key: str = _secret_env("AEGIS_DATADOG_API_KEY")
+    datadog_app_key: str = _secret_env("AEGIS_DATADOG_APP_KEY")
+    datadog_url: str = _env("AEGIS_DATADOG_URL", "https://api.datadoghq.com")
+    cloudwatch_region: str = _env("AEGIS_CLOUDWATCH_REGION", "")
+    cloudwatch_access_key_id: str = _secret_env("AEGIS_CLOUDWATCH_ACCESS_KEY_ID")
+    cloudwatch_secret_access_key: str = _secret_env("AEGIS_CLOUDWATCH_SECRET_ACCESS_KEY")
+    cloudwatch_session_token: str = _secret_env("AEGIS_CLOUDWATCH_SESSION_TOKEN")
+    # Blank means https://monitoring.<region>.amazonaws.com/; set it for a VPC or FIPS endpoint.
+    cloudwatch_url: str = _env("AEGIS_CLOUDWATCH_URL", "")
 
     # Outbound notifications
     webhook_url: str = _env("AEGIS_WEBHOOK_URL", "")
@@ -330,10 +381,26 @@ class Settings:
     pagerduty_events_url: str = _env(
         "AEGIS_PAGERDUTY_EVENTS_URL", "https://events.pagerduty.com/v2/enqueue"
     )
+    opsgenie_api_key: str = _secret_env("AEGIS_OPSGENIE_API_KEY")
+    # Use https://api.eu.opsgenie.com for an EU account.
+    opsgenie_url: str = _env("AEGIS_OPSGENIE_URL", "https://api.opsgenie.com")
+    # A Microsoft Teams Workflows webhook; Office 365 connector URLs are retired.
+    teams_webhook_url: str = _secret_env("AEGIS_TEAMS_WEBHOOK_URL")
+    # Email goes through one SMTP relay; it is off while AEGIS_SMTP_HOST is empty.
+    smtp_host: str = _env("AEGIS_SMTP_HOST", "")
+    smtp_port: int = _env_int("AEGIS_SMTP_PORT", 587)
+    smtp_username: str = _secret_env("AEGIS_SMTP_USERNAME")
+    smtp_password: str = _secret_env("AEGIS_SMTP_PASSWORD")
+    smtp_security: str = _env("AEGIS_SMTP_SECURITY", "starttls")
+    email_from: str = _env("AEGIS_EMAIL_FROM", "")
+    email_to: str = _env("AEGIS_EMAIL_TO", "")
     # Per-destination daily windows during which new notifications are suppressed.
     webhook_pause_windows: str = _env("AEGIS_WEBHOOK_PAUSE_WINDOWS", "")
     slack_pause_windows: str = _env("AEGIS_SLACK_PAUSE_WINDOWS", "")
     pagerduty_pause_windows: str = _env("AEGIS_PAGERDUTY_PAUSE_WINDOWS", "")
+    opsgenie_pause_windows: str = _env("AEGIS_OPSGENIE_PAUSE_WINDOWS", "")
+    teams_pause_windows: str = _env("AEGIS_TEAMS_PAUSE_WINDOWS", "")
+    email_pause_windows: str = _env("AEGIS_EMAIL_PAUSE_WINDOWS", "")
     # Windows are wall-clock times in this zone; the process itself still runs in UTC.
     notification_timezone: str = _env("AEGIS_NOTIFICATION_TIMEZONE", "UTC")
 
@@ -343,6 +410,15 @@ class Settings:
             problem = self._url_problem(getattr(self, name))
             if problem:
                 problems.append(f"{name.upper()} {problem}")
+        if self.ai_provider not in AI_PROVIDERS:
+            problems.append(f"AEGIS_AI_PROVIDER must be one of {', '.join(AI_PROVIDERS)}, got {self.ai_provider!r}")
+        elif self.ai_provider == "ollama":
+            if problem := self._url_problem(self.ollama_url):
+                problems.append(f"AEGIS_OLLAMA_URL {problem}")
+            if not self.ollama_model.strip():
+                problems.append("AEGIS_OLLAMA_MODEL must name a model when AEGIS_AI_PROVIDER=ollama")
+        if self.database_url and not self.database_url.startswith(POSTGRES_URL_SCHEMES):
+            problems.append("AEGIS_DATABASE_URL must be a postgresql:// or postgres:// URL")
         if self.webhook_url:
             problem = self._url_problem(self.webhook_url, show_value=False)
             if problem:
@@ -371,6 +447,8 @@ class Settings:
                 "the control plane's admin key"
             )
         problems.extend(self._backend_credential_problems())
+        problems.extend(self._source_problems())
+        problems.extend(self._channel_problems())
         problems.extend(self._oidc_problems())
         problems.extend(self._pause_window_problems())
         problems.extend(self._forwarded_allow_ips_problems())
@@ -419,6 +497,7 @@ class Settings:
             "AEGIS_ENGINE_STALE_INTERVALS": ("engine_stale_intervals", 1),
             "AEGIS_ENGINE_MAX_BACKOFF_SECONDS": ("engine_max_backoff_seconds", 1),
             "AEGIS_SHUTDOWN_GRACE_SECONDS": ("shutdown_grace_seconds", 0),
+            "AEGIS_LEADER_LEASE_SECONDS": ("leader_lease_seconds", 3),
             "AEGIS_RATE_LIMIT_WINDOW": ("rate_limit_window", 1),
             "AEGIS_RATE_LIMIT_MAX": ("rate_limit_max", 1),
             "AEGIS_RATE_LIMIT_MUTATION_MAX": ("rate_limit_mutation_max", 1),
@@ -435,9 +514,12 @@ class Settings:
             "AEGIS_REMEDIATION_WINDOW_SECONDS": ("remediation_window_seconds", 1),
             "AEGIS_REMEDIATION_VERIFY_SECONDS": ("remediation_verify_seconds", 0),
             "AEGIS_REMEDIATION_VERIFY_INTERVAL": ("remediation_verify_interval", 1),
+            "AEGIS_KUBERNETES_MIN_REPLICAS": ("kubernetes_min_replicas", 1),
+            "AEGIS_KUBERNETES_MAX_REPLICAS": ("kubernetes_max_replicas", 1),
             "AEGIS_WEBHOOK_TIMEOUT_SECONDS": ("webhook_timeout_seconds", 1),
             "AEGIS_WEBHOOK_MAX_ATTEMPTS": ("webhook_max_attempts", 1),
             "AEGIS_WEBHOOK_BACKOFF_MS": ("webhook_backoff_ms", 0),
+            "AEGIS_SMTP_PORT": ("smtp_port", 1),
         }
         for env_name, (attr, minimum) in minimums.items():
             value = getattr(self, attr)
@@ -445,7 +527,7 @@ class Settings:
                 problems.append(f"{env_name} must be an integer, got {value!r}")
             elif value < minimum:
                 problems.append(f"{env_name} must be at least {minimum}, got {value}")
-            elif attr == "port" and value > MAX_PORT:
+            elif attr in ("port", "smtp_port") and value > MAX_PORT:
                 problems.append(f"{env_name} must be at most {MAX_PORT}, got {value}")
             elif attr == "shutdown_grace_seconds" and value > MAX_SHUTDOWN_GRACE_SECONDS:
                 problems.append(
@@ -463,12 +545,14 @@ class Settings:
             problems.append(
                 f"AEGIS_REMEDIATION_DRY_RUN must be true or false, got {self.remediation_dry_run!r}"
             )
+        problems.extend(self._kubernetes_problems())
         if not isinstance(self.allow_unauthenticated, bool):
             problems.append(
                 "AEGIS_ALLOW_UNAUTHENTICATED must be true or false, "
                 f"got {self.allow_unauthenticated!r}"
             )
         problems.extend(self._load_catalog())
+        problems.extend(self._signal_source_problems())
         problems.extend(self._allowed_actions_problems())
         for origin in self.cors_origins:
             problem = _origin_problem(origin)
@@ -575,12 +659,121 @@ class Settings:
             )
         return problems
 
+    def _source_problems(self) -> list[str]:
+        """Datadog and CloudWatch credentials become request headers: complete, clean and over https."""
+        problems: list[str] = []
+        credentials = {
+            "AEGIS_DATADOG_API_KEY": self.datadog_api_key,
+            "AEGIS_DATADOG_APP_KEY": self.datadog_app_key,
+            "AEGIS_CLOUDWATCH_ACCESS_KEY_ID": self.cloudwatch_access_key_id,
+            "AEGIS_CLOUDWATCH_SECRET_ACCESS_KEY": self.cloudwatch_secret_access_key,
+            "AEGIS_CLOUDWATCH_SESSION_TOKEN": self.cloudwatch_session_token,
+        }
+        for name, value in credentials.items():
+            if _CONTROL_CHARS.search(value):
+                problems.append(f"{name} must not contain control characters")
+        if bool(self.datadog_api_key) != bool(self.datadog_app_key):
+            problems.append("AEGIS_DATADOG_API_KEY and AEGIS_DATADOG_APP_KEY must be set together")
+        if self.datadog_api_key:
+            problem = oidc_url_problem(self.datadog_url)
+            if problem:
+                problems.append(f"AEGIS_DATADOG_URL {problem}")
+        cloudwatch = (
+            self.cloudwatch_region,
+            self.cloudwatch_access_key_id,
+            self.cloudwatch_secret_access_key,
+        )
+        if any(cloudwatch) and not all(cloudwatch):
+            problems.append(
+                "AEGIS_CLOUDWATCH_REGION, AEGIS_CLOUDWATCH_ACCESS_KEY_ID and "
+                "AEGIS_CLOUDWATCH_SECRET_ACCESS_KEY must be set together"
+            )
+        if self.cloudwatch_session_token and not self.cloudwatch_access_key_id:
+            problems.append("AEGIS_CLOUDWATCH_SESSION_TOKEN needs AEGIS_CLOUDWATCH_ACCESS_KEY_ID")
+        if self.cloudwatch_region and not _REGION_PATTERN.fullmatch(self.cloudwatch_region):
+            problems.append(
+                f"AEGIS_CLOUDWATCH_REGION must look like eu-west-1, got {self.cloudwatch_region!r}"
+            )
+        if self.cloudwatch_url:
+            problem = oidc_url_problem(self.cloudwatch_url)
+            if problem:
+                problems.append(f"AEGIS_CLOUDWATCH_URL {problem}")
+        return problems
+
+    def _channel_problems(self) -> list[str]:
+        """Opsgenie, Teams and email credentials: clean, https, complete, never echoed back."""
+        problems: list[str] = []
+        secrets = {
+            "AEGIS_OPSGENIE_API_KEY": self.opsgenie_api_key,
+            "AEGIS_TEAMS_WEBHOOK_URL": self.teams_webhook_url,
+            "AEGIS_SMTP_USERNAME": self.smtp_username,
+            "AEGIS_SMTP_PASSWORD": self.smtp_password,
+        }
+        for name, value in secrets.items():
+            if _CONTROL_CHARS.search(value):
+                problems.append(f"{name} must not contain control characters")
+            elif len(value) > MAX_CHANNEL_KEY_CHARS:
+                problems.append(f"{name} must be at most {MAX_CHANNEL_KEY_CHARS} characters")
+        if self.opsgenie_api_key:
+            problem = oidc_url_problem(self.opsgenie_url)
+            if problem:
+                problems.append(f"AEGIS_OPSGENIE_URL {problem}")
+        if self.teams_webhook_url:
+            problem = oidc_url_problem(self.teams_webhook_url)
+            if problem:
+                problems.append(f"AEGIS_TEAMS_WEBHOOK_URL {problem}")
+        email = (self.smtp_host, self.email_from, self.email_to)
+        if any(email) and not all(email):
+            problems.append("AEGIS_SMTP_HOST, AEGIS_EMAIL_FROM and AEGIS_EMAIL_TO must be set together")
+        if self.smtp_host and not _SMTP_HOST_PATTERN.fullmatch(self.smtp_host):
+            problems.append("AEGIS_SMTP_HOST must be a host name or address")
+        if self.email_from and not _EMAIL_PATTERN.fullmatch(self.email_from):
+            problems.append("AEGIS_EMAIL_FROM must be an email address")
+        if self.email_to and not all(
+            _EMAIL_PATTERN.fullmatch(address) for address in email_recipients(self.email_to)
+        ):
+            problems.append("AEGIS_EMAIL_TO must be a comma-separated list of email addresses")
+        if self.smtp_security not in SMTP_SECURITY_MODES:
+            problems.append(
+                f"AEGIS_SMTP_SECURITY must be one of {', '.join(SMTP_SECURITY_MODES)}, "
+                f"got {self.smtp_security!r}"
+            )
+        if bool(self.smtp_username) != bool(self.smtp_password):
+            problems.append("AEGIS_SMTP_USERNAME and AEGIS_SMTP_PASSWORD must be set together")
+        elif self.smtp_username and self.smtp_security == "none":
+            problems.append(
+                "AEGIS_SMTP_SECURITY must be starttls or ssl when SMTP credentials are set: "
+                "they would cross the network in clear text"
+            )
+        return problems
+
+    def _signal_source_problems(self) -> list[str]:
+        """A signal read from a source with no credentials would never be readable: refuse it."""
+        catalog: Catalog | None = getattr(self, "_catalog", None)
+        if catalog is None:
+            return []
+        configured = {
+            "prometheus": True,
+            "datadog": bool(self.datadog_api_key),
+            "cloudwatch": bool(self.cloudwatch_access_key_id),
+        }
+        variables = {"datadog": "AEGIS_DATADOG_API_KEY", "cloudwatch": "AEGIS_CLOUDWATCH_ACCESS_KEY_ID"}
+        return [
+            f"catalog signal {signal.name!r} reads from {signal.source}, which needs "
+            f"{variables[signal.source]} and the other {signal.source} settings"
+            for signal in catalog.signals
+            if not configured[signal.source]
+        ]
+
     def _pause_window_problems(self) -> list[str]:
         problems = []
         for env_name, raw in (
             ("AEGIS_WEBHOOK_PAUSE_WINDOWS", self.webhook_pause_windows),
             ("AEGIS_SLACK_PAUSE_WINDOWS", self.slack_pause_windows),
             ("AEGIS_PAGERDUTY_PAUSE_WINDOWS", self.pagerduty_pause_windows),
+            ("AEGIS_OPSGENIE_PAUSE_WINDOWS", self.opsgenie_pause_windows),
+            ("AEGIS_TEAMS_PAUSE_WINDOWS", self.teams_pause_windows),
+            ("AEGIS_EMAIL_PAUSE_WINDOWS", self.email_pause_windows),
         ):
             problems.extend(pause_window_problems(raw, env_name))
         return problems
@@ -605,9 +798,11 @@ class Settings:
         """Build the catalog; a broken catalog file is reported, never silently replaced."""
         if self.catalog_path:
             try:
-                catalog = load_catalog(self.catalog_path)
+                catalog = load_catalog(self.catalog_path, self.slo_target)
             except CatalogError as exc:
                 return [f"AEGIS_CATALOG_PATH {exc}"]
+            except TypeError:  # the SLO target is not a number, and its own check says so
+                return []
         else:
             try:
                 catalog = demo_catalog(
@@ -649,12 +844,51 @@ class Settings:
         problems = []
         for entry in entries:
             target, _, action = entry.partition(":")
-            if target not in targets or action not in actions:
+            if action in KUBERNETES_ACTIONS:
+                problems.extend(self._kubernetes_entry_problems(entry, target, catalog))
+            elif target not in targets or action not in actions:
                 problems.append(
                     f"AEGIS_REMEDIATION_ALLOWED_ACTIONS entry {entry!r} must be "
                     f"target:action with target in {sorted(targets)} (catalog services "
                     f"with an admin_url) and action in {sorted(actions)}"
                 )
+        return problems
+
+    def _kubernetes_entry_problems(self, entry: str, target: str, catalog: Catalog) -> list[str]:
+        """Why a target:action entry for a Kubernetes action cannot be honoured."""
+        prefix = f"AEGIS_REMEDIATION_ALLOWED_ACTIONS entry {entry!r}"
+        if self.kubernetes_enabled is not True:
+            return [f"{prefix} needs AEGIS_KUBERNETES_ENABLED=true"]
+        spec = catalog.kubernetes_targets.get(target)
+        if spec is None:
+            return [
+                f"{prefix} must name a catalog service with a kubernetes entry "
+                f"({sorted(catalog.kubernetes_targets)})"
+            ]
+        if spec.namespace not in self.kubernetes_namespaces:
+            return [f"{prefix}: namespace {spec.namespace!r} is not in AEGIS_KUBERNETES_NAMESPACES"]
+        return []
+
+    def _kubernetes_problems(self) -> list[str]:
+        if not isinstance(self.kubernetes_enabled, bool):
+            return [f"AEGIS_KUBERNETES_ENABLED must be true or false, got {self.kubernetes_enabled!r}"]
+        if not self.kubernetes_enabled:
+            return []
+        problems = []
+        if problem := oidc_url_problem(self.kubernetes_api_url):
+            problems.append(f"AEGIS_KUBERNETES_API_URL {problem}")
+        if not self.kubernetes_token_file.strip():
+            problems.append("AEGIS_KUBERNETES_TOKEN_FILE must name the ServiceAccount token file")
+        if not self.kubernetes_namespaces:
+            problems.append("AEGIS_KUBERNETES_NAMESPACES must list at least one namespace when Kubernetes is enabled")
+        problems.extend(
+            f"AEGIS_KUBERNETES_NAMESPACES entry {name!r} must be a Kubernetes namespace name"
+            for name in self.kubernetes_namespaces
+            if not _KUBERNETES_NAME_PATTERN.fullmatch(name)
+        )
+        low, high = self.kubernetes_min_replicas, self.kubernetes_max_replicas
+        if isinstance(low, int) and isinstance(high, int) and low > high:
+            problems.append("AEGIS_KUBERNETES_MIN_REPLICAS must not exceed AEGIS_KUBERNETES_MAX_REPLICAS")
         return problems
 
     @staticmethod
@@ -675,6 +909,9 @@ class Settings:
             "webhook": self.webhook_pause_windows,
             "slack": self.slack_pause_windows,
             "pagerduty": self.pagerduty_pause_windows,
+            "opsgenie": self.opsgenie_pause_windows,
+            "teams": self.teams_pause_windows,
+            "email": self.email_pause_windows,
         }.get(destination, "")
         return parse_pause_windows(raw)
 
@@ -720,13 +957,34 @@ class Settings:
         return (*DEFAULT_ALLOWED_HOSTS, *self._extra_allowed_hosts)
 
     @property
+    def kubernetes_namespaces(self) -> tuple[str, ...]:
+        """The namespaces Kubernetes remediation may act in."""
+        return tuple(item.strip() for item in self.kubernetes_namespaces_raw.split(",") if item.strip())
+
+    @property
+    def kubernetes_scope(self) -> KubernetesScope | None:
+        """What Kubernetes remediation may touch, or None while it is off."""
+        if not self.kubernetes_enabled:
+            return None
+        return KubernetesScope(
+            targets=self.catalog.kubernetes_targets,
+            namespaces=frozenset(self.kubernetes_namespaces),
+            min_replicas=self.kubernetes_min_replicas,
+            max_replicas=self.kubernetes_max_replicas,
+            api_url=self.kubernetes_api_url,
+            token_file=self.kubernetes_token_file,
+            ca_file=self.kubernetes_ca_file,
+            timeout_seconds=self.remediation_timeout_seconds,
+        )
+
+    @property
     def remediation_allowed_actions(self) -> frozenset[tuple[str, str]]:
         """The (target, action) pairs the executor may run."""
         if self._default_allowlist:
             return frozenset(
                 (target, action.value)
                 for target in self.catalog.remediation_targets
-                for action in RemediationAction
+                for action in ADMIN_ACTIONS
             )
         pairs = (
             item.strip().partition(":")

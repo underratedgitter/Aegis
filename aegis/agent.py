@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aegis.ai_providers import ToolCall, build_provider, provider_name
 from aegis.breaker import CircuitBreaker
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.logging_utils import log_safe
 from aegis.models import (
+    KUBERNETES_ACTIONS,
     Evidence,
     Investigation,
     InvestigationMode,
@@ -24,6 +25,7 @@ from aegis.redact import redact_text
 from aegis.remediation import RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import BACKEND_ERRORS
 from aegis.storage import Store, utc_now
+from aegis.telemetry import query_source
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Bounds for the OpenAI investigation. Any breach raises, and ``investigate``
+# Bounds for the model investigation. Any breach raises, and ``investigate``
 # falls back to the deterministic local investigation.
 LLM_REQUEST_TIMEOUT_SECONDS = 20.0
 LLM_MAX_RETRIES = 1
@@ -54,7 +56,7 @@ LOG_FIELD_MAX_CHARS = 200
 # The only log fields the model sees. Request ids and routes are client-supplied text, so
 # they stay out; everything else a log line carries is of no use for diagnosis.
 LOG_FIELDS = ("ts", "level", "service", "message", "status", "duration_ms", "fault", "dependency")
-# Past incidents with the same root cause are cited as context, never as proof.
+# Past incidents are cited as context, never as proof.
 INCIDENT_MEMORY_LIMIT = 3
 # Log lines a local investigation reads from the incident's services.
 INCIDENT_LOG_LINES = 12
@@ -112,7 +114,7 @@ class AgentInvestigator:
             # Nothing the model could propose is safe, so it is not asked.
             result = self._advisory_investigation(incident, advisory)
             result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
-        elif os.getenv("OPENAI_API_KEY"):
+        elif provider_name(self.settings):
             try:
                 result = self._guarded_llm_investigation(incident)
                 result["mode"] = InvestigationMode.LLM_TOOL_CALLING.value
@@ -122,7 +124,7 @@ class AgentInvestigator:
                 # Only a cause with no automated fix may come back without one.
                 if result["recommendation"] is not None or self._has_fix(incident):
                     RemediationExecutor.validate_recommendation(
-                        result["recommendation"], self.catalog.faults_by_target
+                        result["recommendation"], self.catalog.faults_by_target, self.settings.kubernetes_scope
                     )
             except Exception as exc:
                 logger.warning("LLM investigation of %s failed: %s", log_safe(incident_id), log_safe(exc))
@@ -231,7 +233,7 @@ class AgentInvestigator:
             Evidence(
                 source="incident_memory",
                 label=f"{item.get('id')} ({item.get('resolved_at') or 'closed'})",
-                detail=self._memory_detail(item),
+                detail=self._memory_detail(item, root),
             )
             for item in memory[:INCIDENT_MEMORY_LIMIT]
         ]
@@ -307,9 +309,17 @@ class AgentInvestigator:
         """Hypothesis, confidence and the catalog's fix for this root cause, if it has one."""
         diagnosis = catalog.diagnosis(root, frozenset(rules))
         recommendation = None
-        if diagnosis.target and diagnosis.fault:
+        action = RemediationAction(diagnosis.action)
+        if diagnosis.target and action.value in KUBERNETES_ACTIONS:
             recommendation = Recommendation(
-                action=RemediationAction.CLEAR_FAULT,
+                action=action,
+                target=diagnosis.target,
+                parameters={"replicas": diagnosis.replicas} if diagnosis.replicas else {},
+                reason=diagnosis.reason,
+            )
+        elif diagnosis.target and diagnosis.fault:
+            recommendation = Recommendation(
+                action=action,
                 target=diagnosis.target,
                 parameters={"fault": diagnosis.fault},
                 reason=diagnosis.reason,
@@ -318,16 +328,14 @@ class AgentInvestigator:
 
     def _llm_investigation(self, incident: dict[str, Any]) -> dict[str, Any]:
         """
-        Perform investigation using OpenAI tool-calling.
+        Perform investigation using the configured provider's tool-calling.
 
         Time, tool rounds and prompt size are all bounded; exceeding any of them
         raises so the caller can fall back to the local investigation.
         """
-        from openai import OpenAI
-
-        # The SDK default is a 10 minute timeout with 2 retries, which would pin the
-        # investigation thread (and the incident in "investigating") through an outage.
-        client = OpenAI(timeout=LLM_REQUEST_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES)
+        provider = build_provider(
+            self.settings, timeout=LLM_REQUEST_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES
+        )
         deadline = time.monotonic() + LLM_DEADLINE_SECONDS
         tools = self._tool_schemas()
         messages: list[dict[str, Any]] = [
@@ -365,20 +373,10 @@ class AgentInvestigator:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"Agent exceeded its {LLM_DEADLINE_SECONDS:g}s time budget")
-            # The message/tool payloads are built as plain dicts; the SDK accepts them
-            # at runtime but its overloads require the typed param classes.
-            response = client.chat.completions.create(  # type: ignore[call-overload]
-                model=self.settings.openai_model,
-                messages=messages,
-                tools=tools,
-                tool_choice="auto",
-                timeout=min(LLM_REQUEST_TIMEOUT_SECONDS, remaining),
-            )
-            message = response.choices[0].message
-            tool_calls = message.tool_calls or []
+            turn = provider.complete(messages, tools, min(LLM_REQUEST_TIMEOUT_SECONDS, remaining))
 
-            if not tool_calls:
-                content = message.content or "{}"
+            if not turn.tool_calls:
+                content = turn.content or "{}"
                 parsed: Any
                 try:
                     parsed = json.loads(content)
@@ -395,12 +393,15 @@ class AgentInvestigator:
             messages.append(
                 {
                     "role": "assistant",
-                    "content": message.content,
-                    "tool_calls": [call.model_dump() for call in tool_calls],
+                    "content": turn.content,
+                    "tool_calls": [
+                        {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
+                        for call in turn.tool_calls
+                    ],
                 }
             )
 
-            for index, call in enumerate(tool_calls):
+            for index, call in enumerate(turn.tool_calls):
                 if index >= LLM_MAX_TOOL_CALLS_PER_ROUND:
                     result: Any = {"error": "Too many tool calls in one round; call skipped"}
                 else:
@@ -413,16 +414,16 @@ class AgentInvestigator:
 
         raise RuntimeError("Agent exceeded tool-call budget")
 
-    def _run_llm_tool(self, call: Any, incident_id: str) -> Any:
+    def _run_llm_tool(self, call: ToolCall, incident_id: str) -> Any:
         """Run one model-requested tool; failures go back to the model instead of aborting."""
         try:
-            arguments = json.loads(call.function.arguments or "{}")
+            arguments = json.loads(call.arguments or "{}")
             if not isinstance(arguments, dict):
                 raise ValueError("Tool arguments must be a JSON object")
-            return self._call_tool(call.function.name, arguments, incident_id)
+            return self._call_tool(call.name, arguments, incident_id)
         except Exception as exc:
             logger.warning(
-                "LLM tool %s failed for %s: %s", log_safe(call.function.name), log_safe(incident_id), log_safe(exc)
+                "LLM tool %s failed for %s: %s", log_safe(call.name), log_safe(incident_id), log_safe(exc)
             )
             return {"error": _clip(error_summary(exc), 300)}
 
@@ -462,12 +463,14 @@ class AgentInvestigator:
         queries = self.catalog.snapshot_queries
         if metric not in queries:
             raise ValueError(f"Unknown metric; choose one of {sorted(queries)}")
-        return self.telemetry.prometheus_query(queries[metric])
+        return query_source(
+            self.telemetry, self.catalog.snapshot_sources.get(metric, "prometheus"), queries[metric]
+        )
 
     def _similar_incidents_tool(
         self, incident_id: str, limit: int = INCIDENT_MEMORY_LIMIT
     ) -> list[dict[str, Any]]:
-        """Past resolved incidents with the same root cause, reduced to what fixed them."""
+        """Past resolved incidents with the same root cause or similar text, reduced to what fixed them."""
         incident = self.store.get_incident(incident_id)
         if not incident:
             raise ValueError("Incident not found")
@@ -480,7 +483,7 @@ class AgentInvestigator:
         )
 
     @staticmethod
-    def _memory_detail(item: dict[str, Any]) -> str:
+    def _memory_detail(item: dict[str, Any], root: str) -> str:
         """One line of past-incident context: what was concluded and what fixed it."""
         fix = "no automated fix"
         if item.get("action"):
@@ -490,8 +493,11 @@ class AgentInvestigator:
         hypothesis = _clip(str(item.get("hypothesis") or "no hypothesis recorded"), 240)
         note = item.get("resolution_note")
         resolution = f" Manual resolution: {_clip(str(note), 160)}." if note else ""
+        occurrence = "Previous occurrence"
+        if item["root_cause_key"] != root:
+            occurrence = f"Related incident with another root cause, {item['root_cause_key']},"
         return (
-            f"Previous occurrence ({item.get('resolved_at') or 'closed'}) used {fix}; "
+            f"{occurrence} ({item.get('resolved_at') or 'closed'}) used {fix}; "
             f"verification={verification}. Then: {hypothesis}{resolution}"
         )
 
@@ -529,16 +535,29 @@ class AgentInvestigator:
     def _recommendation_rule(self) -> str:
         """The system-prompt sentence saying which fixes the model may propose."""
         targets = sorted(self.catalog.remediation_targets)
-        if not targets:
+        deployments = sorted(
+            f"{target}:{action}"
+            for target, action in self.settings.remediation_allowed_actions
+            if action in KUBERNETES_ACTIONS
+        )
+        if not targets and not deployments:
             return (
                 "No service has an automated fix: set recommendation to null and say in "
                 "next_checks what an operator should do."
             )
-        return (
-            "recommendation.action must be clear_fault or scale_simulation. "
-            f"target must be {' or '.join(targets)}; it is only a proposal and a human "
-            "approves execution."
-        )
+        rule = ""
+        if targets:
+            rule = (
+                "recommendation.action must be clear_fault or scale_simulation. "
+                f"target must be {' or '.join(targets)}; it is only a proposal and a human "
+                "approves execution."
+            )
+        if deployments:
+            rule += (
+                " A Kubernetes fix may instead be one of these target:action pairs, and scale_deployment "
+                f"needs parameters.replicas: {', '.join(deployments)}."
+            )
+        return rule.strip()
 
     def _runbook_slugs(self) -> list[str]:
         return sorted(path.stem for path in Path(self.settings.runbook_dir).glob("*.md"))
@@ -593,9 +612,10 @@ class AgentInvestigator:
                 "function": {
                     "name": "find_similar_incidents",
                     "description": (
-                        "Read up to 5 past resolved incidents with the same root cause: what "
-                        "was concluded, what fixed it, and whether that fix verified. Use it "
-                        "as context, not as proof."
+                        "Read up to 5 past resolved incidents: those with the same root cause "
+                        "first, then related ones with another root_cause_key. Each says what was "
+                        "concluded, what fixed it, and whether that fix verified. Use it as "
+                        "context, not as proof."
                     ),
                     "parameters": {
                         "type": "object",

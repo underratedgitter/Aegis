@@ -8,6 +8,51 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Multiwindow, multi-burn-rate SLO alerts (`slo_burn_1h`, `slo_burn_6h`, `slo_burn_3d`), from
+  Prometheus recording rules generated from the catalog's SLO (`make slo-rules`,
+  `python -m aegis.slo_main`). They skip `AEGIS_DETECTION_CYCLES`. A custom catalog opts in with
+  `service` and `cause` under `[slo]`. Compose Prometheus now keeps 4 days of data, not 2.
+- A Setup page in the control room: checks the configured Prometheus and Loki, lists the scrape jobs
+  Prometheus reports, generates a starter service catalog from the services and thresholds you pick,
+  and sends a test notification (`GET /api/setup/status`, `POST /api/setup/catalog`). Read-only: it
+  writes no file and fetches no address a caller supplies. See `docs/onboarding.md`.
+- Several control-plane replicas on one PostgreSQL database: they elect a leader through a lease
+  row (`AEGIS_LEADER_LEASE_SECONDS`), only the leader runs detection and auto-resolution, and
+  `/api/engine/status` reports the replica's `role`. Claiming a fix, opening an incident and merging
+  into one are race-safe across replicas, so a fix still runs exactly once.
+- AI providers: the tool-calling investigator now talks to a model through a small provider
+  interface (`aegis/ai_providers.py`). OpenAI behaves as before; `AEGIS_AI_PROVIDER=ollama`
+  (with `AEGIS_OLLAMA_URL`, `AEGIS_OLLAMA_MODEL`) uses a local Ollama server and is never chosen
+  implicitly, `none` forces the deterministic investigator. Redaction, tool allowlist, budgets,
+  circuit breaker and remediation validation apply to every provider.
+- PostgreSQL storage beside SQLite, chosen by `AEGIS_DATABASE_URL` (SQLite stays the default),
+  with versioned migrations and `python -m aegis.migrate_main` to copy an SQLite database across.
+  The `postgres` extra installs the driver; the image includes it.
+- Kubernetes remediation: approved recommendations can restart, scale (within
+  `AEGIS_KUBERNETES_MIN_REPLICAS`/`MAX_REPLICAS`) or roll back a Deployment through the
+  Kubernetes API, as `restart_deployment`, `scale_deployment` and `rollback_deployment`. Off by
+  default (`AEGIS_KUBERNETES_ENABLED`), scoped to `AEGIS_KUBERNETES_NAMESPACES`, taken only from the
+  catalog's new `[services.kubernetes]` entries and a cause's `action`, and allowed only by
+  explicit `service:action` entries in `AEGIS_REMEDIATION_ALLOWED_ACTIONS`; approval, idempotency,
+  retries, dry run, rate limits, audit and verification are unchanged. Ships an opt-in Kustomize
+  overlay (`deploy/k8s/remediation`) and Helm values (`kubernetesRemediation`) with a namespaced
+  Role granting only what the three actions use. See `docs/remediation.md`.
+
+- Datadog and AWS CloudWatch as telemetry sources: a catalog signal can set `source = "datadog"` or
+  `"cloudwatch"` (`AEGIS_DATADOG_*`, `AEGIS_CLOUDWATCH_*`; off by default). A failed or empty read is
+  missing data, as for Prometheus. See `docs/catalog.md`.
+- Opsgenie, Microsoft Teams (Workflows webhook) and email (SMTP) as notification destinations, with
+  quiet windows, test sends and delivery history like Slack and PagerDuty (`AEGIS_OPSGENIE_*`,
+  `AEGIS_TEAMS_*`, `AEGIS_SMTP_*`, `AEGIS_EMAIL_*`; off by default). See `docs/notifications.md`.
+
+- The control room overview shows a "Prometheus unreachable, check PROMETHEUS_URL" banner, with the
+  error, while Prometheus cannot be read.
+- `make start` prints the last lines of the control container's log when the control room does not
+  respond in time.
+- `make start` checks for `python3`, `curl` and Docker Compose before writing `.env` or building,
+  names every missing one with how to fix it, and ends with the next steps (where the API key is,
+  the Chaos lab, `make down`). Getting started gains a "Run from the wheel" section.
+
 - A Helm chart at `deploy/helm/aegis` for the control plane (Deployment fixed at one replica,
   Service, ConfigMap, data claim, backup CronJob with its own claim, optional Ingress and
   PrometheusRule). It references the existing `aegis-secrets` and `aegis-service-secrets`
@@ -113,6 +158,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Incident memory also finds finished incidents with another root cause when their text is related
+  (BM25), after those with the same root cause. `similar_incidents` entries gained `signal`.
+- Anomaly scores use the median and MAD instead of the mean and standard deviation, so an outage in
+  the recent history no longer hides the next anomaly. Catalog signals take an optional `season`
+  (`day` or `week`) to be scored against the same time in past seasons.
 
 - The engine reads a cycle's signals in parallel (at most 8 at a time, evaluated in catalog
   order so results are unchanged) and runs investigations on a pool of 4 threads instead of
@@ -143,6 +193,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `AEGIS_SLO_WINDOW` changed only the label of the SLO card; it now changes the queried window too.
+- A Prometheus outage is logged once ("Prometheus unreachable, check PROMETHEUS_URL (...)") with a
+  line when it recovers, instead of a warning per query and per rule every cycle.
 - A crashed investigation's timeline entry shows the error class (and Aegis's own messages)
   instead of the raw exception text, which for library errors could carry URLs and credentials.
 - Batch approval skips incidents that have no automated fix (the service is not answering
@@ -173,6 +226,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   about 0.3 ms. The overview itself is cached for one poll interval and dropped on any
   write to the database (about 3 ms for a cached poll). The migration builds the indexes
   at first start, which takes a moment on a large database.
+
+### Removed
+
+- Dependabot configuration. Dependencies are now updated by hand.
 
 ## [2.3.0] - 2026-12-08
 

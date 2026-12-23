@@ -6,3 +6,4 @@ kind: Kustomization
 resources:
   - servicemonitor.yaml
   - prometheusrule.yaml
+  - slo-rules.yaml

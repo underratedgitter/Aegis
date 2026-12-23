@@ -38,7 +38,16 @@ control room's Settings view, and `/api/engine/status` has no breaker open.
 Describe the services, signals and causes in a TOML catalog and set `AEGIS_CATALOG_PATH`;
 [Service catalog](catalog.md) has the table reference and
 [`examples/payments-catalog.toml`](../examples/payments-catalog.toml) a worked example. A
-good first catalog is deliberately small:
+good first catalog is deliberately small. The control room's **Setup** page gets you started: it
+checks that Prometheus and Loki answer, lists the scrape jobs Prometheus reports, and turns the
+services and thresholds you pick into a starter catalog (liveness, error rate and p95 latency for
+each) that you save and point `AEGIS_CATALOG_PATH` at. The page only reads, never writes the file,
+and only contacts the Prometheus and Loki already configured. The queries assume
+`http_requests_total` (with a `code` label) and `http_request_duration_seconds_bucket`, so edit
+them if your metrics differ. Setup also sends a test notification to the destinations you have
+configured.
+
+Whatever you start from:
 
 - signals you already page on, with the same threshold your alert uses;
 - a `liveness` signal for each service that owns signals, so "no traffic" is not mistaken
@@ -104,7 +113,7 @@ afterwards.
 
 ## 5. Route the incidents somewhere a human looks
 
-Configure signed webhooks, Slack or PagerDuty in [Notifications](notifications.md), and set
+Configure signed webhooks, Slack, PagerDuty, Opsgenie, Teams or email in [Notifications](notifications.md), and set
 quiet windows so a non-production environment does not page at night. Deliveries, retries
 and per-destination pauses are visible in Settings, with a CSV export.
 

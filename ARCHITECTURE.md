@@ -94,6 +94,8 @@ flowchart TB
 | `POST` | `/api/incidents/batch/approve` | Batch approve all | Yes |
 | `POST` | `/api/chaos` | Inject chaos fault | Yes (503 while no key is set) |
 | `GET` | `/api/catalog` | Services, SLO and mode (demo or catalog) the control room adapts to | Yes |
+| `GET` | `/api/setup/status` | Setup page: Prometheus and Loki reachability, scrape jobs, catalog mode, key and destinations | Yes |
+| `POST` | `/api/setup/catalog` | Setup page: render a starter catalog as text for the chosen services (writes nothing) | Yes |
 | `GET` | `/api/metrics` | Metric snapshot | Yes |
 | `GET` | `/api/logs` | Recent logs | Yes |
 | `GET` | `/api/runbooks` | List runbooks | Yes |
@@ -157,7 +159,7 @@ stateDiagram-v2
 | **Browser hardening** | CSP, `X-Frame-Options`, `nosniff` and `Referrer-Policy` on every response; HSTS over HTTPS |
 | **Error text** | Clients get the error class and HTTP status; detail (with URL credentials removed) stays in the server log |
 | **LLM input** | Logs, metrics and runbooks are marked untrusted in the prompt; the metrics tool takes named queries only and the logs tool returns selected, truncated fields |
-| **Webhook authenticity** | HMAC-SHA256 over the timestamp and raw body; a secret is required when a URL is set, and only incident summary fields leave the process. Slack and PagerDuty adapters use their own endpoint credentials and the same summary fields |
+| **Webhook authenticity** | HMAC-SHA256 over the timestamp and raw body; a secret is required when a URL is set, and only incident summary fields leave the process. The Slack, PagerDuty, Opsgenie, Teams and email adapters use their own endpoint or SMTP credentials and the same summary fields; the email subject is one line whatever the title holds, and SMTP credentials are refused over an unencrypted connection |
 
 ### ⚠️ Risks & Mitigations
 
@@ -266,9 +268,12 @@ The incident engine evaluates these in-process with the queries in `aegis/querie
 |------|-----------|----------|
 | `checkout_error_rate` | Checkout 5xx share of API requests > 15% (2 m rate) | high |
 | `checkout_slo_burn` | Checkout error-budget burn rate > 6x by default (2 m rate, 99.5% SLO; target, window, and threshold configurable) | high |
+| `slo_burn_1h` | Error budget burning over 14.4x in both the last 1 h and 5 m | high |
+| `slo_burn_6h` | Error budget burning over 6x in both the last 6 h and 30 m | high |
+| `slo_burn_3d` | Error budget burning over 1x in both the last 3 d and 6 h | medium |
 | `checkout_p95_latency` | Checkout p95 API latency > 0.75 s | medium |
 | `inventory_dependency_errors` | Checkout's inventory dependency errors > 0.05/s | high |
 | `checkout_cpu_burn` | Synthetic CPU stress active on checkout | medium |
 | `checkout_down` | A checkout target fails its Prometheus scrape | high |
 
-A rule must breach for `AEGIS_DETECTION_CYCLES` consecutive cycles before an incident opens. A signal that stays unreadable for `AEGIS_BLIND_SECONDS` opens one `telemetry:blind` incident.
+A rule must breach for `AEGIS_DETECTION_CYCLES` consecutive cycles before an incident opens. The `slo_burn_*` rules open one on the first breach: their long and short windows already filter blips. They read the error ratios that Prometheus records from `observability/slo-rules.yml`, which `make slo-rules` generates from the catalog's SLO. A window counts only once Prometheus holds 75% of it, so on a fresh demo these rules stay quiet. A signal that stays unreadable for `AEGIS_BLIND_SECONDS` opens one `telemetry:blind` incident.

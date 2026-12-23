@@ -12,7 +12,7 @@ INDEX = (STATIC / "index.html").read_text()
 APP_JS = (STATIC / "app.js").read_text()
 CSS = (STATIC / "styles.css").read_text()
 
-VIEWS = ("overview", "incidents", "chaos", "telemetry", "runbooks", "audit", "settings")
+VIEWS = ("overview", "incidents", "chaos", "telemetry", "runbooks", "audit", "setup", "settings")
 
 
 class TestShell:
@@ -100,6 +100,23 @@ class TestEveryEndpointIsReachable:
         assert not missing
 
 
+class TestSetupView:
+    def test_the_wizard_has_its_four_steps_and_actions(self):
+        for element in ("setup-connect", "setup-form", "setup-catalog", "setup-notifications", "setup-checklist"):
+            assert f'id="{element}"' in INDEX, element
+        assert 'data-action="setup-copy"' in INDEX
+        assert "/api/setup/status" in APP_JS
+        assert "/api/setup/catalog" in APP_JS
+        assert "AEGIS_CATALOG_PATH" in APP_JS + INDEX
+
+    def test_the_test_notification_step_reuses_the_gated_action(self):
+        assert 'can("notifications")' in APP_JS
+        assert 'data-action="test-notification"' in APP_JS
+
+    def test_the_view_does_not_requery_the_backends_on_every_poll(self):
+        assert re.search(r"setup: \{load: \(\{poll\}\) =>", APP_JS)
+
+
 class TestSloAndIncidentMemory:
     def test_the_slo_card_and_metric_show_the_burn_rate(self):
         assert "checkout_slo_burn_rate" in APP_JS
@@ -119,6 +136,14 @@ class TestEngineHealthDisplay:
         assert 'id="engine-status"' in INDEX
         assert ".pill-warn" in CSS
         assert "state.engine?.reason" in APP_JS
+
+    def test_overview_warns_when_prometheus_is_unreachable(self):
+        assert 'id="prom-banner"' in INDEX
+        assert 'role="alert"' in INDEX.split('id="prom-banner"')[1].split(">")[0]
+        assert "Prometheus unreachable, check PROMETHEUS_URL" in INDEX
+        assert "o.telemetry.prometheus" in APP_JS
+        assert '$("prom-banner").hidden' in APP_JS
+        assert ".banner" in CSS
 
     def test_settings_view_has_an_engine_health_panel_patched_in_place(self):
         assert 'id="set-engine-status"' in INDEX
@@ -147,6 +172,8 @@ class TestNotificationHealthDisplay:
     def test_each_destination_and_the_queue_are_rendered(self):
         assert "Signed webhook" in APP_JS
         assert "PagerDuty" in APP_JS
+        for label in ("Opsgenie", "Microsoft Teams", "Email"):
+            assert label in APP_JS
         assert "Notification queue" in APP_JS
         assert "last_failure_at" in APP_JS
 

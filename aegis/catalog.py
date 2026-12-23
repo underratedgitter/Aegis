@@ -16,14 +16,14 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aegis.models import BLIND_ROOT, AlertRule, Severity
+from aegis.models import BLIND_ROOT, AlertRule, Season, Severity, Source
 from aegis.queries import (
     CHECKOUT_CPU_BURN,
     CHECKOUT_DOWN,
     CHECKOUT_ERROR_RATE,
-    CHECKOUT_ERRORS_30M,
+    CHECKOUT_ERRORS,
     CHECKOUT_P95_LATENCY,
-    CHECKOUT_REQUESTS_30M,
+    CHECKOUT_REQUESTS,
     DEPENDENCY_ERROR_THRESHOLD,
     INVENTORY_DEPENDENCY_ERRORS,
     SLO_BURN_THRESHOLD,
@@ -32,8 +32,11 @@ from aegis.queries import (
     SNAPSHOT_QUERIES,
     build_slo_burn_rate,
 )
+from aegis.slo import BURN_ALERTS, WINDOW_TOKEN, BurnAlert, burn_rate_query
 
 NAME = r"^[a-z][a-z0-9_-]{0,62}$"
+# A Kubernetes DNS label: namespaces and Deployment names end up in an API path, so nothing else is allowed.
+KUBERNETES_NAME = r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
 CAUSE_KEY = r"^[a-z][a-z0-9_:.-]{0,127}$"
 GENERIC_NEXT_CHECKS = (
     "Confirm the signals that fired return below threshold",
@@ -47,6 +50,13 @@ class CatalogError(ValueError):
 
 class _Spec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class KubernetesSpec(_Spec):
+    """Where a service runs: the Deployment Aegis may restart, scale or roll back."""
+
+    namespace: str = Field(pattern=KUBERNETES_NAME)
+    deployment: str = Field(pattern=KUBERNETES_NAME)
 
 
 class ServiceSpec(_Spec):
@@ -65,17 +75,26 @@ class ServiceSpec(_Spec):
     # LogQL stream selector for the service's logs in Loki, e.g. {job="payments"}.
     # Without one, logs are read from <name>.jsonl in AEGIS_LOG_DIR (the demo's files).
     logs: str | None = Field(default=None, max_length=1000)
+    # The Deployment behind the service. Only used when AEGIS_KUBERNETES_ENABLED is true and
+    # AEGIS_REMEDIATION_ALLOWED_ACTIONS lists a Kubernetes action for this service.
+    kubernetes: KubernetesSpec | None = None
 
 
 class SignalSpec(_Spec):
-    """One PromQL reading that opens an incident when it crosses its threshold."""
+    """One reading that opens an incident when it crosses its threshold."""
 
     name: str = Field(pattern=NAME)
     title: str = Field(min_length=1, max_length=200)
     severity: Severity
+    # PromQL by default; a Datadog metrics query or a CloudWatch Metrics Insights query when
+    # `source` says so (the source's credentials are then required in Settings).
+    source: Source = "prometheus"
     query: str = Field(min_length=1, max_length=4000)
     threshold: float
     direction: Literal["gt", "lt"] = "gt"
+    # Set for a signal with a daily or weekly pattern: its anomaly score then compares a reading
+    # with the same time in past seasons.
+    season: Season | None = None
     # The service whose telemetry this is, and the cause it points to.
     service: str
     cause: str
@@ -92,6 +111,8 @@ class SignalSpec(_Spec):
             threshold=self.threshold,
             root_cause_key=self.cause,
             direction=self.direction,
+            source=self.source,
+            season=self.season,
         )
 
 
@@ -102,9 +123,12 @@ class CauseSpec(_Spec):
     hypothesis: str = Field(min_length=1, max_length=500)
     confidence: Literal["low", "medium", "high"] = "medium"
     runbook: str | None = Field(default=None, pattern=NAME)
-    # The automated fix: clear `fault` on `target`. Without both, the cause is advisory.
+    # The automated fix: clear `fault` on `target`, or restart / scale (to `replicas`) / roll back
+    # the Deployment of the `target` service. Without a target and its fault, the cause is advisory.
+    action: Literal["clear_fault", "restart_deployment", "scale_deployment", "rollback_deployment"] = "clear_fault"
     target: str | None = None
     fault: str | None = None
+    replicas: int | None = Field(default=None, ge=1)
     reason: str | None = Field(default=None, max_length=500)
     next_checks: tuple[str, ...] = GENERIC_NEXT_CHECKS
     # Dependency correlation: while `via` breaches, these symptom signals are filed
@@ -114,11 +138,44 @@ class CauseSpec(_Spec):
 
 
 class SLOSpec(_Spec):
-    """An availability SLO computed from request and error counts over the SLO window."""
+    """An availability SLO computed from request and error counts over the SLO window.
+
+    `$window` in the queries stands for the window. With a `service` and `cause` the SLO also
+    raises the burn-rate alerts of aegis/slo.py, filed under that cause.
+    """
 
     name: str = Field(min_length=1, max_length=100)
     requests_query: str = Field(min_length=1, max_length=4000)
     errors_query: str = Field(min_length=1, max_length=4000)
+    service: str | None = None
+    cause: str | None = None
+
+    @model_validator(mode="after")
+    def _alertable(self) -> SLOSpec:
+        if (self.service is None) != (self.cause is None):
+            raise ValueError("burn-rate alerts need both service and cause")
+        if self.service is not None:
+            for field in ("requests_query", "errors_query"):
+                if WINDOW_TOKEN not in getattr(self, field):
+                    raise ValueError(f"burn-rate alerts need {WINDOW_TOKEN} in {field}")
+        return self
+
+    def burn_signals(self, target: float) -> tuple[SignalSpec, ...]:
+        """The burn-rate alerts as signals reading the recorded ratios; none without a cause."""
+        if self.service is None or self.cause is None:
+            return ()
+        return tuple(
+            SignalSpec(
+                name=alert.name,
+                title=f"{self.name}: error budget burning over {alert.factor:g}x for {alert.long}",
+                severity=alert.severity,
+                query=burn_rate_query(self.name, alert, target),
+                threshold=alert.factor,
+                service=self.service,
+                cause=self.cause,
+            )
+            for alert in BURN_ALERTS
+        )
 
 
 class Catalog(_Spec):
@@ -183,6 +240,10 @@ class Catalog(_Spec):
             cause = causes.get(signal.cause)
             if cause is None:
                 problems.append(f"signal {signal.name!r}: unknown cause {signal.cause!r}")
+            elif signal.fault is not None and cause.action != "clear_fault":
+                problems.append(
+                    f"signal {signal.name!r}: fault only applies to a cause whose action is clear_fault"
+                )
             elif signal.fault is not None:
                 problems += _fault_problems(
                     f"signal {signal.name!r}", signal.fault, cause.target, services
@@ -194,7 +255,8 @@ class Catalog(_Spec):
                 problems.append(f"cause {cause.key!r} is reserved for telemetry blindness")
             if cause.target is not None and cause.target not in services:
                 problems.append(f"cause {cause.key!r}: unknown target service {cause.target!r}")
-            if cause.fault is not None:
+            problems += _action_problems(cause, services)
+            if cause.fault is not None and cause.action == "clear_fault":
                 problems += _fault_problems(
                     f"cause {cause.key!r}", cause.fault, cause.target, services
                 )
@@ -229,6 +291,13 @@ class Catalog(_Spec):
         return self
 
     # ─── Lookups ───────────────────────────────────────────────────────────
+
+    @property
+    def burn_alerts(self) -> dict[str, BurnAlert]:
+        """Signal name -> the burn-rate alert behind it, for a catalog whose SLO raises them."""
+        if self.slo is None or self.slo.cause is None:
+            return {}
+        return {alert.name: alert for alert in BURN_ALERTS}
 
     def rules(self) -> tuple[AlertRule, ...]:
         """The alert rules, in catalog order."""
@@ -269,6 +338,11 @@ class Catalog(_Spec):
         return {s.name: s.admin_url for s in self.services if s.admin_url}
 
     @property
+    def kubernetes_targets(self) -> dict[str, KubernetesSpec]:
+        """Service -> its Deployment, for services Aegis may act on through Kubernetes."""
+        return {s.name: s.kubernetes for s in self.services if s.kubernetes}
+
+    @property
     def faults_by_target(self) -> dict[str, frozenset[str]]:
         return {s.name: frozenset(s.faults) for s in self.services if s.admin_url}
 
@@ -278,6 +352,14 @@ class Catalog(_Spec):
             return dict(self.metrics)
         live = set(self.liveness)
         return {s.name: s.query for s in self.signals if s.name not in live}
+
+    @property
+    def snapshot_sources(self) -> dict[str, Source]:
+        """Snapshot query name -> its source; explicit `metrics` are always PromQL."""
+        if self.metrics is not None:
+            return {}
+        signals = {s.name: s for s in self.signals}
+        return {name: signals[name].source for name in self.snapshot_queries}
 
     def diagnosis(self, root: str, fired: set[str] | frozenset[str]) -> Diagnosis:
         """How to explain and fix an incident with this root, given the signals that fired.
@@ -293,12 +375,22 @@ class Catalog(_Spec):
                 confidence="low",
                 runbook=None,
                 target=None,
-                fault=None,
                 reason="",
                 next_checks=GENERIC_NEXT_CHECKS,
             )
         own = [s for s in self.signals if s.name in fired and s.cause == root]
         runbook = next((s.runbook for s in own if s.runbook), cause.runbook)
+        if cause.action != "clear_fault":
+            return Diagnosis(
+                hypothesis=cause.hypothesis,
+                confidence=cause.confidence,
+                runbook=runbook,
+                target=cause.target,
+                action=cause.action,
+                replicas=cause.replicas,
+                reason=cause.reason or _deployment_reason(cause),
+                next_checks=cause.next_checks,
+            )
         fault = next((s.fault for s in own if s.fault), cause.fault)
         target = cause.target if fault else None
         return Diagnosis(
@@ -322,7 +414,9 @@ class Diagnosis(BaseModel):
     confidence: str
     runbook: str | None
     target: str | None
-    fault: str | None
+    action: str = "clear_fault"
+    fault: str | None = None
+    replicas: int | None = None
     reason: str
     next_checks: tuple[str, ...]
 
@@ -346,6 +440,33 @@ def _is_http_url(value: str) -> bool:
     return parts.scheme in {"http", "https"} and bool(parts.hostname)
 
 
+def _deployment_reason(cause: CauseSpec) -> str:
+    what = {
+        "restart_deployment": "Restart the pods of",
+        "scale_deployment": f"Scale to {cause.replicas} replicas",
+        "rollback_deployment": "Roll back to the previous revision of",
+    }[cause.action]
+    return f"{what} the {cause.target} deployment after an operator confirms the evidence."
+
+
+def _action_problems(cause: CauseSpec, services: dict[str, ServiceSpec]) -> list[str]:
+    owner = f"cause {cause.key!r}"
+    if cause.action == "clear_fault":
+        return [f"{owner}: replicas only applies to scale_deployment"] if cause.replicas is not None else []
+    problems = []
+    if cause.fault is not None:
+        problems.append(f"{owner}: {cause.action} takes no fault")
+    if cause.target is None:
+        problems.append(f"{owner}: {cause.action} needs a target service")
+    elif cause.target in services and services[cause.target].kubernetes is None:
+        problems.append(f"{owner}: {cause.action} needs target {cause.target!r} to have a kubernetes entry")
+    if cause.action == "scale_deployment" and cause.replicas is None:
+        problems.append(f"{owner}: scale_deployment needs replicas")
+    if cause.action != "scale_deployment" and cause.replicas is not None:
+        problems.append(f"{owner}: replicas only applies to scale_deployment")
+    return problems
+
+
 def _fault_problems(
     owner: str, fault: str, target: str | None, services: dict[str, ServiceSpec]
 ) -> list[str]:
@@ -359,7 +480,7 @@ def _fault_problems(
     return []
 
 
-def load_catalog(path: str) -> Catalog:
+def load_catalog(path: str, slo_target: float = SLO_TARGET) -> Catalog:
     """Read and validate a TOML catalog; CatalogError explains everything wrong with it."""
     try:
         with open(path, "rb") as handle:
@@ -368,6 +489,12 @@ def load_catalog(path: str) -> Catalog:
         raise CatalogError(f"cannot read {path}: {exc.strerror or exc}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise CatalogError(f"{path} is not valid TOML: {exc}") from exc
+    try:
+        burn_signals = SLOSpec.model_validate(raw.get("slo")).burn_signals(slo_target)
+    except ValidationError:  # no SLO, or a broken one, which the whole catalog's check reports
+        burn_signals = ()
+    if isinstance(raw.get("signals"), list):
+        raw["signals"] += burn_signals
     try:
         return Catalog.model_validate(raw)
     except ValidationError as exc:
@@ -401,6 +528,13 @@ def demo_catalog(
 ) -> Catalog:
     """The checkout/inventory demo, as a catalog."""
     slo_burn = build_slo_burn_rate(slo_target, slo_burn_window)
+    slo = SLOSpec(
+        name="checkout availability",
+        requests_query=CHECKOUT_REQUESTS,
+        errors_query=CHECKOUT_ERRORS,
+        service="checkout",
+        cause="service:checkout",
+    )
     return Catalog(
         services=(
             ServiceSpec(
@@ -478,6 +612,7 @@ def demo_catalog(
                 service="checkout",
                 cause="service:checkout",
             ),
+            *slo.burn_signals(slo_target),
         ),
         causes=(
             CauseSpec(
@@ -518,16 +653,17 @@ def demo_catalog(
                     "it does not grant arbitrary command execution."
                 ),
                 next_checks=DEMO_NEXT_CHECKS,
-                absorbs=("checkout_error_rate", "checkout_slo_burn", "checkout_p95_latency"),
+                absorbs=(
+                    "checkout_error_rate",
+                    "checkout_slo_burn",
+                    "checkout_p95_latency",
+                    *(alert.name for alert in BURN_ALERTS),
+                ),
                 via="inventory_dependency_errors",
             ),
         ),
         metrics={**SNAPSHOT_QUERIES, "checkout_slo_burn_rate": slo_burn},
-        slo=SLOSpec(
-            name="checkout availability",
-            requests_query=CHECKOUT_REQUESTS_30M,
-            errors_query=CHECKOUT_ERRORS_30M,
-        ),
+        slo=slo,
     )
 
 

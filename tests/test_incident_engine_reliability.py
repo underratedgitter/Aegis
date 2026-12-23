@@ -1,5 +1,6 @@
 """The engine loop survives every failing dependency and never resolves on a missing reading."""
 
+import logging
 import sqlite3
 import threading
 import time
@@ -261,3 +262,15 @@ def test_interrupted_investigations_resume_on_start(tmp_path):
         engine.stop()
 
     assert resumed == ["inc-stuck"]
+
+
+def test_an_unreadable_signal_is_not_logged_per_rule_every_cycle(tmp_path, caplog):
+    error = {"value": None, "error": "HTTP error: ConnectError", "source": "prometheus"}
+    telemetry = ScriptedTelemetry({rule.query: error for rule in RULES})
+    engine, _ = _engine(tmp_path, telemetry)
+
+    with caplog.at_level(logging.WARNING, logger="aegis.incidents"):
+        engine.run_once()
+        engine.run_once()
+
+    assert "unreadable" not in caplog.text

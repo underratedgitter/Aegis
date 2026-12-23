@@ -86,6 +86,34 @@ OPENAI_MODEL=gpt-4.1-mini
 
 The key is only used by the control-plane investigator. The agent still has the same narrow read tools and the same remediation approval gate.
 
+To keep prompts on your own host, point the investigator at a local [Ollama](https://ollama.com) server instead. Ollama is never used unless you ask for it, and the model must support tool calling:
+
+```dotenv
+AEGIS_AI_PROVIDER=ollama
+AEGIS_OLLAMA_URL=http://host.docker.internal:11434
+AEGIS_OLLAMA_MODEL=llama3.1
+```
+
+## Run from the wheel (no Docker)
+
+Use this when you already run Prometheus (and optionally Loki) and want Aegis to watch your own services. Download the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases), then:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install ./aegis-2.3.0-py3-none-any.whl
+export AEGIS_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export PROMETHEUS_URL=http://localhost:9090      # where Aegis reads metrics
+export AEGIS_CATALOG_PATH=./catalog.toml         # your services; see examples/payments-catalog.toml
+aegis-control
+```
+
+Open <http://localhost:8000> and paste the key. Notes from a first run:
+
+- A bare `aegis-control` refuses to start: it listens on `0.0.0.0`, and without `AEGIS_API_KEY` that would leave every `/api` route open. Set a key as above, or add `AEGIS_HOST=127.0.0.1` to try it on loopback with no key.
+- Without `AEGIS_CATALOG_PATH` Aegis watches the bundled checkout and inventory demo services, which are not running, so every signal reads as unavailable. Point it at your catalog ([Service catalog](catalog.md)).
+- Incidents are stored in `./data/aegis.db` and runbooks are read from `./runbooks` (created if missing); change them with `AEGIS_DB_PATH` and `AEGIS_RUNBOOK_DIR`.
+- `GET /readyz` answers once the control plane is ready, and the control room's overview shows whether Prometheus and Loki are reachable.
+
 ## Demo workflow at a glance
 
 ```text
@@ -150,6 +178,12 @@ GRAFANA_PORT=3002 make start
 ```
 
 An explicit port is used as given and is not saved to `.env`; automatically chosen ports are (see [Run Aegis](#run-aegis)).
+
+### The control room says Prometheus is unreachable
+
+The overview banner and the control plane log both name `PROMETHEUS_URL`. Check that the URL is
+reachable from the control container (in the Compose stack it is `http://prometheus:9090`) and that
+any `PROMETHEUS_BEARER_TOKEN` or username and password match the server.
 
 ### Inspect or stop the stack
 

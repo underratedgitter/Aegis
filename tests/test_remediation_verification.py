@@ -231,6 +231,22 @@ def test_verification_interrupted_by_a_restart_is_resumed(tmp_path):
     executor.close()
 
 
+def test_replicas_resume_only_verifications_older_than_the_cutoff(tmp_path):
+    executor, store = build(tmp_path, SequenceTelemetry(0.0))
+    remediated(store, "inc-live")
+    store.upsert_incident("inc-dead", "t", "high", "service:checkout:memory", {"rule": "checkout_cpu_burn"})
+    record = store.get_incident("inc-live")["data"]["remediation"]
+    for incident_id, started in (("inc-live", "2026-01-01T00:10:00+00:00"), ("inc-dead", "2026-01-01T00:00:00+00:00")):
+        verifying = {**record["verification"], "started_at": started}
+        store.merge_incident(incident_id, {"remediation": {**record, "verification": verifying}})
+
+    executor.resume_verifications(stale_before="2026-01-01T00:05:00+00:00")
+
+    assert wait_for(lambda: verification(store, "inc-dead")["state"] == "verified")
+    assert verification(store, "inc-live")["state"] == "verifying"  # its replica is still on it
+    executor.close()
+
+
 def test_shutdown_stops_verifying_and_leaves_it_resumable(tmp_path):
     executor, store = build(tmp_path, SequenceTelemetry(1.0), window=60, interval=5)
     del executor._stop.wait  # use the real wait so close() has to interrupt it

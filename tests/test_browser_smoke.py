@@ -9,6 +9,7 @@ on machines without a browser.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -18,7 +19,7 @@ import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -113,6 +114,9 @@ def test_settings_notification_controls_in_a_browser(tmp_path):
             "AEGIS_WEBHOOK_BACKOFF_MS": "0",
             "AEGIS_SLACK_WEBHOOK_URL": "",
             "AEGIS_PAGERDUTY_ROUTING_KEY": "",
+            "AEGIS_OPSGENIE_API_KEY": "",
+            "AEGIS_TEAMS_WEBHOOK_URL": "",
+            "AEGIS_SMTP_HOST": "",
             "AEGIS_WEBHOOK_PAUSE_WINDOWS": "",
             "AEGIS_SLACK_PAUSE_WINDOWS": "",
             "AEGIS_PAGERDUTY_PAUSE_WINDOWS": "",
@@ -252,7 +256,9 @@ def test_settings_notification_controls_in_a_browser(tmp_path):
         receiver_thread.join(timeout=5)
 
 
-def _start_control_plane(tmp_path: Path, api_key: str) -> tuple[subprocess.Popen[bytes], str]:
+def _start_control_plane(
+    tmp_path: Path, api_key: str, extra_env: dict[str, str] | None = None
+) -> tuple[subprocess.Popen[bytes], str]:
     """Run the real control plane on a free port with an isolated database."""
     port = free_port()
     base_url = f"http://127.0.0.1:{port}"
@@ -268,6 +274,9 @@ def _start_control_plane(tmp_path: Path, api_key: str) -> tuple[subprocess.Popen
             "AEGIS_WEBHOOK_URL": "",
             "AEGIS_SLACK_WEBHOOK_URL": "",
             "AEGIS_PAGERDUTY_ROUTING_KEY": "",
+            "AEGIS_OPSGENIE_API_KEY": "",
+            "AEGIS_TEAMS_WEBHOOK_URL": "",
+            "AEGIS_SMTP_HOST": "",
             "AEGIS_BLIND_SECONDS": "0",
             "PROMETHEUS_URL": "http://127.0.0.1:1",
             "LOKI_URL": "http://127.0.0.1:1",
@@ -275,6 +284,7 @@ def _start_control_plane(tmp_path: Path, api_key: str) -> tuple[subprocess.Popen
             "INVENTORY_URL": "http://127.0.0.1:1",
         }
     )
+    env.update(extra_env or {})
     env.pop("OPENAI_API_KEY", None)
     process = subprocess.Popen(
         [sys.executable, "-m", "aegis.control_main"],
@@ -293,6 +303,96 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=5)
+
+
+class _FakePrometheus(BaseHTTPRequestHandler):
+    """Answers every instant query with one scrape job, so the setup page has something to offer."""
+
+    def do_GET(self):
+        body = json.dumps(
+            {
+                "status": "success",
+                "data": {
+                    "resultType": "vector",
+                    "result": [{"metric": {"job": "payments"}, "value": [0, "1"]}],
+                },
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - signature fixed by the base class
+        pass
+
+
+def test_setup_page_discovers_jobs_and_generates_a_catalog(tmp_path):
+    """The guided setup reads the configured Prometheus and hands back a catalog to save."""
+    chrome = chrome_or_skip()
+    prometheus = ThreadingHTTPServer(("127.0.0.1", 0), _FakePrometheus)
+    threading.Thread(target=prometheus.serve_forever, daemon=True).start()
+    process, base_url = _start_control_plane(
+        tmp_path,
+        "browser-admin-key",
+        {"PROMETHEUS_URL": f"http://127.0.0.1:{prometheus.server_address[1]}"},
+    )
+    try:
+        wait_for_health(base_url, process)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=True, args=["--no-sandbox"]
+            )
+            try:
+                page = browser.new_page()
+                page.add_init_script("sessionStorage.setItem('aegis-api-key', 'browser-admin-key')")
+                page.goto(f"{base_url}/#/setup", wait_until="domcontentloaded")
+                expect(page.locator("#setup-connect")).to_contain_text(
+                    "1 scrape jobs found", timeout=10_000
+                )
+                # Loki is not running here, and no notification destination is configured.
+                expect(page.locator("#setup-connect")).to_contain_text("unreachable")
+                expect(page.locator("#setup-notifications")).to_contain_text(
+                    "No destination is configured"
+                )
+
+                page.locator("[data-setup-row=payments] [data-setup-error]").fill("0.2")
+                page.get_by_role("button", name="Generate catalog").click()
+                catalog = page.locator("#setup-catalog-text")
+                expect(catalog).to_have_value(
+                    re.compile(r'name = "payments_error_rate"'), timeout=10_000
+                )
+                assert "threshold = 0.2" in catalog.input_value()
+                expect(page.locator("#setup-checklist")).to_contain_text("bundled demo")
+            finally:
+                browser.close()
+    finally:
+        _stop(process)
+        prometheus.shutdown()
+
+
+def test_setup_page_says_so_when_prometheus_is_unreachable(tmp_path):
+    chrome = chrome_or_skip()
+    process, base_url = _start_control_plane(tmp_path, "browser-admin-key")
+    try:
+        wait_for_health(base_url, process)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=True, args=["--no-sandbox"]
+            )
+            try:
+                page = browser.new_page()
+                page.add_init_script("sessionStorage.setItem('aegis-api-key', 'browser-admin-key')")
+                page.goto(f"{base_url}/#/setup", wait_until="domcontentloaded")
+                expect(page.locator("#setup-services")).to_contain_text(
+                    "No scrape jobs found", timeout=10_000
+                )
+                expect(page.locator("#setup-generate")).to_be_disabled()
+            finally:
+                browser.close()
+    finally:
+        _stop(process)
 
 
 def test_principal_panel_mints_a_token_and_hides_actions_the_role_lacks(tmp_path):
@@ -387,6 +487,9 @@ def test_control_room_asks_for_the_key_and_drops_a_rejected_one(tmp_path):
             "AEGIS_WEBHOOK_URL": "",
             "AEGIS_SLACK_WEBHOOK_URL": "",
             "AEGIS_PAGERDUTY_ROUTING_KEY": "",
+            "AEGIS_OPSGENIE_API_KEY": "",
+            "AEGIS_TEAMS_WEBHOOK_URL": "",
+            "AEGIS_SMTP_HOST": "",
             "AEGIS_BLIND_SECONDS": "0",
             "PROMETHEUS_URL": "http://127.0.0.1:1",
             "LOKI_URL": "http://127.0.0.1:1",

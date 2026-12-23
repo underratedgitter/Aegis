@@ -1,24 +1,85 @@
-"""SQLite storage with proper type hints and connection management."""
+"""SQLite storage with proper type hints and connection management.
+
+`Store` is the SQLite backend and the default. `aegis.pg_storage.PostgresStore` subclasses it
+for PostgreSQL and overrides only what is dialect-specific; `aegis.database.open_store` picks
+one from the settings.
+"""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
+from aegis.memory import rank
 from aegis.models import ExecutionState, Severity
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator
+    from collections.abc import Collection, Iterator, Sequence
+
+try:
+    import psycopg
+except ImportError:  # the PostgreSQL driver is the optional `postgres` extra
+    DATABASE_ERRORS: tuple[type[Exception], ...] = (sqlite3.Error,)
+    INTEGRITY_ERRORS: tuple[type[Exception], ...] = (sqlite3.IntegrityError,)
+else:
+    DATABASE_ERRORS = (sqlite3.Error, psycopg.Error)
+    INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
+
+# A result row: sqlite3.Row, or a mapping for PostgreSQL.
+Row = sqlite3.Row | dict[str, Any]
+
+
+class Cursor(Protocol):
+    """The part of a DB-API cursor the store reads results from."""
+
+    @property
+    def rowcount(self) -> int:
+        """Rows changed by the last statement."""
+
+    def fetchone(self) -> Any:
+        """The next row, or None."""
+
+    def fetchall(self) -> Any:
+        """All remaining rows."""
+
+
+class Database(Protocol):
+    """The part of a DB-API connection the store uses; sqlite3.Connection satisfies it."""
+
+    @property
+    def total_changes(self) -> int:
+        """Rows changed since the connection opened."""
+
+    def execute(self, sql: str, parameters: Sequence[Any] = ..., /) -> Cursor:
+        """Run one statement."""
+
+    def commit(self) -> None:
+        """End the transaction, keeping its changes."""
+
+    def rollback(self) -> None:
+        """End the transaction, discarding its changes."""
+
+    def close(self) -> None:
+        """Close the connection."""
+
 
 BUSY_TIMEOUT_MS = 10_000
 # Events returned for an incident unless the caller asks for another page size.
 DEFAULT_EVENT_LIMIT = 100
 # Recent detected/signal events inspected when deciding whether another one is due.
 SIGNAL_LOOKBACK = 200
+# Finished incidents with other root causes, newest first, that are searched for a related one.
+MEMORY_CANDIDATES = 500
+# Fields of a finished incident that say what it was, what was done about it and how that went.
+SUMMARY_FIELDS = (
+    "title", "signal", "hypothesis", "action", "target", "fault", "verification",
+    "resolution_note",
+)
 # Delivery history is for the Settings view, not an audit trail; keep it small.
 NOTIFICATION_HISTORY_LIMIT = 200
 
@@ -133,6 +194,14 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX incidents_root_cause_idx ON incidents(root_cause_key, last_seen)",
         f"CREATE INDEX incidents_investigated_idx ON incidents(id) WHERE {_INVESTIGATED}",
     ),
+    # 9: which replica leads. One row per role, holding the replica and when its claim lapses.
+    (
+        """CREATE TABLE leader_lease (
+          name TEXT PRIMARY KEY,
+          holder TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        )""",
+    ),
 )
 
 
@@ -161,7 +230,7 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _principal_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _principal_row(row: Row | None) -> dict[str, Any] | None:
     """A principal row as a dictionary, with the integer ``disabled`` as a boolean."""
     if row is None:
         return None
@@ -170,36 +239,110 @@ def _principal_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return principal
 
 
+def _summary(memory: dict[str, Any]) -> str:
+    """An incident as a short text: signals, hypothesis, fix and outcome."""
+    # Without the kind in front ("service:"), which unrelated root causes share.
+    subject = memory["root_cause_key"].rpartition(":")[2]
+    return " ".join([subject, *(str(memory[field]) for field in SUMMARY_FIELDS if memory[field])])
+
+
 class Store:
     """Thread-safe SQLite storage for incidents and events."""
+
+    # The few places where the SQL differs between backends; PostgresStore overrides them.
+    _investigated_count_sql = _INVESTIGATED_COUNT_SQL
+    _summary_columns = _SUMMARY_COLUMNS
+    _principal_name_order = "name COLLATE NOCASE"
+    # Whether several processes use one database, so leader election and cross-process locks apply.
+    shared = False
+
+    @staticmethod
+    def _json_value(path: str) -> str:
+        """SQL for the value at a dotted path inside an incident's `data_json`."""
+        return f"json_extract(data_json, '$.{path}')"
 
     def __init__(
         self, path: str, max_evidence: int = 100, signal_event_interval: float = 60.0
     ):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.max_evidence = max(1, max_evidence)  # [-0:] would keep everything
         self.signal_event_interval = max(0.0, signal_event_interval)
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(
-            path, check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000
-        )
-        self.db.row_factory = sqlite3.Row
+        self.db: Database = self._connect(path)
         try:
-            self._configure()
             self._migrate()
         except BaseException:
             self.db.close()
             raise
 
-    def _configure(self) -> None:
-        """Enable WAL so readers do not block the writer, and wait out brief lock contention.
+    def _lock_key(self, key: str) -> None:
+        """Take a lock on `key` that lasts until the transaction ends; SQLite has one process."""
+
+    @contextmanager
+    def _exclusive(self, key: str) -> Iterator[None]:
+        """Run a read-modify-write that no other replica may interleave with, then commit it.
+
+        The body's changes are rolled back if it raises. With one process the store lock
+        already makes it atomic, so only a shared database takes a lock here.
+        """
+        self._lock_key(key)
+        try:
+            yield
+        except BaseException:
+            self.db.rollback()
+            raise
+        self.db.commit()
+
+    def acquire_lease(self, name: str, holder: str, ttl_seconds: float) -> bool:
+        """Take or renew the lease `name` for `holder`; False while another holder's has not lapsed.
+
+        One statement does the check and the write, so of any number of replicas calling at
+        once exactly one gets True.
+        """
+        now = datetime.now(UTC)
+        with self.lock:
+            changed = self.db.execute(
+                "INSERT INTO leader_lease(name,holder,expires_at) VALUES(?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, "
+                "expires_at = excluded.expires_at "
+                "WHERE leader_lease.holder = excluded.holder OR leader_lease.expires_at < ?",
+                (name, holder, (now + timedelta(seconds=ttl_seconds)).isoformat(), now.isoformat()),
+            ).rowcount
+            self.db.commit()
+        return changed == 1
+
+    def release_lease(self, name: str, holder: str) -> None:
+        """Give up the lease at once so another replica need not wait for it to lapse."""
+        with self.lock:
+            self.db.execute("DELETE FROM leader_lease WHERE name = ? AND holder = ?", (name, holder))
+            self.db.commit()
+
+    def lease_holder(self, name: str) -> str | None:
+        """Who holds the lease now, or None when nobody does or it has lapsed."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT holder FROM leader_lease WHERE name = ? AND expires_at >= ?",
+                (name, utc_now()),
+            ).fetchone()
+        return None if row is None else str(row["holder"])
+
+    def _connect(self, path: str) -> Database:
+        """Open the database file and enable WAL so readers do not block the writer.
 
         WAL with synchronous=NORMAL cannot corrupt the database on a crash; at worst the
-        last transactions before a power loss are rolled back.
+        last transactions before a power loss are rolled back. The busy timeout waits out
+        brief lock contention.
         """
-        self.db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        self.db.execute("PRAGMA journal_mode = WAL")
-        self.db.execute("PRAGMA synchronous = NORMAL")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+        except BaseException:
+            db.close()
+            raise
+        return db
 
     @property
     def change_count(self) -> int:
@@ -252,7 +395,7 @@ class Store:
             self.db.rollback()
             raise
 
-    def _row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+    def _row(self, row: Row | None) -> dict[str, Any] | None:
         """Convert a database row to a dictionary."""
         if row is None:
             return None
@@ -260,7 +403,7 @@ class Store:
         result["data"] = json.loads(result.pop("data_json") or "{}")
         return result
 
-    def _rows(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    def _rows(self, rows: list[Row]) -> list[dict[str, Any]]:
         """Convert multiple database rows to dictionaries."""
         converted = (self._row(row) for row in rows)
         return [row for row in converted if row is not None]
@@ -312,13 +455,14 @@ class Store:
                 f"SELECT COUNT(*) FROM incidents {where}", params
             ).fetchone()[0]
             rows = self.db.execute(
-                f"SELECT {_SUMMARY_COLUMNS} FROM incidents {where} {_STATUS_ORDER} LIMIT ? OFFSET ?",
+                f"SELECT {self._summary_columns} FROM incidents {where} {_STATUS_ORDER} "
+                "LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
         return [self._summary(row) for row in rows], total
 
     @staticmethod
-    def _summary(row: sqlite3.Row) -> dict[str, Any]:
+    def _summary(row: Row) -> dict[str, Any]:
         result = dict(row)
         state = result.pop("verification_state")
         labels = json.loads(result.pop("runbooks") or "[]")
@@ -366,7 +510,7 @@ class Store:
     def investigated_count(self) -> int:
         """Number of incidents the agent has investigated."""
         with self.lock:
-            return int(self.db.execute(_INVESTIGATED_COUNT_SQL).fetchone()[0])
+            return int(self.db.execute(self._investigated_count_sql).fetchone()[0])
 
     def get_incident(self, incident_id: str) -> dict[str, Any] | None:
         """Get a single incident by ID."""
@@ -386,7 +530,8 @@ class Store:
     def similar_incidents(
         self, root_cause_key: str, exclude_id: str, limit: int = 3
     ) -> list[dict[str, Any]]:
-        """Finished incidents with the same root cause, newest first.
+        """Finished incidents like the one named by `exclude_id`: those with the same root cause,
+        newest first, then those whose summary reads most like it.
 
         Only the fields that make a usable memory are returned: what the agent
         concluded, what was proposed, and whether that fix verified. The evidence
@@ -394,21 +539,37 @@ class Store:
         without loading its whole record.
         """
         limit = max(1, min(int(limit), 20))
+        finished = "id != ? AND status IN ('resolved', 'closed')"
         with self.lock:
-            rows = self.db.execute(
-                "SELECT id, title, severity, root_cause_key, first_seen, resolved_at, "
-                "json_extract(data_json, '$.investigation.hypothesis') AS hypothesis, "
-                "json_extract(data_json, '$.investigation.confidence') AS confidence, "
-                "json_extract(data_json, '$.recommendation.action') AS action, "
-                "json_extract(data_json, '$.recommendation.target') AS target, "
-                "json_extract(data_json, '$.recommendation.parameters.fault') AS fault, "
-                "json_extract(data_json, '$.remediation.verification.state') AS verification, "
-                "json_extract(data_json, '$.resolution.note') AS resolution_note "
-                "FROM incidents WHERE root_cause_key = ? AND id != ? "
-                "AND status IN ('resolved', 'closed') "
-                "ORDER BY COALESCE(resolved_at, last_seen) DESC LIMIT ?",
-                (root_cause_key, exclude_id, limit),
-            ).fetchall()
+            found = self._memories(
+                f"root_cause_key = ? AND {finished}", (root_cause_key, exclude_id), limit
+            )
+            current = self._memories("id = ?", (exclude_id,), 1)
+            if len(found) == limit or not current:
+                return found
+            others = self._memories(
+                f"root_cause_key != ? AND {finished}", (root_cause_key, exclude_id), MEMORY_CANDIDATES
+            )
+        related = rank(_summary(current[0]), [_summary(other) for other in others])
+        return found + [others[index] for index in related[: limit - len(found)]]
+
+    def _memories(self, where: str, parameters: tuple[str, ...], limit: int) -> list[dict[str, Any]]:
+        """The newest incidents matching a condition, reduced to what makes a usable memory."""
+        value = self._json_value
+        rows = self.db.execute(
+            "SELECT id, title, severity, root_cause_key, first_seen, resolved_at, "
+            f"{value('latest_evidence.rule')} AS signal, "
+            f"{value('investigation.hypothesis')} AS hypothesis, "
+            f"{value('investigation.confidence')} AS confidence, "
+            f"{value('recommendation.action')} AS action, "
+            f"{value('recommendation.target')} AS target, "
+            f"{value('recommendation.parameters.fault')} AS fault, "
+            f"{value('remediation.verification.state')} AS verification, "
+            f"{value('resolution.note')} AS resolution_note "
+            f"FROM incidents WHERE {where} "
+            "ORDER BY COALESCE(resolved_at, last_seen) DESC LIMIT ?",
+            (*parameters, limit),
+        ).fetchall()
         return [dict(row) for row in rows]
 
     def upsert_incident(
@@ -425,7 +586,7 @@ class Store:
         Returns:
             Tuple of (incident_dict, created_flag)
         """
-        with self.lock:
+        with self.lock, self._exclusive("incidents"):
             now = utc_now()
             existing = self.find_active_by_root(root_cause_key)
             if existing:
@@ -540,7 +701,7 @@ class Store:
         Returns:
             The updated incident, or None if it is missing or its status is not allowed.
         """
-        with self.lock:
+        with self.lock, self._exclusive("incidents"):
             row = self.db.execute(
                 "SELECT * FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone()
@@ -578,24 +739,33 @@ class Store:
             self.db.commit()
             return cursor.rowcount == 1
 
-    def recover_interrupted_executions(self) -> list[str]:
+    def recover_interrupted_executions(self, stale_before: str | None = None) -> list[str]:
         """Return incidents left in "executing" by a crash to "approved" so they can be retried.
 
-        Only call this at startup, before anything can start a new execution.
+        Without `stale_before` this assumes one process, so call it at startup, before anything
+        can start a new execution. With replicas sharing the database another replica may be
+        running a fix right now, so only executions last touched before `stale_before` (an ISO
+        time, older than any run can last) are recovered; younger ones are left to their owner.
 
         Returns:
             IDs of the incidents that were recovered.
         """
         with self.lock:
             rows = self.db.execute("SELECT id FROM incidents WHERE status = 'executing'").fetchall()
-            recovered = [row["id"] for row in rows]
-            for incident_id in recovered:
+            recovered = []
+            for incident_id in (row["id"] for row in rows):
                 latest = self.db.execute(
                     "SELECT * FROM remediation_executions WHERE incident_id = ? "
                     "ORDER BY id DESC LIMIT 1",
                     (incident_id,),
                 ).fetchone()
                 execution = self._execution(latest)
+                if stale_before is not None and (
+                    execution is None
+                    or (execution["finished_at"] or execution["started_at"]) >= stale_before
+                ):
+                    continue
+                recovered.append(incident_id)
                 if execution and execution["state"] == ExecutionState.SUCCEEDED:
                     # The action was applied and recorded; only the incident write was lost.
                     self.merge_incident(incident_id, {"remediation": execution["detail"]}, status="open")
@@ -618,19 +788,20 @@ class Store:
                 )
             self.db.execute(
                 "UPDATE remediation_executions SET state = ?, finished_at = ?, detail_json = ? "
-                "WHERE state = ?",
+                "WHERE state = ?" + ("" if stale_before is None else " AND started_at < ?"),
                 (
                     ExecutionState.UNKNOWN.value,
                     utc_now(),
                     json.dumps({"error": "interrupted by a control-plane restart"}),
                     ExecutionState.IN_FLIGHT.value,
+                    *(() if stale_before is None else (stale_before,)),
                 ),
             )
             self.db.commit()
             return recovered
 
     @staticmethod
-    def _execution(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    def _execution(row: Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         result = dict(row)
@@ -678,16 +849,13 @@ class Store:
             row) when another execution is in flight on the target; ("rate_limited",
             row) with the oldest execution still counted in the window.
         """
-        with self.lock:
+        with self.lock, self._exclusive("executions"):
             existing = self.get_execution(idempotency_key)
             if existing and existing["state"] != ExecutionState.FAILED:
                 return "existing", existing
-            busy = self.db.execute(
-                "SELECT * FROM remediation_executions WHERE target = ? AND state = ?",
-                (target, ExecutionState.IN_FLIGHT.value),
-            ).fetchone()
+            busy = self._in_flight(target)
             if busy is not None:
-                return "target_busy", self._execution(busy) or {}
+                return "target_busy", busy
             now = utc_now()
             cutoff = (datetime.fromisoformat(now) - timedelta(seconds=window_seconds)).isoformat()
             counted = self.db.execute(
@@ -697,29 +865,60 @@ class Store:
             ).fetchall()
             if len(counted) >= max_per_window:
                 return "rate_limited", self._execution(counted[0]) or {}
-            if existing:
-                self.db.execute(
-                    "UPDATE remediation_executions SET state = ?, approver = ?, attempts = 0, "
-                    "started_at = ?, finished_at = NULL, detail_json = '{}' WHERE idempotency_key = ?",
-                    (ExecutionState.IN_FLIGHT.value, approver, now, idempotency_key),
-                )
-            else:
-                self.db.execute(
-                    "INSERT INTO remediation_executions(idempotency_key,incident_id,action,target,"
-                    "parameters_json,approver,state,started_at) VALUES(?,?,?,?,?,?,?,?)",
-                    (
-                        idempotency_key,
-                        incident_id,
-                        action,
-                        target,
-                        json.dumps(parameters),
-                        approver,
-                        ExecutionState.IN_FLIGHT.value,
-                        now,
-                    ),
-                )
+            # Another replica may claim between the checks above and this write. The unique
+            # key and the one-in-flight-per-target index make the database refuse the second
+            # writer, and a retry only takes a row that is still failed.
+            try:
+                if existing:
+                    taken = self.db.execute(
+                        "UPDATE remediation_executions SET state = ?, approver = ?, attempts = 0, "
+                        "started_at = ?, finished_at = NULL, detail_json = '{}' "
+                        "WHERE idempotency_key = ? AND state = ?",
+                        (
+                            ExecutionState.IN_FLIGHT.value,
+                            approver,
+                            now,
+                            idempotency_key,
+                            ExecutionState.FAILED.value,
+                        ),
+                    ).rowcount
+                else:
+                    self.db.execute(
+                        "INSERT INTO remediation_executions(idempotency_key,incident_id,action,target,"
+                        "parameters_json,approver,state,started_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            idempotency_key,
+                            incident_id,
+                            action,
+                            target,
+                            json.dumps(parameters),
+                            approver,
+                            ExecutionState.IN_FLIGHT.value,
+                            now,
+                        ),
+                    )
+                    taken = 1
+            except INTEGRITY_ERRORS:
+                taken = 0
+            if taken != 1:
+                self.db.rollback()
+                return self._lost_claim(idempotency_key, target)
             self.db.commit()
             return "claimed", self.get_execution(idempotency_key) or {}
+
+    def _in_flight(self, target: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT * FROM remediation_executions WHERE target = ? AND state = ?",
+            (target, ExecutionState.IN_FLIGHT.value),
+        ).fetchone()
+        return None if row is None else self._execution(row) or {}
+
+    def _lost_claim(self, idempotency_key: str, target: str) -> tuple[str, dict[str, Any]]:
+        """The answer for a claim another replica won: its row, as an existing or busy execution."""
+        existing = self.get_execution(idempotency_key)
+        if existing and existing["state"] != ExecutionState.FAILED:
+            return "existing", existing
+        return "target_busy", self._in_flight(target) or {}
 
     def finish_execution(
         self, idempotency_key: str, state: str, attempts: int, detail: dict[str, Any]
@@ -926,21 +1125,22 @@ class Store:
         """Add a named principal; the caller supplies only the token's hash.
 
         Raises:
-            sqlite3.IntegrityError: the name or the token hash is already in use.
+            INTEGRITY_ERRORS: the name or the token hash is already in use.
         """
         with self.lock:
             try:
-                cursor = self.db.execute(
-                    "INSERT INTO principals(name,role,token_hash,created_at) VALUES(?,?,?,?)",
+                created = self.db.execute(
+                    "INSERT INTO principals(name,role,token_hash,created_at) VALUES(?,?,?,?) "
+                    "RETURNING id",
                     (name, role, token_hash, utc_now()),
-                )
+                ).fetchone()
                 self.db.commit()
-            except sqlite3.IntegrityError:
+            except INTEGRITY_ERRORS:
                 self.db.rollback()
                 raise
             row = self.db.execute(
                 "SELECT id,name,role,created_at,disabled FROM principals WHERE id = ?",
-                (cursor.lastrowid,),
+                (created["id"],),
             ).fetchone()
         principal = _principal_row(row)
         assert principal is not None
@@ -960,7 +1160,7 @@ class Store:
         with self.lock:
             rows = self.db.execute(
                 "SELECT id,name,role,created_at,disabled FROM principals "
-                "ORDER BY name COLLATE NOCASE"
+                f"ORDER BY {self._principal_name_order}"
             ).fetchall()
         return [principal for row in rows if (principal := _principal_row(row)) is not None]
 
@@ -1042,7 +1242,7 @@ class Store:
         """
         filters = {"action": action, "incident_id": incident_id, "approver": approver}
         active = {column: value for column, value in filters.items() if value is not None}
-        where = " AND ".join(f"{column} = ?" for column in active) or "1"
+        where = " AND ".join(f"{column} = ?" for column in active) or "1 = 1"
         with self.lock:
             total = self.db.execute(
                 f"SELECT COUNT(*) FROM audit_log WHERE {where}", tuple(active.values())

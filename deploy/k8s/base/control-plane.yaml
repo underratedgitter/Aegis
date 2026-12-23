@@ -41,7 +41,8 @@ spec:
         prometheus.io/port: "8000"
         prometheus.io/path: /metrics
     spec:
-      # Aegis never calls the Kubernetes API, so the pod gets no ServiceAccount token.
+      # Aegis does not call the Kubernetes API here, so the pod gets no ServiceAccount token.
+      # Only deploy/k8s/remediation, an opt-in overlay, adds one.
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
       securityContext:

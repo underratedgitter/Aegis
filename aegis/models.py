@@ -11,6 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field
 # Pydantic resolves field annotations at class creation, so Role cannot move under TYPE_CHECKING.
 from aegis.rbac import Role  # noqa: TC001
 
+# The telemetry backends a catalog signal can be read from.
+Source = Literal["prometheus", "datadog", "cloudwatch"]
+
+# How often a signal's usual pattern repeats.
+Season = Literal["day", "week"]
+
 # ─── Enums ────────────────────────────────────────────────────────────────────
 
 class IncidentStatus(StrEnum):
@@ -64,6 +70,20 @@ ALERTMANAGER_ROOT_PREFIX = "alertmanager:"
 class RemediationAction(StrEnum):
     CLEAR_FAULT = "clear_fault"
     SCALE_SIMULATION = "scale_simulation"
+    RESTART_DEPLOYMENT = "restart_deployment"
+    SCALE_DEPLOYMENT = "scale_deployment"
+    ROLLBACK_DEPLOYMENT = "rollback_deployment"
+
+
+# Actions that go through Kubernetes. They are never in the default allowlist: each
+# (target, action) pair has to be listed in AEGIS_REMEDIATION_ALLOWED_ACTIONS.
+KUBERNETES_ACTIONS = frozenset(
+    {
+        RemediationAction.RESTART_DEPLOYMENT.value,
+        RemediationAction.SCALE_DEPLOYMENT.value,
+        RemediationAction.ROLLBACK_DEPLOYMENT.value,
+    }
+)
 
 
 # ─── Evidence & Investigation ─────────────────────────────────────────────────
@@ -93,38 +113,6 @@ class Investigation(BaseModel):
     tools_used: list[str] = Field(default_factory=list)
     generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     fallback_reason: str | None = None
-
-
-# ─── Incident ─────────────────────────────────────────────────────────────────
-
-class IncidentData(BaseModel):
-    latest_evidence: dict[str, Any] | None = None
-    evidence: list[dict[str, Any]] = Field(default_factory=list)
-    investigation: Investigation | None = None
-    recommendation: Recommendation | None = None
-    approval: dict[str, Any] | None = None
-    remediation: dict[str, Any] | None = None
-
-
-class Incident(BaseModel):
-    id: str
-    title: str
-    severity: Severity
-    status: IncidentStatus
-    root_cause_key: str
-    first_seen: str
-    last_seen: str
-    resolved_at: str | None = None
-    data: IncidentData = Field(default_factory=IncidentData)
-
-
-class IncidentEvent(BaseModel):
-    id: int
-    incident_id: str
-    at: str
-    kind: str
-    message: str
-    data: dict[str, Any] = Field(default_factory=dict)
 
 
 # ─── API Requests ─────────────────────────────────────────────────────────────
@@ -186,7 +174,7 @@ class NotificationTestRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    destination: Literal["webhook", "slack", "pagerduty", "all"] = "all"
+    destination: Literal["webhook", "slack", "pagerduty", "opsgenie", "teams", "email", "all"] = "all"
 
 
 class NotificationWindowsRequest(BaseModel):
@@ -321,6 +309,10 @@ class AlertRule(BaseModel):
     threshold: float
     root_cause_key: str
     direction: str = "gt"
+    # Which backend answers `query`.
+    source: Source = "prometheus"
+    # How often the signal repeats itself, for its anomaly score.
+    season: Season | None = None
 
     def fires(self, value: float | None) -> bool:
         if value is None:
@@ -333,7 +325,3 @@ class AnomalyResult(BaseModel):
     baseline: float | None
     z_score: float | None
     anomalous: bool
-
-
-class EngineRunResult(BaseModel):
-    fired: list[dict[str, Any]]

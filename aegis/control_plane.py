@@ -8,12 +8,12 @@ import csv
 import io
 import json
 import logging
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any
@@ -37,6 +37,7 @@ from aegis import __version__
 from aegis.agent import LLM_BREAKER_COOLDOWN_SECONDS, LLM_BREAKER_FAILURES, AgentInvestigator
 from aegis.auth import AuthFailureLimiter, bearer_header, presented_token, token_matches
 from aegis.breaker import CircuitBreaker
+from aegis.database import open_store
 from aegis.errors import error_summary
 from aegis.http_security import (
     DOCS_CSP,
@@ -47,6 +48,7 @@ from aegis.http_security import (
     internal_error_response,
     request_id,
 )
+from aegis.leadership import LeaderElection
 from aegis.logging_utils import QueryRedactingFilter, configure_logging, log_safe
 from aegis.models import (
     AlertmanagerWebhook,
@@ -96,7 +98,14 @@ from aegis.rbac import (
 from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
-from aegis.storage import CLOSED_STATUSES, DEFAULT_EVENT_LIMIT, Store, utc_now
+from aegis.setup import SetupCatalogRequest, build_catalog_toml, loki_check, prometheus_check
+from aegis.storage import (
+    CLOSED_STATUSES,
+    DATABASE_ERRORS,
+    DEFAULT_EVENT_LIMIT,
+    INTEGRITY_ERRORS,
+    utc_now,
+)
 from aegis.supervisor import EngineStatus, SupervisedEngine
 from aegis.telemetry import Telemetry
 
@@ -108,9 +117,7 @@ logger = configure_logging("aegis-control-plane")
 logging.getLogger("uvicorn.access").addFilter(QueryRedactingFilter({"/auth/callback"}))
 settings = Settings()
 settings.ensure_dirs()
-store = Store(
-    settings.db_path, settings.max_evidence_history, settings.signal_event_interval
-)
+store = open_store(settings)
 telemetry = Telemetry(settings)
 notifier = WebhookNotifier(settings, history=store.record_notification_delivery)
 
@@ -124,6 +131,23 @@ def _restore_notification_state() -> None:
             notifier.set_pause_windows(destination, windows)
 llm_breaker = CircuitBreaker("llm", LLM_BREAKER_FAILURES, LLM_BREAKER_COOLDOWN_SECONDS)
 agent = AgentInvestigator(settings, store, telemetry, llm_breaker=llm_breaker)
+
+
+def _recover_after_failover() -> None:
+    """Finish what a crashed replica left behind, without touching what live replicas are doing.
+
+    A single process recovers everything at startup. With replicas sharing the database, a new
+    leader only takes runs and verifications that are older than any can last.
+    """
+    grace = max(RECOVERY_GRACE_SECONDS, 10 * settings.remediation_timeout_seconds)
+    runs_before = (datetime.now(UTC) - timedelta(seconds=grace)).isoformat()
+    verifications_before = (
+        datetime.now(UTC) - timedelta(seconds=grace + settings.remediation_verify_seconds)
+    ).isoformat()
+    store.recover_interrupted_executions(stale_before=runs_before)
+    remediation.resume_verifications(stale_before=verifications_before)
+
+
 engine = SupervisedEngine(
     settings,
     store,
@@ -134,7 +158,11 @@ engine = SupervisedEngine(
         "llm": llm_breaker,
     },
     notifier=notifier,
+    # Replicas of one shared database elect a leader for the engine; one process needs no election.
+    election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
+    on_promoted=_recover_after_failover,
 )
+
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
 engine.agent = agent
 REGISTRY.register(ControlPlaneCollector(store, engine))
@@ -183,7 +211,7 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
         detail = {**detail, "actor_verified": _audit_source.get() in VERIFIED_SOURCES}
     try:
         store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
 
 
@@ -196,6 +224,8 @@ remediation = RemediationExecutor(
 
 _rate_limits: dict[str, list[float]] = {}
 _rate_limit_lock = threading.Lock()
+# A run or verification older than this is a crashed replica's, never a live one's.
+RECOVERY_GRACE_SECONDS = 300
 RATE_LIMIT_WINDOW = settings.rate_limit_window
 RATE_LIMIT_MAX_REQUESTS = settings.rate_limit_max
 RATE_LIMIT_MUTATION_MAX_REQUESTS = settings.rate_limit_mutation_max
@@ -441,6 +471,7 @@ def _actor(http_request: Request, requested: str) -> tuple[str, bool]:
 
 # Reads expose incident history, logs and metrics, so they need at least the viewer role.
 READ = [Depends(verify_api_key), Depends(require(Permission.READ))]
+DESTINATION_PATTERN = "^(" + "|".join(DESTINATIONS) + ")$"
 AUDIT = [Depends(verify_api_key), Depends(require(Permission.AUDIT_READ))]
 INVESTIGATE = [
     Depends(_bind_audit_origin),
@@ -496,8 +527,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     _warn_if_unauthenticated()
     _restore_notification_state()
     notifier.start()
-    store.recover_interrupted_executions()
-    remediation.resume_verifications()
+    if not store.shared:
+        store.recover_interrupted_executions()
+        remediation.resume_verifications()
     engine.start()
     try:
         yield
@@ -636,7 +668,7 @@ def readyz() -> ReadyResponse | JSONResponse:
         checks["engine_reason"] = engine_status.reason
     try:
         store.ping()
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         logger.exception("readiness: database check failed")
         checks["database"] = "error"
     # Cached state only: a probe that queried the backends would outlast the kubelet's
@@ -674,7 +706,7 @@ def notifications_status() -> dict[str, Any]:
 @app.get("/api/notifications/history", dependencies=READ)
 def notifications_history(
     limit: int = Query(20, ge=1, le=100),
-    destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
+    destination: str | None = Query(None, pattern=DESTINATION_PATTERN),
     result: str | None = Query(None, pattern="^(delivered|failed|dropped)$"),
     since: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     until: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
@@ -694,7 +726,7 @@ def notifications_history(
 @app.get("/api/notifications/history/export", dependencies=READ)
 def export_notifications_history(
     limit: int = Query(100, ge=1, le=100),
-    destination: str | None = Query(None, pattern="^(webhook|slack|pagerduty)$"),
+    destination: str | None = Query(None, pattern=DESTINATION_PATTERN),
     result: str | None = Query(None, pattern="^(delivered|failed|dropped)$"),
     since: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     until: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
@@ -1302,7 +1334,7 @@ def create_principal(request: PrincipalCreateRequest) -> dict[str, Any]:
         principal = store.create_principal(
             request.name, request.role.value, hash_token(token)
         )
-    except sqlite3.IntegrityError as exc:
+    except INTEGRITY_ERRORS as exc:
         raise HTTPException(
             status_code=409, detail="A principal with that name already exists."
         ) from exc
@@ -1420,6 +1452,25 @@ def catalog() -> dict[str, Any]:
         "services": [{"name": s.name, "fixable": bool(s.admin_url)} for s in current.services],
         "slo": {"name": slo.name, "target": settings.slo_target, "window": settings.slo_window} if slo else None,
     }
+
+
+@app.get("/api/setup/status", dependencies=READ)
+def setup_status() -> dict[str, Any]:
+    """What the guided setup shows: backend reachability, scrape jobs, catalog, key and destinations."""
+    destinations = notifier.status()["destinations"]
+    return {
+        "prometheus": prometheus_check(telemetry),
+        "loki": loki_check(telemetry),
+        "catalog": {"demo": not settings.catalog_path, "services": len(settings.catalog.services)},
+        "api_key_set": bool(API_KEY),
+        "notifications": [name for name, state in destinations.items() if state["configured"]],
+    }
+
+
+@app.post("/api/setup/catalog", dependencies=READ)
+def setup_catalog(request: SetupCatalogRequest) -> dict[str, Any]:
+    """A starter catalog for the chosen services, as text to save; the server writes nothing."""
+    return {"catalog": build_catalog_toml(request.services), "services": len(request.services)}
 
 
 @app.get("/api/metrics", dependencies=READ)

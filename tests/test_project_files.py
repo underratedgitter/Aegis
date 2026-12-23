@@ -92,6 +92,8 @@ def test_the_lock_satisfies_every_runtime_and_build_requirement():
     entries = _locked()
     required = [
         *PYPROJECT["project"]["dependencies"],
+        # The image ships PostgreSQL support, so the lock must pin its driver too.
+        *PYPROJECT["project"]["optional-dependencies"]["postgres"],
         *PYPROJECT["build-system"]["requires"],
     ]
 

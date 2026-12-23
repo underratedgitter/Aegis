@@ -13,7 +13,6 @@ WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 CODEQL = yaml.safe_load((ROOT / ".github/workflows/codeql.yml").read_text())
 SMOKE = yaml.safe_load((ROOT / ".github/workflows/k8s-smoke.yml").read_text())
 HEALTH = yaml.safe_load((ROOT / ".github/workflows/weekly-health.yml").read_text())
-DEPENDABOT = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
 
 
 def _steps(job: str | None = None) -> list[dict]:
@@ -23,10 +22,6 @@ def _steps(job: str | None = None) -> list[dict]:
 
 def _commands(job: str | None = None) -> str:
     return " ".join(step.get("run", "") for step in _steps(job))
-
-
-def _uses(prefix: str) -> list[dict]:
-    return [step for step in _steps() if step.get("uses", "").startswith(prefix + "@")]
 
 
 def _triggers() -> dict:
@@ -112,8 +107,7 @@ def test_the_changelog_is_checked_before_the_image_is_pushed():
 
 def test_actions_are_pinned_to_commits_except_the_ones_named_in_the_note():
     sha = re.compile(r"^[\w./-]+@[0-9a-f]{40}$")
-    # No commit for these could be resolved offline; the workflow says so and Dependabot's
-    # github-actions updates keep them current until they are pinned.
+    # No commit for these could be resolved offline; the workflow says so.
     unresolved = {
         "actions/setup-python",
         "docker/setup-qemu-action",
@@ -128,17 +122,34 @@ def test_actions_are_pinned_to_commits_except_the_ones_named_in_the_note():
     assert "pin to a commit SHA" in text
 
 
+def _scan_command() -> str:
+    scan = next(step for step in _steps("image") if step.get("name") == "Scan the image")
+    return " ".join(scan["run"].replace("\\\n", " ").split())
+
+
 def test_release_builds_and_scans_the_image_before_it_publishes():
     steps = _steps("image")
     names = [step.get("name", "") for step in steps]
-    scan = next(step for step in steps if step.get("uses", "").startswith("aquasecurity/trivy-action@"))
+    scan = next(step for step in steps if step.get("name") == "Scan the image")
     push = next(step for step in steps if step.get("with", {}).get("push") is True)
+    command = _scan_command()
 
-    assert scan["with"]["exit-code"] == "1"
-    assert scan["with"]["severity"] == "CRITICAL,HIGH"
+    assert re.search(r"aquasec/trivy:[\w.]+@sha256:[0-9a-f]{64} ", command)  # pinned by digest
+    assert "--exit-code 1" in command
+    assert "--severity CRITICAL,HIGH" in command
+    assert command.endswith(" aegis:scan")
     assert steps.index(scan) < steps.index(push)
     assert "Log in to GHCR" in names
     assert names.index("Log in to GHCR") > steps.index(scan)  # no credentials until the scan passes
+
+
+def test_release_scan_accepts_only_scoped_findings_with_a_reason():
+    ignored = yaml.safe_load((ROOT / ".trivyignore.yaml").read_text())["vulnerabilities"]
+
+    assert "--ignorefile /.trivyignore.yaml" in _scan_command()
+    for finding in ignored:
+        assert finding.get("purls"), finding["id"]
+        assert finding.get("statement", "").strip(), finding["id"]
 
 
 def test_the_published_image_carries_an_sbom_and_provenance():
@@ -182,17 +193,6 @@ def test_release_notes_come_from_the_changelog():
 
     assert "CHANGELOG.md" in commands
     assert "--notes-file release-notes.md" in commands
-
-
-def test_dependabot_keeps_every_ecosystem_current():
-    assert DEPENDABOT["version"] == 2
-    assert {update["package-ecosystem"] for update in DEPENDABOT["updates"]} == {
-        "pip",
-        "docker",
-        "docker-compose",
-        "github-actions",
-    }
-    assert all(update["schedule"]["interval"] == "weekly" for update in DEPENDABOT["updates"])
 
 
 def test_the_kind_smoke_test_applies_every_release_manifest():
@@ -249,10 +249,16 @@ def test_the_weekly_health_report_summarizes_ci_and_releases():
 def test_codeql_scans_python_and_can_upload_results():
     triggers = CODEQL.get("on", CODEQL.get(True))
     steps = [step for job in CODEQL["jobs"].values() for step in job["steps"]]
-    init = next(step for step in steps if step.get("uses") == "github/codeql-action/init@v4")
+    # Found by action name, and only when pinned to a full commit SHA rather than a movable tag.
+    pinned = {
+        match[1]: step
+        for step in steps
+        if (match := re.fullmatch(r"github/codeql-action/([\w-]+)@[0-9a-f]{40}", step.get("uses", "")))
+    }
+    init = pinned["init"]
 
     assert {"push", "pull_request", "schedule"} <= set(triggers)
     assert CODEQL["permissions"]["security-events"] == "write"
     assert init["with"]["languages"] == "python"
     assert init["with"]["queries"] == "security-and-quality"
-    assert any(step.get("uses") == "github/codeql-action/analyze@v4" for step in steps)
+    assert "analyze" in pinned

@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import math
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,9 +15,11 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from aegis.breaker import CircuitBreaker
-from aegis.errors import error_summary
+from aegis.errors import error_summary, redact_urls
+from aegis.external_sources import CloudWatchSource, DatadogSource
 from aegis.models import MetricSnapshot, SLOSnapshot, TelemetryStatus
 from aegis.selfmetrics import BACKEND_ERRORS
+from aegis.slo import at_window
 
 if TYPE_CHECKING:
     from aegis.settings import Settings
@@ -43,6 +46,15 @@ BREAKER_FAILURES = 1
 BREAKER_COOLDOWN_SECONDS = 10.0
 
 
+def query_source(telemetry: Any, source: str, query: str) -> dict[str, Any]:
+    """Read one query from its source. Prometheus goes through `prometheus_query` alone."""
+    if source == "prometheus":
+        result: dict[str, Any] = telemetry.prometheus_query(query)
+        return result
+    external: dict[str, Any] = telemetry.external_query(source, query)
+    return external
+
+
 def _auth_headers(token: str, username: str, password: str) -> dict[str, str]:
     """The Authorization header for a bearer token or a username and password, if either is set."""
     if token:
@@ -56,9 +68,9 @@ def _auth_headers(token: str, username: str, password: str) -> dict[str, str]:
 class Telemetry:
     """Collects and queries telemetry data from various sources."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, client: httpx.Client | None = None):
         self.settings = settings
-        self._client = httpx.Client(
+        self._client = client or httpx.Client(
             timeout=httpx.Timeout(READ_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
             limits=httpx.Limits(
                 max_connections=10,
@@ -66,10 +78,19 @@ class Telemetry:
                 keepalive_expiry=30,
             ),
         )
+        # Only the sources that have credentials; a signal naming another is refused at startup.
+        self._sources: dict[str, DatadogSource | CloudWatchSource] = {}
+        if settings.datadog_api_key:
+            self._sources["datadog"] = DatadogSource(settings, self._client)
+        if settings.cloudwatch_access_key_id:
+            self._sources["cloudwatch"] = CloudWatchSource(settings, self._client)
         self.prometheus_breaker = CircuitBreaker(
             "prometheus", BREAKER_FAILURES, BREAKER_COOLDOWN_SECONDS
         )
         self.loki_breaker = CircuitBreaker("loki", BREAKER_FAILURES, BREAKER_COOLDOWN_SECONDS)
+        # Whether the last Prometheus outage was already logged, so each outage warns once.
+        self._prometheus_down = False
+        self._outage_lock = threading.Lock()
         # Each backend gets only its own credentials.
         self._prometheus_headers = _auth_headers(
             settings.prometheus_bearer_token, settings.prometheus_username, settings.prometheus_password
@@ -110,6 +131,7 @@ class Telemetry:
                 f"{self.settings.prometheus_url.rstrip('/')}/api/v1/query", {"query": query}
             )
             self.prometheus_breaker.record_success()
+            self._note_prometheus_reachable()
             payload = response.json()
             if payload.get("status") != "success":
                 return {
@@ -128,13 +150,15 @@ class Telemetry:
             return {"query": query, "value": value, "series": result, "source": "prometheus"}
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             BACKEND_ERRORS.labels("prometheus").inc()
-            logger.warning("Prometheus query failed: %s", exc)
             summary = error_summary(exc)
             if self._is_outage(exc) or isinstance(exc, httpx.InvalidURL):
+                self._note_prometheus_outage(exc)
                 self.prometheus_breaker.record_failure(summary)
             else:
+                logger.warning("Prometheus query failed: %s", exc)
                 # A 4xx for a bad query still proves the server is answering.
                 self.prometheus_breaker.record_success()
+                self._note_prometheus_reachable()
             return {"query": query, "value": None, "error": f"HTTP error: {summary}", "source": "prometheus"}
         except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
             BACKEND_ERRORS.labels("prometheus").inc()
@@ -145,6 +169,32 @@ class Telemetry:
                 "error": f"Parse error: {error_summary(exc)}",
                 "source": "prometheus",
             }
+
+    def external_query(self, source: str, query: str) -> dict[str, Any]:
+        """Run a query against a configured non-Prometheus source; the answer has the same shape."""
+        backend = self._sources.get(source)
+        if backend is None:
+            return {"query": query, "value": None, "error": f"{source} is not configured", "source": source}
+        return backend.query(query)
+
+    def _note_prometheus_outage(self, exc: Exception) -> None:
+        """Warn once per outage, naming the setting to check; the breaker keeps later calls quiet."""
+        with self._outage_lock:
+            first = not self._prometheus_down
+            self._prometheus_down = True
+        if first:
+            logger.warning(
+                "Prometheus unreachable, check PROMETHEUS_URL (%s): %s",
+                redact_urls(self.settings.prometheus_url),
+                redact_urls(str(exc)),
+            )
+
+    def _note_prometheus_reachable(self) -> None:
+        with self._outage_lock:
+            recovered = self._prometheus_down
+            self._prometheus_down = False
+        if recovered:
+            logger.info("Prometheus is reachable again")
 
     @staticmethod
     def _is_outage(exc: Exception) -> bool:
@@ -157,6 +207,7 @@ class Telemetry:
         """Get a snapshot of the catalog's named metrics."""
         catalog = self.settings.catalog
         snapshots = []
+        sources = catalog.snapshot_sources
         for name, query in catalog.snapshot_queries.items():
             signal = catalog.signal(name)
             snapshots.append(
@@ -165,7 +216,7 @@ class Telemetry:
                     title=signal.title if signal else None,
                     threshold=signal.threshold if signal else None,
                     direction=signal.direction if signal else None,
-                    **self.prometheus_query(query),
+                    **query_source(self, sources.get(name, "prometheus"), query),
                 )
             )
         return snapshots
@@ -175,10 +226,10 @@ class Telemetry:
         slo = self.settings.catalog.slo
         if slo is None:
             return None
-        total = self.prometheus_query(slo.requests_query).get("value")
-        errors = self.prometheus_query(slo.errors_query).get("value")
         target = self.settings.slo_target
         window = self.settings.slo_window
+        total = self.prometheus_query(at_window(slo.requests_query, window)).get("value")
+        errors = self.prometheus_query(at_window(slo.errors_query, window)).get("value")
         if not total:
             return SLOSnapshot(
                 name=slo.name,

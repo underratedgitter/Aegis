@@ -15,12 +15,14 @@ from typing import TYPE_CHECKING, Any
 
 from aegis.agent import AgentInvestigator
 from aegis.alertmanager import map_alert
-from aegis.anomaly import RollingZScoreDetector
+from aegis.anomaly import RobustZScoreDetector
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.models import ALERTMANAGER_ROOT_PREFIX, BLIND_ROOT, AlertRule, Severity
 from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
+from aegis.slo import WINDOW_SECONDS
 from aegis.storage import Store, utc_now
+from aegis.telemetry import query_source
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -101,7 +103,7 @@ class IncidentEngine:
         self.catalog = settings.catalog
         self.rules = rules_for(settings)
         self.rules_by_name = {rule.name: rule for rule in self.rules}
-        self.detector = RollingZScoreDetector()
+        self.detector = RobustZScoreDetector()
         self.agent = AgentInvestigator(settings, store, telemetry)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -116,6 +118,8 @@ class IncidentEngine:
         self._breaches: dict[str, int] = {}
         self._signal_states: dict[str, str] = {}
         self._blind_since: dict[str, float] = {}
+        # Burn-rate alerts whose recording rules have answered since the engine started.
+        self._recorded: set[str] = set()
         self._clock = time.monotonic
         self._last_prune: float | None = None
 
@@ -124,11 +128,14 @@ class IncidentEngine:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        self._resume_interrupted_investigations()
+        self._on_start()
         self._thread = threading.Thread(
             target=self._run, name="aegis-incident-engine", daemon=True
         )
         self._thread.start()
+
+    def _on_start(self) -> None:
+        self._resume_interrupted_investigations()
 
     @property
     def is_running(self) -> bool:
@@ -249,12 +256,13 @@ class IncidentEngine:
     def _read(self, rule: AlertRule) -> Reading:
         """Read one rule's signal; a failed or non-numeric read is unavailable, never zero."""
         try:
-            result = self.telemetry.prometheus_query(rule.query)
+            result = query_source(self.telemetry, rule.source, rule.query)
         except Exception:
             logger.exception("Reading rule %s failed", rule.name)
             return Reading(None, available=False)
         if result.get("error"):
-            logger.warning("Rule %s unreadable: %s", rule.name, result["error"])
+            # Telemetry already warns about the cause once; per rule and cycle this is only noise.
+            logger.debug("Rule %s unreadable: %s", rule.name, result["error"])
             return Reading(None, available=False)
         value = result.get("value")
         if value is None or not math.isfinite(value):
@@ -268,6 +276,9 @@ class IncidentEngine:
         liveness signal says so) it is a quiet service (no traffic, no error series yet),
         which is healthy. When that cannot be confirmed it is missing data, which says
         nothing about health.
+
+        A burn-rate alert reads a recording rule that always has a value, so empty means the
+        rule is not being evaluated, never that the service is quiet.
         """
         # map() yields in rule order, so the result does not depend on which read finishes first.
         with ThreadPoolExecutor(
@@ -280,7 +291,14 @@ class IncidentEngine:
         resolved: dict[str, Reading] = {}
         for name, reading in readings.items():
             empty = reading.available and reading.value is None
-            if empty:
+            if name in self.catalog.burn_alerts:
+                if reading.value is not None:
+                    self._recorded.add(name)
+                elif empty:
+                    # Rules that were never loaded are a setup gap: the alert shows as
+                    # unavailable, but the service's other signals still tell the story.
+                    reading = Reading(None, available=False, explained=name not in self._recorded)
+            elif empty:
                 liveness_name = self.catalog.liveness_for(name)
                 liveness = readings[liveness_name]
                 live = liveness.value is not None and not self.rules_by_name[liveness_name].fires(
@@ -302,11 +320,16 @@ class IncidentEngine:
         reading = readings[rule.name]
         if not reading.available:
             self._mark(rule, "unavailable", explained=reading.explained)
-            unverified.add(rule.root_cause_key)
+            if not (reading.explained and rule.name in self.catalog.burn_alerts):
+                unverified.add(rule.root_cause_key)
             return None
         value = reading.value
         # Feeding an empty reading to the detector as 0.0 would corrupt its baseline.
-        anomaly = self.detector.observe(rule.name, value) if value is not None else None
+        anomaly = (
+            self.detector.observe(rule.name, value, at=time.time(), season=rule.season)
+            if value is not None
+            else None
+        )
 
         if not rule.fires(value):
             self._mark(rule, "ok")
@@ -319,10 +342,13 @@ class IncidentEngine:
         self._mark(rule, "breaching")
         self._breaches[rule.name] = self._breaches.get(rule.name, 0) + 1
 
-        # An open incident is refreshed on every breach; a new one needs K in a row.
-        if (
-            self.store.find_active_by_root(root) is None
-            and self._breaches[rule.name] < self.settings.detection_cycles
+        # An open incident is refreshed on every breach; a new one needs K in a row, except from
+        # a burn-rate alert, whose two windows already did the waiting.
+        burn = self.catalog.burn_alerts.get(rule.name)
+        if self.store.find_active_by_root(root) is None and (
+            self._breaches[rule.name] < self.settings.detection_cycles
+            if burn is None
+            else self._already_handled(rule, WINDOW_SECONDS[burn.short])
         ):
             return None
 
@@ -335,7 +361,7 @@ class IncidentEngine:
             "z_score": anomaly.z_score if anomaly and anomaly.z_score is not None and math.isfinite(anomaly.z_score) else None,
             "baseline": anomaly.baseline if anomaly else None,
             "evaluated_at": utc_now(),
-            "source": "prometheus",
+            "source": rule.source,
         }
         return self._record(root, rule.title, rule.severity, evidence)
 
@@ -354,6 +380,10 @@ class IncidentEngine:
         cause = self.catalog.absorbing_cause(rule.name)
         if cause is None or cause.via is None:
             return root
+        # A burn-rate window still holds the errors after the dependency recovers, so its open
+        # incident keeps the alert.
+        if rule.name in self.catalog.burn_alerts and self.store.find_active_by_root(cause.key):
+            return cause.key
         dependency = readings[cause.via]
         if not dependency.available:
             # Recording under the wrong root would open a duplicate incident.
@@ -367,6 +397,21 @@ class IncidentEngine:
         ):
             return cause.key
         return root
+
+    def _already_handled(self, rule: AlertRule, seconds: int) -> bool:
+        """Whether an incident this alert belongs to finished within its short window.
+
+        That window still holds the incident's errors, so the alert firing is not news.
+        """
+        cause = self.catalog.absorbing_cause(rule.name)
+        roots = {rule.root_cause_key, cause.key if cause else rule.root_cause_key}
+        cutoff = datetime.now(UTC) - timedelta(seconds=seconds)
+        return any(
+            incident["root_cause_key"] in roots
+            and incident["resolved_at"]
+            and datetime.fromisoformat(incident["resolved_at"]) >= cutoff
+            for incident in self.store.list_incidents(limit=RECENT_INCIDENT_LOOKBACK)
+        )
 
     def _record(
         self,

@@ -15,6 +15,7 @@ request with the required checks green.
    - `pyproject.toml`: `project.version`
    - `README.md`: the image pull example
    - `docs/operations.md`: the wheel filename and the published image tag
+   - `docs/getting-started.md`: the wheel filename in "Run from the wheel"
    - `deploy/k8s/base/kustomization.yaml`: `newTag`
    - `.github/workflows/k8s-smoke.yml`: the image tag used by the kind jobs
 4. Move the `[Unreleased]` entries in `CHANGELOG.md` into a new

@@ -325,6 +325,9 @@ class TestNotificationPauseWindows:
             "AEGIS_WEBHOOK_PAUSE_WINDOWS",
             "AEGIS_SLACK_PAUSE_WINDOWS",
             "AEGIS_PAGERDUTY_PAUSE_WINDOWS",
+            "AEGIS_OPSGENIE_PAUSE_WINDOWS",
+            "AEGIS_TEAMS_PAUSE_WINDOWS",
+            "AEGIS_EMAIL_PAUSE_WINDOWS",
         ],
     )
     @pytest.mark.parametrize(
@@ -361,6 +364,7 @@ class TestEngineSupervisionSettings:
         ("AEGIS_ENGINE_STALE_INTERVALS", "engine_stale_intervals", 3),
         ("AEGIS_ENGINE_MAX_BACKOFF_SECONDS", "engine_max_backoff_seconds", 60),
         ("AEGIS_SHUTDOWN_GRACE_SECONDS", "shutdown_grace_seconds", 10),
+        ("AEGIS_LEADER_LEASE_SECONDS", "leader_lease_seconds", 30),
     )
 
     @pytest.mark.parametrize(("name", "attribute", "default"), DEFAULTS)
@@ -383,6 +387,11 @@ class TestEngineSupervisionSettings:
     def test_zero_is_rejected(self, monkeypatch, name):
         monkeypatch.setenv(name, "0")
         with pytest.raises(SettingsError, match=f"{name} must be at least 1"):
+            Settings()
+
+    def test_a_lease_shorter_than_three_seconds_is_rejected(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_LEADER_LEASE_SECONDS", "2")
+        with pytest.raises(SettingsError, match="AEGIS_LEADER_LEASE_SECONDS must be at least 3"):
             Settings()
 
     def test_shutdown_grace_may_be_zero_but_must_fit_the_stop_timeout(self, monkeypatch):

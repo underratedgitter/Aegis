@@ -1,0 +1,17 @@
+# Opt-in: lets Aegis restart, scale or roll back Deployments through the Kubernetes API.
+# The base stays without a ServiceAccount token; this overlay is the only thing that adds one.
+# Apply deploy/k8s/remediation/target-namespace for each namespace Aegis may act in, then see
+# docs/remediation.md for the catalog entries and AEGIS_REMEDIATION_ALLOWED_ACTIONS it still needs.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Create the namespace first: kubectl create namespace aegis
+namespace: aegis
+
+resources:
+  - ../base
+  - serviceaccount.yaml
+
+patches:
+  - path: control-plane-patch.yaml
+  - path: configmap-patch.yaml

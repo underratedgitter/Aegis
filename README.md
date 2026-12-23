@@ -19,7 +19,7 @@
 
 When a signal breaks its threshold, Aegis opens one incident per root cause, investigates it with your metrics, logs and runbooks, and proposes a bounded fix. Nothing changes until a named person approves it, and every fix is verified against the signal that fired.
 
-It runs without an AI key: a deterministic investigator does the full workflow, and setting `OPENAI_API_KEY` adds a tool-calling one on top. Aegis works alongside your alerting, on-call and change-management tools rather than replacing them.
+It runs without an AI key: a deterministic investigator does the full workflow, and setting `OPENAI_API_KEY` (or `AEGIS_AI_PROVIDER=ollama` for a local model) adds a tool-calling one on top. Aegis works alongside your alerting, on-call and change-management tools rather than replacing them.
 
 ## How an incident moves
 
@@ -46,7 +46,7 @@ make start
 
 The control room opens at <http://localhost:8000> (API docs at <http://localhost:8000/docs>, Grafana at <http://localhost:3001>). Paste the `AEGIS_API_KEY` that `make start` wrote to `.env`, open **Chaos lab**, break inventory, and watch the incident arrive, get investigated and wait for your approval.
 
-Prefer a package? `pip install` the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases), or run `ghcr.io/underratedgitter/aegis:2.3.0`. More options are in [Getting started](docs/getting-started.md).
+Prefer a package? Install the wheel from the [latest release](https://github.com/underratedgitter/Aegis/releases) and follow [Run from the wheel](docs/getting-started.md#run-from-the-wheel-no-docker), or run `ghcr.io/underratedgitter/aegis:2.3.0`. `make start` needs Docker with Compose, `python3` and `curl`, and tells you which is missing.
 
 ## Watch your own services
 
@@ -86,14 +86,14 @@ That is a complete catalog. Signals, liveness checks, dependency correlation, ru
 
 ## What you get
 
-- **Detection that waits for proof.** Threshold alerts that must hold for several cycles, a rolling z-score per signal, and an SLO burn-rate alert (6x over 2 minutes by default) that opens an incident before the error rate itself looks alarming.
+- **Detection that waits for proof.** Threshold alerts that must hold for several cycles, a robust anomaly score per signal that can follow a daily or weekly pattern, and an SLO burn-rate alert (6x over 2 minutes by default) that opens an incident before the error rate itself looks alarming. Multiwindow burn-rate alerts (14.4x over 1 h, 6x over 6 h, 1x over 3 d) catch the slow burns that short rule misses.
 - **An investigator that cites its sources.** Five read-only tools (current metrics, recent logs, runbooks, the incident timeline and past incidents), and every claim in an investigation points at the evidence behind it.
 - **Memory.** An investigation reads finished incidents with the same root cause and says what fixed them last time.
 - **Postmortems for free.** Every resolved incident downloads as a Markdown postmortem with its timeline, evidence, fix and verification.
-- **Notifications.** Signed webhooks, Slack and PagerDuty for opened, resolved and escalated incidents, with per-destination quiet hours. Email and mobile push are not included.
+- **Notifications.** Signed webhooks, Slack, PagerDuty, Opsgenie, Microsoft Teams and email for opened, resolved and escalated incidents, with per-destination quiet hours. Each is off until you configure it. Mobile push is not included.
 - **Roles and sign-in.** Named principals with four roles (viewer, responder, approver, admin), and optional OIDC single sign-on that maps IdP groups onto them ([Single sign-on](docs/sso.md)).
 - **Your existing alerts.** An Alertmanager webhook receiver turns the alerts you already run into tracked, notified incidents, with findings only and no automated fix ([API reference](docs/api.md#alertmanager)).
-- **History.** Incidents, events and the audit trail live in SQLite, with MTTR on the overview.
+- **History.** Incidents, events and the audit trail live in SQLite (or PostgreSQL when you set `AEGIS_DATABASE_URL`), with MTTR on the overview.
 
 ## Safety built in
 
@@ -135,11 +135,11 @@ flowchart LR
         E[Detection engine] --> G[Investigator]
         G --> R[Approval gate]
         R --> X[Bounded executor]
-        E & G & R & X --> DB[(SQLite)]
+        E & G & R & X --> DB[(SQLite or PostgreSQL)]
     end
     X -->|admin API| S
     R -.-> U[Control room and API]
-    E -.-> N[Webhook, Slack, PagerDuty]
+    E -.-> N[Webhook, Slack, PagerDuty, Opsgenie, Teams, Email]
 ```
 
 The executor only talks to explicit service admin endpoints from the catalog and never holds cluster credentials. Module-level detail and the full API table are in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -156,7 +156,7 @@ The executor only talks to explicit service admin endpoints from the catalog and
 | [Operations](docs/operations.md) | Containers, backups, reliability, releases, Kubernetes, Helm chart |
 | [Single sign-on](docs/sso.md) | OIDC sign-in with Okta, Entra ID or Keycloak, group-to-role mapping |
 | [Remediation](docs/remediation.md) | How a fix is approved, run, verified and audited |
-| [Notifications](docs/notifications.md) | Signed webhooks, Slack, PagerDuty, quiet hours |
+| [Notifications](docs/notifications.md) | Signed webhooks, Slack, PagerDuty, Opsgenie, Teams, email, quiet hours |
 | [Security policy](SECURITY.md) | Safe deployment and reporting a vulnerability |
 
 ## Status

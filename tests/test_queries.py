@@ -7,9 +7,9 @@ import pytest
 
 from aegis.queries import (
     CHECKOUT_ERROR_RATE,
-    CHECKOUT_ERRORS_30M,
+    CHECKOUT_ERRORS,
     CHECKOUT_P95_LATENCY,
-    CHECKOUT_REQUESTS_30M,
+    CHECKOUT_REQUESTS,
     CHECKOUT_SLO_BURN_RATE,
     build_slo_burn_rate,
 )
@@ -18,8 +18,8 @@ DASHBOARD = Path(__file__).resolve().parent.parent / "observability/grafana/dash
 HTTP_QUERIES = [
     CHECKOUT_ERROR_RATE,
     CHECKOUT_P95_LATENCY,
-    CHECKOUT_REQUESTS_30M,
-    CHECKOUT_ERRORS_30M,
+    CHECKOUT_REQUESTS,
+    CHECKOUT_ERRORS,
     CHECKOUT_SLO_BURN_RATE,
 ]
 
