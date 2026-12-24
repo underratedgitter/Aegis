@@ -1,5 +1,7 @@
 """The control plane trusts X-Forwarded-For only from the proxies AEGIS_FORWARDED_ALLOW_IPS names."""
 
+import os
+
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
@@ -163,3 +165,117 @@ class TestRefusesToServeAnOpenAPIBeyondLoopback:
 
         assert "AEGIS_ALLOW_UNAUTHENTICATED" in str(refused.value)
         assert self.runs == []
+
+
+not_root = pytest.mark.skipif(os.getuid() == 0, reason="root can write everywhere")
+
+
+class TestStorageItCannotWrite:
+    """Kubernetes storage that ignores fsGroup hands over a volume only root can write."""
+
+    @pytest.fixture(autouse=True)
+    def _served(self, monkeypatch, tmp_path):
+        self.runs: list[dict] = []
+        monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: self.runs.append(kwargs))
+        self.data = tmp_path / "data"
+        self.data.mkdir()
+        monkeypatch.setenv("AEGIS_DB_PATH", str(self.data / "aegis.db"))
+        yield
+        self.data.chmod(0o755)
+
+    @not_root
+    def test_an_unwritable_volume_is_refused_with_the_way_out(self):
+        self.data.chmod(0o555)
+
+        with pytest.raises(SystemExit) as refused:
+            control_main.main()
+
+        message = str(refused.value)
+        assert f"{self.data} is not writable by uid {os.getuid()}" in message
+        assert "mode 0555" in message
+        assert "persistence.fixOwnership=true" in message
+        assert "deploy/k8s/fix-ownership" in message
+        assert self.runs == []
+
+    @not_root
+    @pytest.mark.parametrize("name", ["aegis.db", "aegis.db-wal", "aegis.db-shm"])
+    def test_an_unwritable_database_file_is_named(self, name):
+        (self.data / name).touch(0o444)
+
+        with pytest.raises(SystemExit, match=f"{name} is not writable"):
+            control_main.main()
+
+    @not_root
+    def test_postgresql_does_not_need_the_volume(self, monkeypatch):
+        self.data.chmod(0o555)
+        monkeypatch.setenv("AEGIS_DATABASE_URL", "postgresql://aegis@db.example/aegis")
+
+        control_main.main()
+
+        assert len(self.runs) == 1
+
+    def test_a_directory_that_does_not_exist_yet_is_fine(self, monkeypatch):
+        monkeypatch.setenv("AEGIS_DB_PATH", str(self.data / "new/deeper/aegis.db"))
+
+        control_main.main()
+
+        assert len(self.runs) == 1
+
+
+class TestMissingServiceKey:
+    CATALOG = """
+[[services]]
+name = "api"
+liveness = "api_up"
+{admin_url}
+
+[[causes]]
+key = "api_failing"
+hypothesis = "API failing"
+
+[[signals]]
+name = "api_up"
+title = "API down"
+service = "api"
+query = "up"
+threshold = 1.0
+direction = "lt"
+severity = "high"
+cause = "api_failing"
+"""
+
+    @pytest.fixture(autouse=True)
+    def _served(self, monkeypatch):
+        self.runs: list[dict] = []
+        monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: self.runs.append(kwargs))
+
+    def _start(self, monkeypatch, tmp_path, admin_url: str) -> None:
+        path = tmp_path / "catalog.toml"
+        path.write_text(self.CATALOG.format(admin_url=admin_url))
+        monkeypatch.setenv("AEGIS_CATALOG_PATH", str(path))
+        control_main.main()
+
+    def test_a_catalog_that_needs_the_key_warns_and_still_starts(self, monkeypatch, tmp_path, capsys):
+        self._start(monkeypatch, tmp_path, 'admin_url = "http://api.example"')
+
+        warning = capsys.readouterr().err
+        assert "AEGIS_SERVICE_KEY is not set" in warning
+        assert "admin_url for api" in warning
+        assert len(self.runs) == 1
+
+    def test_no_warning_when_the_key_is_set(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv("AEGIS_SERVICE_KEY", "service-key")
+
+        self._start(monkeypatch, tmp_path, 'admin_url = "http://api.example"')
+
+        assert capsys.readouterr().err == ""
+
+    def test_no_warning_when_no_service_uses_it(self, monkeypatch, tmp_path, capsys):
+        self._start(monkeypatch, tmp_path, "")
+
+        assert capsys.readouterr().err == ""
+
+    def test_no_warning_for_the_bundled_demo(self, capsys):
+        control_main.main()
+
+        assert capsys.readouterr().err == ""
