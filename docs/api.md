@@ -59,6 +59,7 @@ curl http://localhost:8000/api/incidents/<incident-id>   # latest 100 events; ?e
 # A resolved or closed incident can be downloaded as a Markdown postmortem (409 while active)
 curl -o postmortem.md http://localhost:8000/api/incidents/<incident-id>/postmortem
 # The export streams every incident (full records for json, summary columns for csv), oldest first
+# CSV prefixes formula-like cells with an apostrophe
 curl 'http://localhost:8000/api/incidents/export?format=csv'
 
 # Trigger investigation manually

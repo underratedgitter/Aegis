@@ -227,6 +227,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The incident CSV export prefixes formula-like cells (such as an alert summary starting `=`) with an apostrophe.
 - An approval covers only the recommendation that was reviewed. When an investigation changed the
   action, target or parameters in between, approving answers 409 and the control room asks for a
   fresh review; it used to record the new action under the reviewer's name.

@@ -1239,13 +1239,16 @@ def export_audit(
     )
 
 
+def _csv_cell(value: str) -> str:
+    """Prefix text a spreadsheet would read as a formula with an apostrophe."""
+    return "'" + value if re.match(r"^[\s\ufeff]*[=+@\-\t\r\n]", value) else value
+
+
 def _audit_cell(value: str | int | None, csv_mode: bool) -> str | int | None:
     if not isinstance(value, str):
         return value
     value = redact_text(re.sub(rf"{TOKEN_PREFIX}[A-Za-z0-9_-]{{43}}", "[redacted:token]", value))
-    if csv_mode and re.match(r"^[\s\ufeff]*[=+@\-\t\r\n]", value):
-        return "'" + value
-    return value
+    return _csv_cell(value) if csv_mode else value
 
 
 def _audit_download(rows: Iterator[dict[str, str | int | None]], fmt: str) -> Iterator[str]:
@@ -1658,7 +1661,7 @@ def _incidents_csv() -> Iterator[str]:
     writer = csv.DictWriter(buffer, fieldnames=CSV_COLUMNS)
     writer.writeheader()
     for incident in store.iter_incidents():
-        writer.writerow({column: incident.get(column) or "" for column in CSV_COLUMNS})
+        writer.writerow({column: _csv_cell(incident.get(column) or "") for column in CSV_COLUMNS})
         if buffer.tell() > CSV_CHUNK_BYTES:
             yield buffer.getvalue()
             buffer.seek(0)
