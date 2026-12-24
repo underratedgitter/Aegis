@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Default Kubernetes installs pass the "restricted" Pod Security Standard, and Helm needs the service
+  Secret only when the catalog has an `admin_url`. Some storage needs `persistence.fixOwnership`: see
+  `docs/kubernetes.md` before upgrading.
 - A product page for buyers (`docs/index.html`), plain static files that GitHub Pages can serve from
   `docs/`. The README now says how to ask for a commercial license.
 - License keys: `AEGIS_LICENSE_KEY` holds a signed key that is checked offline, and an installation
