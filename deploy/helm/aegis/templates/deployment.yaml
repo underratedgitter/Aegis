@@ -51,9 +51,10 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      {{- if .Values.persistence.fixOwnership }}
       initContainers:
-        # hostPath-based provisioners (local-path, kind) do not apply fsGroup, so the
-        # claim can arrive root-owned and SQLite cannot create the database.
+        # Runs as root with CHOWN, which the "restricted" Pod Security Standard refuses: only for
+        # storage that does not apply fsGroup (values.yaml, persistence.fixOwnership).
         - name: fix-data-ownership
           image: {{ include "aegis.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -69,10 +70,13 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+      {{- end }}
       containers:
         - name: control
           image: {{ include "aegis.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Shows why Aegis refused to start in `kubectl describe pod`, not only in its log.
+          terminationMessagePolicy: FallbackToLogsOnError
           ports:
             - name: http
               containerPort: 8000
@@ -95,9 +99,11 @@ spec:
                 name: {{ . }}
             {{- end }}
             # AEGIS_SERVICE_KEY, sent to the services' admin APIs; must differ from AEGIS_API_KEY.
+            # Required only when the catalog gives a service an admin_url; otherwise it may be missing.
             {{- with .Values.secrets.existingServiceSecret }}
             - secretRef:
                 name: {{ . }}
+                optional: {{ not (include "aegis.catalogUsesServiceKey" $) }}
             {{- end }}
             {{- range .Values.secrets.extra }}
             - secretRef:

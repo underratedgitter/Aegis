@@ -1,4 +1,5 @@
-# Aegis control plane. Mirrors deploy/k8s/base (without the demo services); see docs/operations.md.
+# Aegis control plane. Mirrors deploy/k8s/base (without the demo services); see docs/operations.md
+# and docs/kubernetes.md.
 #
 # There is deliberately no replica count. The incident engine and the SQLite writer live in one
 # process, so two replicas would both evaluate and write. The Deployment is fixed at one replica
@@ -22,7 +23,9 @@ secrets:
   # AEGIS_OIDC_CLIENT_SECRET, ...). Only the control plane reads it.
   existingSecret: aegis-secrets
   # Holds AEGIS_SERVICE_KEY, the credential sent to services' admin APIs. It must differ from
-  # AEGIS_API_KEY, and services must never be given the admin key.
+  # AEGIS_API_KEY, and services must never be given the admin key. Create this Secret only if
+  # catalog.content gives a service an admin_url: the pod then waits for it. Otherwise it is
+  # loaded when it exists and ignored when it does not.
   existingServiceSecret: aegis-service-secrets
   # Further Secret names to load into the control plane's environment.
   extra: []
@@ -77,6 +80,12 @@ persistence:
   size: 1Gi
   # Empty uses the cluster's default StorageClass.
   storageClassName: ""
+  # The volumes are made writable through the pod's fsGroup. Some storage ignores fsGroup (NFS,
+  # hostPath, CSI drivers with fsGroupPolicy: None) and can hand over a volume only root can write;
+  # Aegis then stops with "not writable by uid 10001". Set this to true there: init containers run
+  # chown on the data and the backup volume, as root with the CHOWN capability. Namespaces that
+  # enforce the "restricted" Pod Security Standard refuse such pods. docs/kubernetes.md.
+  fixOwnership: false
 
 service:
   type: ClusterIP
@@ -128,7 +137,7 @@ serviceMonitor:
 
 # Limits ingress to the control plane's port, from the peers below. Off by default: it needs a
 # CNI that enforces NetworkPolicy, and the peers must match where your Prometheus, Alertmanager
-# and ingress controller run. Egress is left open. An empty list allows any source on the port.
+# and ingress controller run. An empty ingressFrom allows any source on the port.
 networkPolicy:
   enabled: false
   ingressFrom:
@@ -138,6 +147,19 @@ networkPolicy:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: ingress-nginx
+  # Empty leaves outgoing connections open. List NetworkPolicy egress rules to allow only those;
+  # DNS (port 53) is added for you. Name everything Aegis calls: Prometheus, Loki, services'
+  # admin_url, notification receivers, the AI provider, the single sign-on issuer, PostgreSQL and,
+  # with kubernetesRemediation, the API server. Ports are the pods' ports, not the Services'.
+  # egress:
+  #   - to:
+  #       - namespaceSelector:
+  #           matchLabels:
+  #             kubernetes.io/metadata.name: monitoring
+  #     ports:
+  #       - {protocol: TCP, port: 9090}
+  #       - {protocol: TCP, port: 3100}
+  egress: []
 
 resources:
   requests:

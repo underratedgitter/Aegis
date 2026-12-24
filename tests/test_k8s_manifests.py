@@ -1,10 +1,14 @@
 """The Kubernetes manifests are part of the release contract, so they are tested like code."""
 
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
+from pod_security import pod_specs, restricted_violations
 
 from aegis.settings import Settings
 
@@ -200,9 +204,17 @@ def test_every_service_exposes_a_named_http_port_for_scraping():
         assert [port["name"] for port in service["spec"]["ports"]] == ["http"]
 
 
-def test_the_control_plane_prepares_claim_ownership_before_starting():
-    control = _deployment("control")
+OWNERSHIP_DIR = K8S_DIR / "fix-ownership"
+
+
+def _ownership(name: str) -> dict:
+    return yaml.safe_load((OWNERSHIP_DIR / name).read_text())
+
+
+def test_the_ownership_component_prepares_the_data_claim_before_starting():
+    control = _ownership("control-plane-patch.yaml")
     init = control["spec"]["template"]["spec"]["initContainers"]
+    assert control["metadata"]["name"] == _deployment("control")["metadata"]["name"]
 
     assert [container["name"] for container in init] == ["fix-data-ownership"]
     assert init[0]["command"] == ["chown", "-R", "10001:10001", "/data"]
@@ -360,7 +372,95 @@ def test_the_backup_job_is_hardened_like_the_other_workloads():
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
     # No secret is needed to read the database.
     assert all("secretRef" not in source for source in container["envFrom"])
-    assert [c["command"] for c in pod["initContainers"]] == [["chown", "-R", "10001:10001", "/backups"]]
+    assert "initContainers" not in pod
+
+
+def test_the_ownership_component_prepares_the_backup_claim():
+    backup = _ownership("backup-patch.yaml")
+    [init] = backup["spec"]["jobTemplate"]["spec"]["template"]["spec"]["initContainers"]
+
+    assert backup["metadata"]["name"] == _documents("CronJob")[0]["metadata"]["name"]
+    assert init["command"] == ["chown", "-R", "10001:10001", "/backups"]
+    assert init["securityContext"]["capabilities"] == {"drop": ["ALL"], "add": ["CHOWN"]}
+    assert init["securityContext"]["readOnlyRootFilesystem"] is True
+    assert init["volumeMounts"] == [{"name": "backups", "mountPath": "/backups"}]
+
+
+def test_every_pod_in_the_base_is_restricted():
+    """A namespace that enforces the "restricted" Pod Security Standard must accept all of them."""
+    assert len([pod for document in DOCUMENTS for pod in pod_specs(document)]) == 4
+    assert restricted_violations(DOCUMENTS) == []
+
+
+def test_the_claims_stay_writable_through_the_volume_group():
+    pods = [_deployment("control")["spec"]["template"]["spec"], _backup_pod()]
+
+    assert [pod["securityContext"]["fsGroup"] for pod in pods] == [10001, 10001]
+
+
+def test_nothing_shipped_switches_the_ownership_component_on():
+    kustomizations = [yaml.safe_load(path.read_text()) for path in K8S_DIR.rglob("kustomization.yaml")]
+
+    assert [k for k in kustomizations if k.get("components")] == []
+
+
+needs_kubectl = pytest.mark.skipif(shutil.which("kubectl") is None, reason="kubectl is not installed")
+
+
+def _build(directory: Path) -> list[dict]:
+    """What `kubectl apply -k` would send; `kubectl kustomize` never contacts a cluster."""
+    result = subprocess.run(
+        ["kubectl", "kustomize", str(directory)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return [document for document in yaml.safe_load_all(result.stdout) if document]
+
+
+@needs_kubectl
+@pytest.mark.parametrize("directory", ["base", "overlays/staging", "overlays/production", "remediation"])
+def test_every_pod_a_kustomization_builds_is_restricted(directory):
+    documents = _build(K8S_DIR / directory)
+
+    assert len([pod for document in documents for pod in pod_specs(document)]) == 4
+    assert restricted_violations(documents) == []
+
+
+@needs_kubectl
+def test_the_ownership_component_works_on_an_overlay_and_uses_its_image(tmp_path):
+    shutil.copytree(K8S_DIR, tmp_path / "k8s")
+    own = tmp_path / "k8s/own"
+    own.mkdir()
+    (own / "kustomization.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "resources": ["../overlays/production"],
+                "components": ["../fix-ownership"],
+                "images": [{"name": "ghcr.io/underratedgitter/aegis", "newTag": "9.9.9"}],
+            }
+        )
+    )
+
+    documents = _build(own)
+    inits = [init for d in documents for pod in pod_specs(d) for init in pod.get("initContainers", [])]
+
+    assert {init["name"]: init["image"] for init in inits} == {
+        "fix-data-ownership": "ghcr.io/underratedgitter/aegis:9.9.9",
+        "fix-backup-ownership": "ghcr.io/underratedgitter/aegis:9.9.9",
+    }
+    assert {violation.split(": ")[1] for violation in restricted_violations(documents)} == {
+        init["name"] for init in inits
+    }
+
+
+def test_the_optional_outgoing_rules_keep_dns_and_are_applied_on_their_own():
+    kustomization = yaml.safe_load((K8S_DIR / "networkpolicy/egress/kustomization.yaml").read_text())
+    policy = yaml.safe_load((K8S_DIR / "networkpolicy/egress/egress.yaml").read_text())["spec"]
+
+    assert kustomization["resources"] == ["egress.yaml"]
+    assert kustomization["namespace"] == KUSTOMIZATION["namespace"]
+    assert policy["policyTypes"] == ["Egress"]
+    assert {"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]} in policy["egress"]
+    assert policy["podSelector"] == {"matchLabels": _deployment("control")["spec"]["selector"]["matchLabels"]}
 
 
 def test_the_operations_guide_names_manifests_that_exist():

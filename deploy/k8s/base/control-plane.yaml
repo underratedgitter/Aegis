@@ -49,31 +49,16 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        # Makes the claim writable. Storage that ignores it may need deploy/k8s/fix-ownership.
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        # hostPath-based provisioners (local-path, kind) do not apply fsGroup, so the
-        # claim can arrive root-owned and SQLite cannot create the database.
-        - name: fix-data-ownership
-          image: ghcr.io/underratedgitter/aegis
-          imagePullPolicy: IfNotPresent
-          command: ["chown", "-R", "10001:10001", "/data"]
-          securityContext:
-            runAsNonRoot: false
-            runAsUser: 0
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-              add: [CHOWN]
-          volumeMounts:
-            - name: data
-              mountPath: /data
       containers:
         - name: control
           image: ghcr.io/underratedgitter/aegis
           imagePullPolicy: IfNotPresent
+          # Shows why Aegis refused to start in `kubectl describe pod`, not only in its log.
+          terminationMessagePolicy: FallbackToLogsOnError
           ports:
             - name: http
               containerPort: 8000

@@ -27,3 +27,14 @@ app.kubernetes.io/name: aegis
 app.kubernetes.io/instance: {{ .ctx.Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
+
+{{/*
+"true" when catalog.content gives a service an admin_url: only then does Aegis send AEGIS_SERVICE_KEY.
+A commented-out line does not count. Nor does the bundled demo catalog (empty content): this chart
+does not deploy the demo services.
+*/}}
+{{- define "aegis.catalogUsesServiceKey" -}}
+{{- if regexMatch "(?m)^([^#\\n]*[{,.])?\\s*[\"']?admin_url[\"']?\\s*=" (.Values.catalog.content | default "") -}}
+true
+{{- end -}}
+{{- end -}}
