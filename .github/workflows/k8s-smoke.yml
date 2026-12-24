@@ -65,6 +65,8 @@ jobs:
           echo "::add-mask::$service_key"
           echo "AEGIS_API_KEY=$key" >> "$GITHUB_ENV"
           kubectl create namespace "${{ matrix.namespace }}"
+          # A pod that breaks the "restricted" standard is refused here, as on a strict cluster.
+          kubectl label namespace "${{ matrix.namespace }}" pod-security.kubernetes.io/enforce=restricted
           kubectl -n "${{ matrix.namespace }}" create secret generic aegis-secrets \
             --from-literal=AEGIS_API_KEY="$key"
           kubectl -n "${{ matrix.namespace }}" create secret generic aegis-service-secrets \
