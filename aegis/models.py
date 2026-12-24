@@ -104,8 +104,14 @@ class Recommendation(BaseModel):
     reason: str = ""
 
 
+class ReviewableRecommendation(Recommendation):
+    """A recommendation as a person reviews it. Aegis fills in where the action goes, without credentials."""
+
+    destination: dict[str, str] | None = None
+
+
 def recommendation_revision(recommendation: dict[str, Any] | None) -> str | None:
-    """Identify what a stored recommendation would do: its action, target and parameters.
+    """Identify what a recommendation would do: its action, target, parameters and destination.
 
     An approval names the revision the person reviewed. The wording of `reason` is left out, so a
     re-investigation that reaches the same fix keeps the revision. None without a recommendation.
@@ -113,10 +119,30 @@ def recommendation_revision(recommendation: dict[str, Any] | None) -> str | None
     if not recommendation:
         return None
     identity = json.dumps(
-        [recommendation.get("action"), recommendation.get("target"), recommendation.get("parameters") or {}],
+        [
+            recommendation.get("action"),
+            recommendation.get("target"),
+            recommendation.get("parameters") or {},
+            recommendation.get("destination"),
+        ],
         sort_keys=True,
     )
     return hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+def approved_revision(approval: dict[str, Any] | None) -> str | None:
+    """The revision an approval covers, or None when the approval cannot be tied to one.
+
+    Approvals stored by releases that did not record the reviewed revision, and any whose stored
+    recommendation is missing or is not the one the revision names, are not proof of what a
+    person reviewed.
+    """
+    if not approval:
+        return None
+    reviewed = approval.get("recommendation_revision")
+    if not isinstance(reviewed, str) or reviewed != recommendation_revision(approval.get("recommendation")):
+        return None
+    return reviewed
 
 
 class Investigation(BaseModel):
@@ -125,7 +151,7 @@ class Investigation(BaseModel):
     confidence: str = Field(pattern="^(low|medium|high)$")
     evidence: list[Evidence] = Field(default_factory=list)
     # None when no safe automated action exists (telemetry blind, checkout not answering).
-    recommendation: Recommendation | None = None
+    recommendation: ReviewableRecommendation | None = None
     next_checks: list[str] = Field(default_factory=list)
     tools_used: list[str] = Field(default_factory=list)
     generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -182,9 +208,9 @@ class BatchApprovalRequest(ApproverRequest):
 
 
 class ExecuteRequest(ApproverRequest):
-    """With `recommendation_revision`, execution is refused unless that is the approved action."""
+    """`recommendation_revision` is the approved one the person saw; any other is refused."""
 
-    recommendation_revision: str | None = Field(default=None, min_length=1, max_length=64)
+    recommendation_revision: str = Field(min_length=1, max_length=64)
 
 
 class AlertmanagerAlert(BaseModel):

@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import jwt
 import pytest
+from approvals import reviewed
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
@@ -51,7 +52,7 @@ RECOMMENDATION = {
     "target": "checkout",
     "parameters": {"fault": "latency"},
 }
-REVISION = recommendation_revision(RECOMMENDATION)
+REVISION = recommendation_revision(reviewed(RECOMMENDATION))
 
 
 class FakeIdp:

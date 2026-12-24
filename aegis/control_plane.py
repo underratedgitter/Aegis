@@ -75,6 +75,7 @@ from aegis.models import (
     Runbook,
     ServiceStatus,
     TelemetryStatus,
+    approved_revision,
     recommendation_revision,
 )
 from aegis.notifications import DESTINATIONS, EVENT_RESOLVED, WebhookNotifier
@@ -101,7 +102,12 @@ from aegis.rbac import (
     hash_token,
     new_token,
 )
-from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
+from aegis.remediation import (
+    RemediationError,
+    RemediationExecutor,
+    effective_recommendation,
+    no_remediation_reason,
+)
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
 from aegis.setup import SetupCatalogRequest, build_catalog_toml, loki_check, prometheus_check
@@ -139,18 +145,24 @@ llm_breaker = CircuitBreaker("llm", LLM_BREAKER_FAILURES, LLM_BREAKER_COOLDOWN_S
 agent = AgentInvestigator(settings, store, telemetry, llm_breaker=llm_breaker)
 
 
-def _recover_after_failover() -> None:
-    """Finish what a crashed replica left behind, without touching what live replicas are doing.
-
-    A single process recovers everything at startup. With replicas sharing the database, a new
-    leader only takes runs and verifications that are older than any can last.
-    """
+def _older_than_any_run(extra_seconds: int = 0) -> str:
     grace = max(RECOVERY_GRACE_SECONDS, 10 * settings.remediation_timeout_seconds)
-    runs_before = (datetime.now(UTC) - timedelta(seconds=grace)).isoformat()
-    verifications_before = (
-        datetime.now(UTC) - timedelta(seconds=grace + settings.remediation_verify_seconds)
-    ).isoformat()
-    store.recover_interrupted_executions(stale_before=runs_before)
+    return (datetime.now(UTC) - timedelta(seconds=grace + extra_seconds)).isoformat()
+
+
+def _recover_stale_executions() -> None:
+    """Take over the fixes a crashed replica left behind, never one a live replica may be running.
+
+    The leader does this before every cycle: a replica that crashes without having led causes no
+    promotion, and right after a promotion the crashed run is still too recent to take over.
+    """
+    store.recover_interrupted_executions(stale_before=_older_than_any_run())
+
+
+def _recover_after_failover() -> None:
+    """Finish what the previous leader left behind. A single process does all of this at startup."""
+    verifications_before = _older_than_any_run(settings.remediation_verify_seconds)
+    store.withdraw_unverifiable_approvals()
     remediation.resume_verifications(stale_before=verifications_before)
 
 
@@ -167,6 +179,7 @@ engine = SupervisedEngine(
     # Replicas of one shared database elect a leader for the engine; one process needs no election.
     election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
     on_promoted=_recover_after_failover,
+    on_lead=_recover_stale_executions,
 )
 
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
@@ -546,6 +559,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     notifier.start()
     if not store.shared:
         store.recover_interrupted_executions()
+        store.withdraw_unverifiable_approvals()
         remediation.resume_verifications()
     engine.start()
     try:
@@ -910,7 +924,7 @@ def _build_overview() -> OverviewResponse:
     total = sum(counts.values())
     durations = store.resolved_durations()
     return OverviewResponse(
-        incidents=recent,
+        incidents=_summaries(recent),
         open_incidents=sum(n for status, n in counts.items() if status not in CLOSED_STATUSES),
         mttr_seconds=round(mean(durations), 2) if durations else None,
         resolved_incidents=len(durations),
@@ -931,7 +945,7 @@ def list_incidents(page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=2
     incidents, total = store.query_incidents(
         status=status, severity=severity, search=search, offset=(page - 1) * limit, limit=limit
     )
-    return {"incidents": incidents, "pagination": {"page": page, "limit": limit, "total": total, "pages": (total + limit - 1) // limit}}
+    return {"incidents": _summaries(incidents), "pagination": {"page": page, "limit": limit, "total": total, "pages": (total + limit - 1) // limit}}
 
 
 @app.get("/api/incidents/export", dependencies=READ)
@@ -963,11 +977,13 @@ def _approve_reviewed(
         raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
     if reason := no_remediation_reason(incident, settings.catalog):
         raise HTTPException(status_code=409, detail=reason)
-    recommendation = incident["data"].get("recommendation") or {}
+    recommendation = remediation.reviewable(incident["data"].get("recommendation"))
     if recommendation_revision(recommendation) != revision:
         raise HTTPException(status_code=409, detail=RECOMMENDATION_CHANGED)
     try:
         remediation.ensure_permitted(recommendation)
+        # One that cannot run as configured has no destination to approve.
+        effective_recommendation(recommendation, remediation.settings)
     except RemediationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     approver, verified = _actor(http_request, request.approver)
@@ -977,15 +993,18 @@ def _approve_reviewed(
         **_subject(http_request),
         "approved_at": utc_now(),
         "recommendation": recommendation,
+        "recommendation_revision": revision,
     }
     # Atomic: refused if another approval or an investigation got in since the read above, while
     # evidence appended since then is kept.
     if not store.merge_incident(
         incident_id,
-        {"approval": approval},
+        {"approval": approval, "recommendation": recommendation},
         status="approved",
         only_if_status={"recommendation_pending"},
-        only_if=lambda current: recommendation_revision(current["data"].get("recommendation")) == revision,
+        only_if=lambda current: recommendation_revision(
+            remediation.reviewable(current["data"].get("recommendation"))
+        ) == revision,
         event=("approval", f"{message} from {approver}", approval),
     ):
         latest = store.get_incident(incident_id)
@@ -994,6 +1013,13 @@ def _approve_reviewed(
             status_code=409,
             detail=RECOMMENDATION_CHANGED if pending else "Incident has no pending recommendation",
         )
+    _audit("approve", {
+        "incident_id": incident_id,
+        "approver": approver,
+        "actor_verified": verified,
+        **_subject(http_request),
+        "recommendation_revision": revision,
+    })
     return approver
 
 
@@ -1070,10 +1096,9 @@ def investigate(incident_id: str) -> InvestigateResponse:
 def approve(
     incident_id: str, request: ApprovalRequest, http_request: Request
 ) -> ApprovalResponse:
-    approver = _approve_reviewed(
+    _approve_reviewed(
         incident_id, request.recommendation_revision, request, http_request, "Human approval recorded"
     )
-    _audit("approve", {"incident_id": incident_id, "approver": approver})
     return ApprovalResponse(**_incident_with_events(incident_id))
 
 
@@ -1570,17 +1595,30 @@ def _incidents_json() -> Iterator[str]:
     yield f'], "exported_at": {json.dumps(utc_now())}, "count": {count}}}'
 
 
+def _reviewable(incident: dict[str, Any]) -> dict[str, Any]:
+    """The incident with its recommendation as it would run now, and the revision to approve."""
+    recommendation = remediation.reviewable(incident["data"].get("recommendation"))
+    data = incident["data"]
+    if recommendation:
+        data = {**data, "recommendation": recommendation}
+    return {**incident, "data": data, "recommendation_revision": recommendation_revision(recommendation)}
+
+
+def _summaries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Incident summaries, with what to review on those that wait for an approval."""
+    return [_reviewable(row) if "recommendation" in row["data"] else row for row in rows]
+
+
 def _incident_with_events(
     incident_id: str, events_limit: int = DEFAULT_EVENT_LIMIT, events_before: int | None = None
 ) -> dict[str, Any]:
     incident = store.get_incident(incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
-    approval = incident["data"].get("approval") or {}
+    incident = _reviewable(incident)
     return {
         **incident,
-        "recommendation_revision": recommendation_revision(incident["data"].get("recommendation")),
-        "approved_revision": recommendation_revision(approval.get("recommendation")),
+        "approved_revision": approved_revision(incident["data"].get("approval")),
         "events": store.events(incident_id, events_limit, events_before),
         "events_total": store.count_events(incident_id),
         "similar_incidents": store.similar_incidents(

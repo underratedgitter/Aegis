@@ -707,13 +707,21 @@ function paramChips(parameters) {
 }
 
 // Once approved, the approved snapshot is what runs, whatever a later investigation proposes.
+// An approval without a snapshot shows none: the current proposal is not what was approved.
 function actionToRun(incident) {
   const approved = incident.status === "approved" || incident.status === "executing";
-  return (approved && incident.data?.approval?.recommendation) || incident.data?.recommendation;
+  return approved ? incident.data?.approval?.recommendation : incident.data?.recommendation;
 }
 
 const describeAction = (rec) => `${rec.action} on ${rec.target}`;
 const describeParameters = (rec) => Object.entries(rec.parameters ?? {}).map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ") || "none";
+// The server fills the destination in from its configuration, without credentials.
+function describeDestination({destination}) {
+  if (!destination) return "unknown";
+  return destination.url ?? `deployment ${destination.deployment} in namespace ${destination.namespace} on ${destination.cluster}`;
+}
+const actionRows = (rec) => [["Action", describeAction(rec)], ["Parameters", describeParameters(rec)], ["Destination", describeDestination(rec)]];
+const describeFix = (rec) => `${describeAction(rec)} (${describeParameters(rec)}) at ${describeDestination(rec)}`;
 
 function verificationLine(verification) {
   switch (verification.state) {
@@ -725,16 +733,19 @@ function verificationLine(verification) {
   }
 }
 
+const NEEDS_REVIEW = "This approval does not record which version was reviewed, so it cannot be executed. It needs a new review.";
+
 function recommendationHtml(incident) {
   const rec = actionToRun(incident);
-  if (!rec) return "";
-  const approval = incident.data.approval;
+  const approval = incident.data?.approval;
+  if (!rec && !approval) return "";
   const remediation = incident.data.remediation;
   const done = FINAL_STATUSES.has(incident.status);
   const lines = [];
   if (approval) {
     const approved = approval.recommendation;
-    lines.push(`${approved ? `${esc(describeAction(approved))} (${esc(describeParameters(approved))}) approved` : "Approved"} by <strong>${esc(approval.approver)}</strong> at ${esc(fmtStamp(approval.approved_at))}.`);
+    lines.push(`${approved ? `${esc(describeFix(approved))} approved` : "Approved"} by <strong>${esc(approval.approver)}</strong> at ${esc(fmtStamp(approval.approved_at))}.`);
+    if (incident.status === "approved" && !incident.approved_revision) lines.push(`<strong>${NEEDS_REVIEW}</strong>`);
   }
   if (remediation) {
     const attempts = remediation.attempts ?? 1;
@@ -745,8 +756,9 @@ function recommendationHtml(incident) {
   }
   return `<section class="rec-card${done ? " is-done" : ""}" aria-label="Recommended remediation">
     <h3>Proposed safe remediation</h3>
-    <p><strong>${esc(rec.action)}</strong> on <strong>${esc(rec.target)}</strong>${rec.reason ? ` · ${esc(rec.reason)}` : ""}</p>
+    ${rec ? `<p><strong>${esc(rec.action)}</strong> on <strong>${esc(rec.target)}</strong>${rec.reason ? ` · ${esc(rec.reason)}` : ""}</p>
     ${Object.keys(rec.parameters ?? {}).length ? `<div class="params">${paramChips(rec.parameters)}</div>` : ""}
+    <p class="muted">Destination: ${esc(describeDestination(rec))}</p>` : ""}
     ${lines.map((line) => (line.startsWith("<pre") ? line : `<p>${line}</p>`)).join("")}
   </section>`;
 }
@@ -902,7 +914,7 @@ async function approveIncident(id) {
   const confirmed = await confirmDialog({
     title: "Approve this remediation?",
     message: "Approving records your name against the recommended action. Nothing runs until someone executes it.",
-    rows: [["Incident", incident.title], ["Action", describeAction(rec)], ["Parameters", describeParameters(rec)], ["Approver", approver]],
+    rows: [["Incident", incident.title], ...actionRows(rec), ["Approver", approver]],
     confirmLabel: "Approve",
   });
   if (!confirmed) return;
@@ -912,22 +924,40 @@ async function approveIncident(id) {
   });
 }
 
+// The server never runs an approval it cannot tie to a reviewed version: it answers the
+// attempt by taking the approval back, so the incident can be reviewed again.
+async function returnToReview(incident, approver) {
+  const confirmed = await confirmDialog({
+    title: "This approval needs a new review",
+    message: `${NEEDS_REVIEW} Nothing will run.`,
+    rows: [["Incident", incident.title]],
+    confirmLabel: "Return to review",
+  });
+  if (!confirmed) return;
+  await perform(`execute:${incident.id}`, () => post(`/api/incidents/${encodeURIComponent(incident.id)}/execute`, {approver, recommendation_revision: "unverified"}));
+}
+
 async function executeIncident(id) {
   const incident = currentIncident(id);
-  const rec = incident && actionToRun(incident);
-  if (!rec) return;
+  if (!incident) return;
   const approver = getApprover();
+  const revision = incident.approved_revision;
+  if (!revision) {
+    await returnToReview(incident, approver);
+    return;
+  }
+  const rec = actionToRun(incident);
   const confirmed = await confirmDialog({
     title: "Execute this fix?",
     message: "This calls the service admin API and changes live state. The action was approved and is limited to a known-safe operation.",
-    rows: [["Incident", incident.title], ["Action", describeAction(rec)], ["Parameters", describeParameters(rec)], ["Executed by", approver]],
+    rows: [["Incident", incident.title], ...actionRows(rec), ["Executed by", approver]],
     confirmLabel: "Execute fix",
     variant: "btn-warn",
     danger: true,
   });
   if (!confirmed) return;
   await perform(`execute:${id}`, async () => {
-    const result = await post(`/api/incidents/${encodeURIComponent(id)}/execute`, {approver, recommendation_revision: incident.approved_revision ?? incident.recommendation_revision});
+    const result = await post(`/api/incidents/${encodeURIComponent(id)}/execute`, {approver, recommendation_revision: revision});
     if (result.status === "dry_run") toast(`Dry run: ${result.action} on ${result.target} was validated and not sent. Nothing changed.`, "warn");
     else if (result.status === "already_executed") toast(`${result.action} on ${result.target} already ran for this approval; it was not repeated.`);
     else toast(`Executed ${result.action} on ${result.target}. Aegis will verify recovery.`);
@@ -969,7 +999,7 @@ async function batchApprove() {
   const confirmed = await confirmDialog({
     title: `Approve ${pending.length} pending incident${pending.length === 1 ? "" : "s"}?`,
     message: "Only the actions listed here are approved. Execution stays a separate action.",
-    rows: [["Approver", approver], ...pending.map((i) => [i.title, `${describeAction(i.data.recommendation)} (${describeParameters(i.data.recommendation)}) · ${i.id}`])],
+    rows: [["Approver", approver], ...pending.map((i) => [i.title, `${describeFix(i.data.recommendation)} · ${i.id}`])],
     confirmLabel: `Approve ${pending.length}`,
   });
   if (!confirmed) return;

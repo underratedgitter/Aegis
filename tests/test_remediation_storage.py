@@ -1,10 +1,13 @@
 """Execution records: idempotency keys, per-target exclusivity, rate limit, crash recovery."""
 
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from approvals import finish, reserve
 
+from aegis.models import ExecutionState
 from aegis.storage import Store
 
 PARAMS = {"fault": "dependency"}
@@ -18,7 +21,8 @@ def store(tmp_path):
 
 
 def claim(store, key="k1", incident="inc-1", target="inventory", **limits):
-    return store.claim_execution(
+    return reserve(
+        store,
         key,
         incident,
         "clear_fault",
@@ -68,7 +72,7 @@ def test_first_claim_records_an_in_flight_execution(store):
 def test_the_same_key_is_never_claimed_twice_unless_the_last_attempt_failed(store, state):
     claim(store)
     if state != "in_flight":
-        store.finish_execution("k1", state, 1, {})
+        finish(store, "k1", ExecutionState(state), 1, {})
 
     outcome, row = claim(store)
 
@@ -78,7 +82,7 @@ def test_the_same_key_is_never_claimed_twice_unless_the_last_attempt_failed(stor
 
 def test_a_failed_execution_can_be_claimed_again_under_the_same_key(store):
     claim(store)
-    store.finish_execution("k1", "failed", 3, {"error": "refused"})
+    finish(store, "k1", ExecutionState.FAILED, 3, {"error": "refused"})
 
     outcome, row = claim(store)
 
@@ -95,12 +99,12 @@ def test_only_one_execution_may_be_in_flight_per_target(store):
 
     assert outcome == "target_busy"
     assert row["idempotency_key"] == "k1"
-    assert claim(store, "k3", target="checkout")[0] == "claimed"
+    assert claim(store, "k3", incident="inc-2", target="checkout")[0] == "claimed"
 
 
 def test_the_target_is_free_again_once_the_execution_finishes(store):
     claim(store, "k1")
-    store.finish_execution("k1", "succeeded", 1, {})
+    finish(store, "k1", ExecutionState.SUCCEEDED, 1, {})
 
     assert claim(store, "k2")[0] == "claimed"
 
@@ -108,7 +112,7 @@ def test_the_target_is_free_again_once_the_execution_finishes(store):
 def test_executions_beyond_the_window_limit_are_refused(store):
     for index in range(2):
         claim(store, f"k{index}", max_per_window=2)
-        store.finish_execution(f"k{index}", "succeeded", 1, {})
+        finish(store, f"k{index}", ExecutionState.SUCCEEDED, 1, {})
 
     outcome, oldest = claim(store, "k9", max_per_window=2)
 
@@ -120,14 +124,14 @@ def test_executions_beyond_the_window_limit_are_refused(store):
 def test_attempts_known_not_to_have_applied_do_not_use_up_the_limit(store):
     for index in range(3):
         claim(store, f"k{index}", max_per_window=1)
-        store.finish_execution(f"k{index}", "failed", 3, {})
+        finish(store, f"k{index}", ExecutionState.FAILED, 3, {})
 
     assert claim(store, "k9", max_per_window=1)[0] == "claimed"
 
 
 def test_old_executions_fall_out_of_the_window(store):
     claim(store, "k0", max_per_window=1)
-    store.finish_execution("k0", "succeeded", 1, {})
+    finish(store, "k0", ExecutionState.SUCCEEDED, 1, {})
     old = (datetime.now(UTC) - timedelta(seconds=301)).isoformat()
     store.db.execute("UPDATE remediation_executions SET started_at = ?", (old,))
     store.db.commit()
@@ -138,7 +142,7 @@ def test_old_executions_fall_out_of_the_window(store):
 def test_finish_records_state_attempts_and_detail(store):
     claim(store)
 
-    store.finish_execution("k1", "succeeded", 2, {"result": {"ok": True}})
+    finish(store, "k1", ExecutionState.SUCCEEDED, 2, {"result": {"ok": True}})
 
     row = store.get_execution("k1")
     assert (row["state"], row["attempts"], row["detail"]) == ("succeeded", 2, {"result": {"ok": True}})
@@ -146,7 +150,6 @@ def test_finish_records_state_attempts_and_detail(store):
 
 
 def test_restart_marks_an_interrupted_execution_unknown_and_reopens_the_incident(store):
-    store.merge_incident("inc-1", {}, status="executing")
     claim(store)
 
     assert store.recover_interrupted_executions() == ["inc-1"]
@@ -157,10 +160,13 @@ def test_restart_marks_an_interrupted_execution_unknown_and_reopens_the_incident
 
 
 def test_restart_completes_an_execution_that_succeeded_before_the_crash(store):
-    store.merge_incident("inc-1", {}, status="executing")
     claim(store)
     record = {"action": "clear_fault", "target": "inventory", "idempotency_key": "k1", "result": {"ok": 1}}
-    store.finish_execution("k1", "succeeded", 1, record)
+    # An earlier release wrote the result and the incident in two steps, and crashed in between.
+    store.db.execute(
+        "UPDATE remediation_executions SET state = 'succeeded', detail_json = ?", (json.dumps(record),)
+    )
+    store.db.commit()
 
     assert store.recover_interrupted_executions() == ["inc-1"]
 

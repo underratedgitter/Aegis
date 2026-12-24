@@ -94,6 +94,21 @@ def test_postmortem_names_the_approved_action_rather_than_the_latest_proposal():
     assert all(part in line for part in ("scale_simulation", "checkout", "replicas", "3"))
 
 
+def test_postmortem_shows_where_the_approved_action_went():
+    incident = _finish("inc-postmortem-destination")
+    incident["data"]["approval"]["recommendation"] = {
+        "action": "restart_deployment",
+        "target": "payments",
+        "parameters": {},
+        "destination": {"cluster": "https://cluster.example", "namespace": "shop", "deployment": "payments-api"},
+    }
+
+    markdown = render_postmortem(incident, [])
+
+    line = next(line for line in markdown.splitlines() if "demo-operator" in line and "pproved" in line)
+    assert all(part in line for part in ("https://cluster.example", "shop", "payments-api"))
+
+
 def test_postmortem_shows_no_duration_when_the_timestamps_cannot_be_compared():
     incident = {
         "id": "inc-mixed-zones",

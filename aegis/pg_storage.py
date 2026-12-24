@@ -160,6 +160,8 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
           trial_started_at TEXT NOT NULL
         )""",
     ),
+    # 11: which run holds an execution, so only that run may send its fix or record its outcome.
+    ("ALTER TABLE remediation_executions ADD COLUMN owner TEXT NOT NULL DEFAULT ''",),
 )
 
 _PLACEHOLDER = re.compile(r"\?")

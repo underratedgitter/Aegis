@@ -1,6 +1,7 @@
 """Named principals, their roles, and the permissions enforced on the API."""
 
 import pytest
+from approvals import reviewed
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
@@ -13,7 +14,7 @@ RECOMMENDATION = {
     "target": "checkout",
     "parameters": {"fault": "latency"},
 }
-REVISION = recommendation_revision(RECOMMENDATION)
+REVISION = recommendation_revision(reviewed(RECOMMENDATION))
 ADMIN = {"Authorization": "Bearer admin-key"}
 
 
@@ -341,7 +342,7 @@ def test_shared_key_resolution_and_execution_are_marked_unverified(client):
         headers=ADMIN,
     )
     refused = client.post(
-        "/api/incidents/inc-rbac-res/execute", json={"approver": "ada"}, headers=ADMIN
+        "/api/incidents/inc-rbac-res/execute", json={"approver": "ada", "recommendation_revision": REVISION}, headers=ADMIN
     )
 
     assert response.status_code == 200

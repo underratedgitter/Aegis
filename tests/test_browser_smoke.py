@@ -28,6 +28,7 @@ import pytest
 pytest.importorskip("playwright.sync_api")
 from playwright.sync_api import expect, sync_playwright
 
+from aegis.models import recommendation_revision
 from aegis.storage import Store
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -586,17 +587,25 @@ def test_approvals_and_execution_cover_what_the_dialog_shows(tmp_path):
     try:
         wait_for_health(base_url, process)
         store = Store(str(tmp_path / "aegis.db"))
-        for incident_id in ("inc-one", "inc-old"):
+        for incident_id in ("inc-one", "inc-old", "inc-legacy"):
             investigated(store, incident_id, "checkout")
-        # Stored by a release that kept an approval when a later investigation disagreed with it.
+        reviewed = {**fix("checkout"), "destination": {"url": "http://127.0.0.1:1/admin/faults/clear"}}
+        # Its approval still stands although the stored recommendation is a different one.
         store.merge_incident(
             "inc-old",
             {
                 "approval": {
-                    "approver": "ada", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": fix("checkout"),
+                    "approver": "ada", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": reviewed,
+                    "recommendation_revision": recommendation_revision(reviewed),
                 },
                 "recommendation": fix("inventory"),
             },
+            status="approved",
+        )
+        # Approved through an earlier release, which did not store what was approved.
+        store.merge_incident(
+            "inc-legacy",
+            {"approval": {"approver": "ada", "approved_at": "2026-01-01T00:00:00+00:00"}},
             status="approved",
         )
         with sync_playwright() as playwright:
@@ -615,6 +624,7 @@ def test_approvals_and_execution_cover_what_the_dialog_shows(tmp_path):
                 page.get_by_role("button", name="Approve remediation").click(timeout=10_000)
                 expect(dialog).to_contain_text("clear_fault on checkout")
                 expect(dialog).to_contain_text("fault=latency")
+                expect(dialog).to_contain_text("http://127.0.0.1:1/admin/faults/clear")
                 investigated(store, "inc-one", "inventory")
                 confirm.click()
                 expect(toasts).to_contain_text("review it again", timeout=10_000)
@@ -636,8 +646,22 @@ def test_approvals_and_execution_cover_what_the_dialog_shows(tmp_path):
                 page.get_by_role("button", name="Execute fix").click()
                 expect(dialog).to_contain_text("Title inc-old")
                 expect(dialog).to_contain_text("clear_fault on checkout")
+                expect(dialog).to_contain_text("fault=latency")
+                expect(dialog).to_contain_text("http://127.0.0.1:1/admin/faults/clear")
                 expect(dialog).not_to_contain_text("inventory")
                 page.locator("#confirm-cancel").click()
+
+                # An approval that does not record what was reviewed is never shown as runnable.
+                page.goto(f"{base_url}/#/incidents/inc-legacy", wait_until="domcontentloaded")
+                expect(page.locator("main")).to_contain_text("does not record which version was reviewed", timeout=10_000)
+                page.get_by_role("button", name="Execute fix").click()
+                expect(dialog).to_contain_text("Title inc-legacy")
+                expect(dialog).not_to_contain_text("clear_fault")
+                confirm.click()
+                expect(toasts).to_contain_text("review it again", timeout=10_000)
+                expect(page.get_by_role("button", name="Approve remediation")).to_be_enabled(timeout=10_000)
+                assert store.get_incident("inc-legacy")["status"] == "recommendation_pending"
+                store.update_incident("inc-legacy", status="closed")
 
                 # Batch approval: one listed incident changes and another arrives behind the dialog.
                 investigated(store, "inc-batch-ok", "checkout")
@@ -647,6 +671,7 @@ def test_approvals_and_execution_cover_what_the_dialog_shows(tmp_path):
                 batch.click()
                 expect(dialog).to_contain_text("inc-batch-ok")
                 expect(dialog).to_contain_text("inc-batch-changed")
+                expect(dialog).to_contain_text("(fault=latency) at http://127.0.0.1:1/admin/faults/clear")
                 investigated(store, "inc-batch-changed", "inventory")
                 investigated(store, "inc-batch-late", "checkout")
                 confirm.click()

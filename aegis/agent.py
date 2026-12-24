@@ -22,7 +22,11 @@ from aegis.models import (
     RemediationAction,
 )
 from aegis.redact import redact_text
-from aegis.remediation import RemediationExecutor, no_remediation_reason
+from aegis.remediation import (
+    effective_recommendation,
+    no_remediation_reason,
+    reviewable_recommendation,
+)
 from aegis.selfmetrics import BACKEND_ERRORS
 from aegis.storage import Store, utc_now
 from aegis.telemetry import query_source
@@ -119,9 +123,7 @@ class AgentInvestigator:
                 # A proposal the executor would refuse can never be approved; fail it here.
                 # Only a cause with no automated fix may come back without one.
                 if result["recommendation"] is not None or self._has_fix(incident):
-                    RemediationExecutor.validate_recommendation(
-                        result["recommendation"], self.catalog.faults_by_target, self.settings.kubernetes_scope
-                    )
+                    effective_recommendation(result["recommendation"], self.settings)
             except Exception as exc:
                 logger.warning("LLM investigation of %s failed: %s", log_safe(incident_id), log_safe(exc))
                 result = self._local_investigation(incident)
@@ -131,6 +133,8 @@ class AgentInvestigator:
             result = self._local_investigation(incident)
             result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
 
+        # Reviewed as it would run: defaults filled in, and the real destination.
+        result["recommendation"] = reviewable_recommendation(result["recommendation"], self.settings)
         # The snapshot read above is stale by now: evidence may have been appended, or the
         # incident approved, executed or resolved, while the investigation ran.
         self.store.record_investigation(incident_id, result)

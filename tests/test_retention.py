@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from approvals import reserve
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
@@ -29,10 +30,7 @@ def finished_incident(target, incident_id, *, age_days, status="resolved", event
     target.upsert_incident(incident_id, "t", "high", f"root:{incident_id}", {"n": 0})
     for n in range(events):
         target.add_event(incident_id, "note", f"event {n}")
-    target.claim_execution(
-        f"key-{incident_id}", incident_id, "clear_fault", f"target-{incident_id}", {}, "op",
-        max_per_window=5, window_seconds=300,
-    )
+    reserve(target, f"key-{incident_id}", incident_id, target=f"target-{incident_id}")
     target.update_incident(incident_id, status=status, resolved_at=days_ago(age_days))
 
 

@@ -4,6 +4,7 @@ import dataclasses
 
 import httpx
 import pytest
+from approvals import approval_of, reviewed
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
@@ -15,7 +16,7 @@ RECOMMENDATION = {
     "target": "inventory",
     "parameters": {"fault": "dependency"},
 }
-REVISION = recommendation_revision(RECOMMENDATION)
+REVISION = recommendation_revision(reviewed(RECOMMENDATION))
 
 
 class Ok:
@@ -55,8 +56,10 @@ def calls(monkeypatch):
 
 def approved(incident_id, root=None, recommendation=RECOMMENDATION):
     store.upsert_incident(incident_id, "t", "high", root or f"service:{incident_id}", {"n": 0})
-    approval = {"approver": "op", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": recommendation}
-    store.merge_incident(incident_id, {"recommendation": recommendation, "approval": approval}, status="approved")
+    approval = approval_of(recommendation)
+    store.merge_incident(
+        incident_id, {"recommendation": approval["recommendation"], "approval": approval}, status="approved"
+    )
     return incident_id
 
 
@@ -72,8 +75,8 @@ def audit_actions(client, incident_id):
 def test_execute_returns_the_key_and_a_double_click_is_a_harmless_replay(client, calls):
     approved("inc-api-1")
 
-    first = client.post("/api/incidents/inc-api-1/execute", json={"approver": "op"})
-    second = client.post("/api/incidents/inc-api-1/execute", json={"approver": "op"})
+    first = client.post("/api/incidents/inc-api-1/execute", json={"approver": "op", "recommendation_revision": REVISION})
+    second = client.post("/api/incidents/inc-api-1/execute", json={"approver": "op", "recommendation_revision": REVISION})
 
     assert first.status_code == second.status_code == 200
     assert first.json()["status"] == "executed"
@@ -92,7 +95,7 @@ def test_a_failed_action_is_a_502_and_is_audited_with_its_attempts(client, monke
 
     monkeypatch.setattr(control_plane.remediation._client, "post", refuse)
 
-    response = client.post("/api/incidents/inc-api-2/execute", json={"approver": "op"})
+    response = client.post("/api/incidents/inc-api-2/execute", json={"approver": "op", "recommendation_revision": REVISION})
 
     assert response.status_code == 502
     assert "after 2 attempts" in response.json()["detail"]
@@ -104,7 +107,7 @@ def test_a_failed_action_is_a_502_and_is_audited_with_its_attempts(client, monke
 def test_a_refusal_stays_a_409_and_is_audited(client, calls):
     store.upsert_incident("inc-api-3", "t", "high", "service:inc-api-3", {"n": 0})
 
-    response = client.post("/api/incidents/inc-api-3/execute", json={"approver": "op"})
+    response = client.post("/api/incidents/inc-api-3/execute", json={"approver": "op", "recommendation_revision": REVISION})
 
     assert response.status_code == 409
     entry = audit_actions(client, "inc-api-3")[0]
@@ -121,9 +124,9 @@ def test_the_per_target_limit_is_a_429_with_retry_after(client, calls, monkeypat
     store.db.commit()
     approved("inc-api-4")
     approved("inc-api-5")
-    assert client.post("/api/incidents/inc-api-4/execute", json={"approver": "op"}).status_code == 200
+    assert client.post("/api/incidents/inc-api-4/execute", json={"approver": "op", "recommendation_revision": REVISION}).status_code == 200
 
-    response = client.post("/api/incidents/inc-api-5/execute", json={"approver": "op"})
+    response = client.post("/api/incidents/inc-api-5/execute", json={"approver": "op", "recommendation_revision": REVISION})
 
     assert response.status_code == 429
     assert 0 < int(response.headers["Retry-After"]) <= 300
@@ -136,7 +139,7 @@ def test_dry_run_changes_nothing_and_says_so(client, calls, monkeypatch):
     monkeypatch.setattr(control_plane.remediation, "settings", dry)
     approved("inc-api-6")
 
-    response = client.post("/api/incidents/inc-api-6/execute", json={"approver": "op"})
+    response = client.post("/api/incidents/inc-api-6/execute", json={"approver": "op", "recommendation_revision": REVISION})
 
     assert response.status_code == 200
     assert response.json()["status"] == "dry_run"

@@ -7,16 +7,18 @@ import json
 import logging
 import math
 import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from aegis.auth import bearer_header
 from aegis.catalog import DEFAULT_CATALOG
-from aegis.errors import error_summary
+from aegis.errors import error_summary, redact_urls
 from aegis.kubernetes import KubernetesClient, KubernetesRefusedError
 from aegis.models import (
     ALERTMANAGER_ROOT_PREFIX,
@@ -25,10 +27,11 @@ from aegis.models import (
     ExecutionState,
     RemediationAction,
     VerificationState,
+    approved_revision,
     recommendation_revision,
 )
 from aegis.notifications import EVENT_ESCALATED
-from aegis.storage import Store, utc_now
+from aegis.storage import UNVERIFIABLE_APPROVAL, Store, utc_now
 from aegis.telemetry import query_source
 
 if TYPE_CHECKING:
@@ -47,6 +50,11 @@ ADMIN_CONNECT_TIMEOUT_SECONDS = 2.0
 BACKOFF_CAP_SECONDS = 10.0
 SHUTDOWN_JOIN_SECONDS = 15.0
 MAY_HAVE_APPLIED = "may have been applied"
+ATTEMPT_JUST_SETTLED = "The result of an earlier attempt has just come in; reload the incident"
+ADMIN_PATHS = {
+    RemediationAction.CLEAR_FAULT.value: "/admin/faults/clear",
+    RemediationAction.SCALE_SIMULATION.value: "/admin/scale",
+}
 
 
 def no_remediation_reason(incident: dict[str, Any], catalog: Catalog = DEFAULT_CATALOG) -> str | None:
@@ -103,9 +111,22 @@ class _Call:
     """One approved action, ready to send: what to show for it and how to make it."""
 
     path: str  # shown in events and the audit trail
-    url: str  # shown in a dry run
+    url: str  # shown in a dry run, without credentials
     payload: dict[str, Any]
     send: Callable[[], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _Run:
+    """One reserved execution: whose approval it runs, and proof of who holds it."""
+
+    incident_id: str
+    approval: dict[str, Any]
+    key: str
+    owner: str
+    action: str
+    target: str
+    approver: str
 
 
 @dataclass
@@ -116,6 +137,73 @@ class _Send:
     attempts: int = 0
     errors: list[dict[str, Any]] = field(default_factory=list)
     maybe_applied: bool = False
+    lost: bool = False  # another run took the reservation over before this one was done
+
+
+def _public_url(url: str, setting: str) -> str:
+    """The URL without its credentials, for a person to review.
+
+    Raises:
+        RemediationError: If it has a query or fragment. Those may hold a secret, so they cannot
+            be shown, and hiding them would mean approving an address nobody saw in full.
+    """
+    parts = urlsplit(url)
+    if parts.query or parts.fragment:
+        raise RemediationError(f"{setting} must not contain a query or fragment")
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path.rstrip("/"), "", ""))
+
+
+def effective_recommendation(recommendation: Any, settings: Settings) -> dict[str, Any]:
+    """A recommendation exactly as it would run: every value used filled in, and where it goes.
+
+    This is what a person reviews and what the approved revision covers. The destination always
+    comes from the configuration, whatever the recommendation says, and never shows credentials.
+
+    Raises:
+        RemediationError: If the recommendation is not valid.
+    """
+    catalog, scope = settings.catalog, settings.kubernetes_scope
+    action, target = RemediationExecutor.validate_recommendation(recommendation, catalog.faults_by_target, scope)
+    given = recommendation["parameters"]
+    parameters: dict[str, Any] = {}
+    if action == RemediationAction.CLEAR_FAULT:
+        parameters = {"fault": given["fault"]}
+    elif action == RemediationAction.SCALE_SIMULATION:
+        parameters = {"replicas": RemediationExecutor.simulation_replicas(given)}
+    elif action == RemediationAction.SCALE_DEPLOYMENT:
+        assert scope is not None
+        parameters = {"replicas": RemediationExecutor.deployment_replicas(given, scope)}
+    if action in KUBERNETES_ACTIONS:
+        assert scope is not None
+        spec = scope.targets[target]
+        destination = {
+            "cluster": _public_url(scope.api_url, "AEGIS_KUBERNETES_API_URL"),
+            "namespace": spec.namespace,
+            "deployment": spec.deployment,
+        }
+    else:
+        base = _public_url(catalog.remediation_targets[target], f"The admin_url of {target}")
+        destination = {"url": f"{base}{ADMIN_PATHS[action]}"}
+    return {
+        "action": action,
+        "target": target,
+        "parameters": parameters,
+        "destination": destination,
+        "reason": recommendation.get("reason") or "",
+    }
+
+
+def reviewable_recommendation(recommendation: Any, settings: Settings) -> Any:
+    """What to show for a stored recommendation: as it would run now, or as stored when it cannot.
+
+    One that cannot run has no destination, and approving it is refused with the reason.
+    """
+    if not isinstance(recommendation, dict):
+        return recommendation
+    try:
+        return effective_recommendation(recommendation, settings)
+    except RemediationError:
+        return {key: value for key, value in recommendation.items() if key != "destination"}
 
 
 class RemediationExecutor:
@@ -176,7 +264,7 @@ class RemediationExecutor:
         return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
     def execute(
-        self, incident_id: str, approver: str, reviewed_revision: str | None = None
+        self, incident_id: str, approver: str, reviewed_revision: str
     ) -> dict[str, Any]:
         """
         Execute an approved remediation action, at most once per approval.
@@ -184,7 +272,7 @@ class RemediationExecutor:
         Args:
             incident_id: The incident to remediate.
             approver: The human approver's identifier.
-            reviewed_revision: The recommendation revision the caller was shown, if it sent one;
+            reviewed_revision: The approved recommendation revision the caller was shown;
                 anything but the approved action is refused.
 
         Returns:
@@ -221,37 +309,42 @@ class RemediationExecutor:
                 detail["remediation_action"] = detail.pop("action")
             self._audit(kind, detail)
 
-    @staticmethod
-    def _approved_action(incident: dict[str, Any]) -> tuple[dict[str, Any], Any]:
-        """The approval and the exact proposal the operator approved."""
-        approval = incident["data"].get("approval") or {}
-        return approval, approval.get("recommendation") or incident["data"].get("recommendation")
-
-    def _execute(self, incident_id: str, approver: str, reviewed_revision: str | None) -> dict[str, Any]:
+    def _execute(self, incident_id: str, approver: str, reviewed_revision: str) -> dict[str, Any]:
         incident = self.store.get_incident(incident_id)
         if not incident:
             raise RemediationError("Incident not found")
 
-        approval, recommendation = self._approved_action(incident)
-        key = self.idempotency_key(incident_id, {**approval, "recommendation": recommendation})
+        approval = incident["data"].get("approval") or {}
+        approved = approved_revision(approval)
+        if approved is not None and reviewed_revision != approved:
+            raise RemediationError("The approved action is not the one you reviewed; review it again")
+        key = self.idempotency_key(incident_id, approval)
         if incident["status"] != "approved":
-            replay = self._replay(incident, key)
+            replay = self._replay(incident, key) if approved is not None else None
             if replay:
                 return replay
             if incident["status"] == "executing":
                 raise RemediationError("Remediation is already executing")
             raise RemediationError("Remediation requires an approved recommendation")
-        if reviewed_revision is not None and reviewed_revision != recommendation_revision(recommendation):
-            raise RemediationError("The approved action is not the one you reviewed; review it again")
+        if approved is None:
+            proposal = self.reviewable(incident["data"].get("recommendation"))
+            self.store.withdraw_approval(incident_id, approval, proposal, UNVERIFIABLE_APPROVAL)
+            raise RemediationError(f"This approval cannot be used: {UNVERIFIABLE_APPROVAL}")
 
         if reason := no_remediation_reason(incident, self.catalog):
             raise RemediationError(reason)
+        recommendation = approval["recommendation"]
         action, target = self.ensure_permitted(recommendation)
+        current = effective_recommendation(recommendation, self.settings)
+        if recommendation_revision(current) != approved:
+            problem = "where or how it would run has changed since it was approved; review it again"
+            self.store.withdraw_approval(incident_id, approval, current, problem)
+            raise RemediationError(f"This approval cannot be used: {problem}")
 
         if action in KUBERNETES_ACTIONS:
-            call = self._kubernetes_call(action, target, recommendation["parameters"], key)
+            call = self._kubernetes_call(action, target, recommendation, key)
         else:
-            call = self._admin_call(action, target, recommendation["parameters"])
+            call = self._admin_call(action, target, recommendation)
 
         if self.settings.remediation_dry_run:
             self.store.add_event(
@@ -268,20 +361,7 @@ class RemediationExecutor:
                 "result": {"endpoint": call.url, "payload": call.payload},
             }
 
-        # Claim the incident atomically so concurrent calls cannot both fire the action, and only
-        # while it still carries the approval read above: that is the action about to run.
-        if not self.store.merge_incident(
-            incident_id,
-            status="executing",
-            only_if_status={"approved"},
-            only_if=lambda current: self._approved_action(current) == (approval, recommendation),
-        ):
-            raise RemediationError("Remediation is already executing or no longer approved")
-        try:
-            return self._run(incident, key, action, target, call, approver)
-        except RemediationError:
-            self.store.release_execution(incident_id)
-            raise
+        return self._run(incident, approval, key, action, target, call, approver)
 
     def _replay(self, incident: dict[str, Any], key: str) -> dict[str, Any] | None:
         """The recorded result when this very approval already ran, so a repeat is harmless."""
@@ -304,34 +384,20 @@ class RemediationExecutor:
     def _run(
         self,
         incident: dict[str, Any],
+        approval: dict[str, Any],
         key: str,
         action: str,
         target: str,
         call: _Call,
         approver: str,
     ) -> dict[str, Any]:
-        """Claim the key, call the service, and record the outcome. Runs with the incident "executing"."""
+        """Reserve the execution, call the service, and record the outcome."""
         incident_id = incident["id"]
-        previous = self.store.get_execution(key)
-        if previous and previous["state"] == ExecutionState.UNKNOWN:
-            applied = self._previous_attempt_applied(incident)
-            if applied is None:
-                raise RemediationError(
-                    "A previous attempt may have been applied and Aegis cannot check the signal "
-                    "right now; retry once Prometheus is reachable",
-                    action=action,
-                    target=target,
-                    idempotency_key=key,
-                )
-            if applied:
-                return self._adopt(incident, key, previous, action, target, approver)
-            self.store.finish_execution(
-                key,
-                ExecutionState.FAILED,
-                previous["attempts"],
-                {"error": "the signal is still firing, so the unknown attempt had no effect"},
-            )
+        adopted = self._settle_unknown_attempts(incident, approval, approver)
+        if adopted:
+            return adopted
 
+        owner = uuid.uuid4().hex
         outcome, row = self.store.claim_execution(
             key,
             incident_id,
@@ -339,10 +405,14 @@ class RemediationExecutor:
             target,
             call.payload,
             approver,
+            owner=owner,
+            approval=approval,
             max_per_window=self.settings.remediation_max_per_window,
             window_seconds=self.settings.remediation_window_seconds,
         )
         detail = {"action": action, "target": target, "idempotency_key": key}
+        if outcome == "not_approved":
+            raise RemediationError("Remediation is already executing or no longer approved", **detail)
         if outcome == "target_busy":
             raise RemediationError(
                 f"Another remediation is already running on {target}", **detail
@@ -363,32 +433,70 @@ class RemediationExecutor:
                 **detail,
             )
 
+        run = _Run(incident_id, approval, key, owner, action, target, approver)
         try:
-            sent = self._send(call)
+            sent = self._send(call, run)
         except Exception:
             # Whatever happened, the target may have seen the request: keep the target
             # reconcilable instead of leaving the incident or the execution stuck.
-            self.store.finish_execution(key, ExecutionState.UNKNOWN, 0, {"error": "unexpected error"})
-            self.store.release_execution(incident_id)
+            self.store.finish_execution(
+                key, owner, ExecutionState.UNKNOWN, 0, {"error": "unexpected error"}, approval=approval
+            )
             raise
         if sent.result is None:
-            self._fail(incident_id, key, action, target, approver, sent)
-        return self._succeed(incident_id, key, action, target, approver, sent)
+            self._fail(run, sent)
+        return self._succeed(run, sent)
 
-    def _admin_call(self, action: str, target: str, parameters: dict[str, Any]) -> _Call:
+    def _settle_unknown_attempts(
+        self, incident: dict[str, Any], approval: dict[str, Any], approver: str
+    ) -> dict[str, Any] | None:
+        """Find out about earlier attempts nobody saw the end of, under this approval or another.
+
+        Nothing may be sent for the incident until each is known not to have worked. The result
+        when one did work, None when the way is clear.
+
+        Raises:
+            RemediationError: If the signal that tells cannot be read, or the answer just came in.
+        """
+        unknown = [
+            row for row in self.store.executions(incident["id"]) if row["state"] == ExecutionState.UNKNOWN
+        ]
+        if not unknown:
+            return None
+        applied = self._previous_attempt_applied(incident)
+        if applied is None:
+            latest = unknown[-1]
+            raise RemediationError(
+                "A previous attempt may have been applied and Aegis cannot check the signal "
+                "right now; retry once Prometheus is reachable",
+                action=latest["action"],
+                target=latest["target"],
+                idempotency_key=latest["idempotency_key"],
+            )
+        if applied:
+            return self._adopt(incident["id"], approval, unknown[-1], approver)
+        for row in unknown:
+            if not self.store.finish_execution(
+                row["idempotency_key"],
+                row["owner"],
+                ExecutionState.FAILED,
+                row["attempts"],
+                {"error": "the signal is still firing, so the unknown attempt had no effect"},
+                approval=approval,
+            ):
+                raise RemediationError(ATTEMPT_JUST_SETTLED)
+        return None
+
+    def _admin_call(self, action: str, target: str, recommendation: dict[str, Any]) -> _Call:
         """The service's admin API call for clear_fault or scale_simulation."""
         if not self.settings.service_key.strip():
             raise RemediationError(
                 "AEGIS_SERVICE_KEY is required before remediation can call the service admin API"
             )
-        if action == RemediationAction.CLEAR_FAULT.value:
-            payload = {"fault": parameters["fault"]}
-            path = "/admin/faults/clear"
-        else:
-            payload = {"replicas": self._replicas(parameters)}
-            path = "/admin/scale"
+        payload = dict(recommendation["parameters"])
+        path = ADMIN_PATHS[action]
         url = f"{self.targets[target].rstrip('/')}{path}"
-        return _Call(path, url, payload, lambda: self._post_admin(url, payload))
+        return _Call(path, recommendation["destination"]["url"], payload, lambda: self._post_admin(url, payload))
 
     def _post_admin(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         response = self._client.post(url, json=payload, headers=bearer_header(self.settings.service_key))
@@ -400,7 +508,7 @@ class RemediationExecutor:
             return {"raw": response.text[:500]}
         return result if isinstance(result, dict) else {"raw": result}
 
-    def _kubernetes_call(self, action: str, target: str, parameters: dict[str, Any], key: str) -> _Call:
+    def _kubernetes_call(self, action: str, target: str, recommendation: dict[str, Any], key: str) -> _Call:
         """The Kubernetes API call for restart, scale or rollback of the target's Deployment.
 
         Only validated recommendations get here, so the target is a catalog service in an
@@ -418,27 +526,39 @@ class RemediationExecutor:
             payload = {"restarted_at": restarted_at}
             send = partial(client.restart, spec, restarted_at)
         elif action == RemediationAction.SCALE_DEPLOYMENT.value:
-            replicas = self._replicas(
-                parameters, scope.min_replicas, scope.max_replicas, "Deployment scale", default=None
-            )
+            replicas = recommendation["parameters"]["replicas"]
             payload = {"replicas": replicas}
             path += "/scale"
             send = partial(client.scale, spec, replicas)
         else:
             payload = {"rollback_key": key}
             send = partial(client.rollback, spec, key)
-        return _Call(path, f"{self.settings.kubernetes_api_url.rstrip('/')}{path}", payload, send)
+        return _Call(path, f"{recommendation['destination']['cluster']}{path}", payload, send)
 
-    def _send(self, call: _Call) -> _Send:
-        """Make the call, retrying failures that cannot have changed anything or are safe to repeat."""
+    def _send(self, call: _Call, run: _Run) -> _Send:
+        """Make the call, retrying failures that cannot have changed anything or are safe to repeat.
+
+        The reservation is checked before every request: once another replica has taken it over,
+        the approval may have been withdrawn or be running there.
+        """
         sent = _Send()
         for attempt in range(1, self.settings.remediation_max_attempts + 1):
+            if not self.store.holds_execution(run.key, run.owner):
+                sent.lost = True
+                sent.errors.append({
+                    "attempt": attempt,
+                    "error": "another control plane took over this execution",
+                    "outcome": "not sent, not applied",
+                })
+                break
             sent.attempts = attempt
             try:
                 result = call.send()
             except (httpx.HTTPError, httpx.InvalidURL, KubernetesRefusedError) as exc:
                 outcome = self._failure_outcome(exc)
-                logger.warning("Remediation request %s failed (attempt %d): %s", call.url, attempt, exc)
+                logger.warning(
+                    "Remediation request %s failed (attempt %d): %s", call.url, attempt, redact_urls(str(exc))
+                )
                 sent.errors.append({"attempt": attempt, "error": error_summary(exc), "outcome": outcome})
                 sent.maybe_applied = sent.maybe_applied or MAY_HAVE_APPLIED in outcome
                 if not self._retryable(exc) or attempt == self.settings.remediation_max_attempts:
@@ -454,9 +574,8 @@ class RemediationExecutor:
                 break
         return sent
 
-    def _fail(
-        self, incident_id: str, key: str, action: str, target: str, approver: str, sent: _Send
-    ) -> None:
+    def _fail(self, run: _Run, sent: _Send) -> NoReturn:
+        action, target = run.action, run.target
         outcome = sent.errors[-1]["outcome"]
         if sent.maybe_applied and MAY_HAVE_APPLIED not in outcome:
             outcome = f"{outcome}; an earlier attempt {MAY_HAVE_APPLIED}"
@@ -464,33 +583,34 @@ class RemediationExecutor:
         detail = {
             "action": action,
             "target": target,
-            "idempotency_key": key,
+            "idempotency_key": run.key,
             "attempts": sent.attempts,
             "outcome": outcome,
         }
-        self.store.finish_execution(key, state, sent.attempts, {**detail, "errors": sent.errors})
+        self.store.finish_execution(
+            run.key, run.owner, state, sent.attempts, {**detail, "errors": sent.errors}, approval=run.approval
+        )
         plural = "" if sent.attempts == 1 else "s"
         summary = f"({outcome}) after {sent.attempts} attempt{plural}: {sent.errors[-1]['error']}"
         self.store.add_event(
-            incident_id,
+            run.incident_id,
             "remediation_failed",
             f"Remediation {action} on {target} failed {summary}",
-            {**detail, "approver": approver, "errors": sent.errors},
+            {**detail, "approver": run.approver, "errors": sent.errors},
         )
+        if sent.lost and not sent.attempts:
+            raise RemediationError(f"Remediation was not sent {summary}", **detail)
         raise RemediationActionError(f"Remediation request failed {summary}", **detail)
 
-    def _succeed(
-        self, incident_id: str, key: str, action: str, target: str, approver: str, sent: _Send
-    ) -> dict[str, Any]:
+    def _succeed(self, run: _Run, sent: _Send) -> dict[str, Any]:
         assert sent.result is not None
-        result = sent.result
         remediation = {
-            "action": action,
-            "target": target,
-            "approver": approver,
+            "action": run.action,
+            "target": run.target,
+            "approver": run.approver,
             "at": utc_now(),
-            "result": result,
-            "idempotency_key": key,
+            "result": sent.result,
+            "idempotency_key": run.key,
             "attempts": sent.attempts,
         }
         verifying = self._verification_enabled()
@@ -500,46 +620,50 @@ class RemediationExecutor:
                 "started_at": utc_now(),
                 "window_seconds": self.settings.remediation_verify_seconds,
             }
-        self._complete(incident_id, key, remediation)
+        recorded = self.store.finish_execution(
+            run.key, run.owner, ExecutionState.SUCCEEDED, sent.attempts, remediation, approval=run.approval
+        )
         self.store.add_event(
-            incident_id,
+            run.incident_id,
             "remediation_executed",
-            f"Approved remediation executed by {approver}: {action} on {target}",
+            f"Approved remediation executed by {run.approver}: {run.action} on {run.target}",
             remediation,
         )
+        if not recorded:
+            raise RemediationActionError(
+                "The action was applied, but another control plane has since taken over this execution; "
+                "reload the incident",
+                action=run.action,
+                target=run.target,
+                idempotency_key=run.key,
+                attempts=sent.attempts,
+            )
+        # A result that arrives after the incident moved on is kept on the execution only.
+        verifying = verifying and self._remediation_key(run.incident_id) == run.key
         if verifying:
-            self._spawn_verification(incident_id)
+            self._spawn_verification(run.incident_id)
         return {
             "status": "executed",
-            "incident_id": incident_id,
-            "action": action,
-            "target": target,
-            "result": result,
-            "idempotency_key": key,
+            "incident_id": run.incident_id,
+            "action": run.action,
+            "target": run.target,
+            "result": sent.result,
+            "idempotency_key": run.key,
             "attempts": sent.attempts,
             "verification": VerificationState.VERIFYING.value if verifying else None,
         }
 
-    def _complete(self, incident_id: str, key: str, remediation: dict[str, Any]) -> None:
-        """Record the success on the key first, so a crash before the incident write is recoverable."""
-        self.store.finish_execution(key, ExecutionState.SUCCEEDED, remediation["attempts"], remediation)
-        # Merge rather than write back a snapshot: signals that arrived during the HTTP
-        # call appended evidence that a stale write would erase.
-        self.store.merge_incident(
-            incident_id, {"remediation": remediation}, status="open", only_if_status={"executing"}
-        )
+    def _remediation_key(self, incident_id: str) -> str | None:
+        """The idempotency key of the remediation the incident carries now."""
+        incident = self.store.get_incident(incident_id)
+        remediation = (incident or {}).get("data", {}).get("remediation")
+        return remediation.get("idempotency_key") if isinstance(remediation, dict) else None
 
     def _adopt(
-        self,
-        incident: dict[str, Any],
-        key: str,
-        previous: dict[str, Any],
-        action: str,
-        target: str,
-        approver: str,
+        self, incident_id: str, approval: dict[str, Any], attempt: dict[str, Any], approver: str
     ) -> dict[str, Any]:
         """Treat an interrupted attempt as applied because the signal it targets has cleared."""
-        incident_id = incident["id"]
+        action, target, key = attempt["action"], attempt["target"], attempt["idempotency_key"]
         result = {"inferred": "an interrupted attempt had applied the action: its signal is clear"}
         remediation = {
             "action": action,
@@ -548,9 +672,17 @@ class RemediationExecutor:
             "at": utc_now(),
             "result": result,
             "idempotency_key": key,
-            "attempts": previous["attempts"],
+            "attempts": attempt["attempts"],
         }
-        self._complete(incident_id, key, remediation)
+        if not self.store.finish_execution(
+            key,
+            attempt["owner"],
+            ExecutionState.SUCCEEDED,
+            attempt["attempts"],
+            remediation,
+            approval=approval,
+        ):
+            raise RemediationError(ATTEMPT_JUST_SETTLED)
         self.store.add_event(
             incident_id,
             "remediation_executed",
@@ -564,7 +696,7 @@ class RemediationExecutor:
             "target": target,
             "result": result,
             "idempotency_key": key,
-            "attempts": previous["attempts"],
+            "attempts": attempt["attempts"],
         }
 
     def _verification_enabled(self) -> bool:
@@ -805,6 +937,10 @@ class RemediationExecutor:
             return "not sent, not applied"
         return f"no response, {MAY_HAVE_APPLIED}"
 
+    def reviewable(self, recommendation: Any) -> Any:
+        """The recommendation as a person reviews it, see `reviewable_recommendation`."""
+        return reviewable_recommendation(recommendation, self.settings)
+
     def ensure_permitted(self, recommendation: Any) -> tuple[str, str]:
         """Validate a recommendation and check it against the configured per-target allowlist.
 
@@ -893,9 +1029,19 @@ class RemediationExecutor:
             if fault not in allowed.get(target, frozenset()):
                 raise RemediationError("Fault is not valid for the selected target")
         else:
-            cls._replicas(parameters)
+            cls.simulation_replicas(parameters)
 
         return action, target
+
+    @classmethod
+    def simulation_replicas(cls, parameters: dict[str, Any]) -> int:
+        """The replica count scale_simulation sets: 2 when the recommendation names none."""
+        return cls._replicas(parameters)
+
+    @classmethod
+    def deployment_replicas(cls, parameters: dict[str, Any], scope: KubernetesScope) -> int:
+        """The replica count scale_deployment sets; it has no default."""
+        return cls._replicas(parameters, scope.min_replicas, scope.max_replicas, "Deployment scale", default=None)
 
     @classmethod
     def _validate_kubernetes(
@@ -912,7 +1058,7 @@ class RemediationExecutor:
         if not isinstance(parameters, dict):
             raise RemediationError("Recommendation parameters must be an object")
         if action == RemediationAction.SCALE_DEPLOYMENT.value:
-            cls._replicas(parameters, scope.min_replicas, scope.max_replicas, "Deployment scale", default=None)
+            cls.deployment_replicas(parameters, scope)
         return action, str(target)
 
     def close(self) -> None:

@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from approvals import approve_for_claim, finish, reserve
 
 from aegis.leadership import LeaderElection
 from aegis.models import ExecutionState
@@ -45,10 +46,10 @@ def race(make_store, work, replicas=REPLICAS):
         return stores, list(pool.map(run, stores))
 
 
-def claim(store, key="k1", target="checkout"):
-    return store.claim_execution(
-        key, "inc-1", "clear_fault", target, {"fault": "latency"}, "alice",
-        max_per_window=100, window_seconds=60,
+def claim(store, key="k1", target="checkout", approval=None):
+    return reserve(
+        store, key, "inc-1", "clear_fault", target, {"fault": "latency"}, "alice",
+        approval=approval, max_per_window=100, window_seconds=60,
     )[0]
 
 
@@ -97,14 +98,16 @@ class TestLease:
 
 class TestClaims:
     def test_replicas_claiming_one_key_get_one_claim(self, make_store):
-        stores, outcomes = race(make_store, claim)
+        approval = approve_for_claim(make_store())
+        stores, outcomes = race(make_store, lambda store: claim(store, approval=approval))
 
         assert outcomes.count("claimed") == 1
         assert set(outcomes) <= {"claimed", "existing", "target_busy"}
         assert len(stores[0].executions("inc-1")) == 1
 
     def test_replicas_claiming_different_keys_on_one_target_get_one_claim(self, make_store):
-        stores, outcomes = race(make_store, lambda store: claim(store, f"k{id(store)}"))
+        approval = approve_for_claim(make_store())
+        stores, outcomes = race(make_store, lambda store: claim(store, f"k{id(store)}", approval=approval))
 
         assert outcomes.count("claimed") == 1
         assert set(outcomes) <= {"claimed", "target_busy"}
@@ -113,9 +116,10 @@ class TestClaims:
     def test_replicas_retrying_one_failed_key_get_one_claim(self, make_store):
         first = make_store()
         assert claim(first) == "claimed"
-        first.finish_execution("k1", ExecutionState.FAILED.value, 3, {"error": "boom"})
+        finish(first, "k1", ExecutionState.FAILED, 3, {"error": "boom"})
+        approval = first.get_incident("inc-1")["data"]["approval"]
 
-        _, outcomes = race(make_store, claim)
+        _, outcomes = race(make_store, lambda store: claim(store, approval=approval))
 
         assert outcomes.count("claimed") == 1
         assert set(outcomes) <= {"claimed", "existing", "target_busy"}
@@ -134,9 +138,7 @@ class TestClaims:
             monkeypatch.setattr(loser, name, stale)
         assert claim(winner) == "claimed"
 
-        outcome, row = loser.claim_execution(
-            "k1", "inc-1", "clear_fault", "checkout", {}, "bob", max_per_window=100, window_seconds=60
-        )
+        outcome, row = reserve(loser, "k1", target="checkout", approver="bob", owner="run-2")
 
         assert outcome == "existing"
         assert row["idempotency_key"] == "k1"
@@ -175,11 +177,7 @@ class TestFailoverRecovery:
     """A new leader finishes a crashed replica's work, never a live replica's."""
 
     def claimed(self, store, key="k1", incident="inc-1"):
-        store.upsert_incident(incident, "t", "high", f"service:{incident}", {})
-        store.merge_incident(incident, {}, status="executing")
-        return store.claim_execution(
-            key, incident, "clear_fault", "inventory", PARAMS, "op", max_per_window=5, window_seconds=300
-        )
+        return reserve(store, key, incident, parameters=PARAMS)
 
     def age(self, store, seconds):
         old = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
@@ -212,11 +210,7 @@ class TestFailoverRecovery:
         a, b = make_store(), make_store()
         self.claimed(a, "old", "inc-old")
         self.age(a, 600)
-        a.claim_execution(
-            "new", "inc-new", "clear_fault", "checkout", PARAMS, "op", max_per_window=5, window_seconds=300
-        )
-        a.upsert_incident("inc-new", "t", "high", "service:inc-new", {})
-        a.merge_incident("inc-new", {}, status="executing")
+        reserve(a, "new", "inc-new", target="checkout", parameters=PARAMS)
 
         assert b.recover_interrupted_executions(stale_before=self.cutoff()) == ["inc-old"]
 
@@ -228,11 +222,28 @@ class TestFailoverRecovery:
     def test_a_run_that_just_succeeded_is_not_recovered_from_under_its_replica(self, make_store):
         a, b = make_store(), make_store()
         self.claimed(a)
-        a.finish_execution("k1", "succeeded", 1, {})
+        # An earlier release wrote the result and the incident in two steps.
+        a.db.execute(
+            "UPDATE remediation_executions SET state = 'succeeded', finished_at = ?", (datetime.now(UTC).isoformat(),)
+        )
+        a.db.commit()
 
         assert b.recover_interrupted_executions(stale_before=self.cutoff()) == []
 
         assert b.get_incident("inc-1")["status"] == "executing"
+
+    def test_a_crash_too_recent_to_take_over_at_the_promotion_is_recovered_later(self, replica):
+        a, b = replica("a"), replica("b")
+        self.claimed(a.store)
+        b._on_lead = lambda: b.store.recover_interrupted_executions(stale_before=self.cutoff())
+        b._supervise_cycle()
+        assert b.store.get_incident("inc-1")["status"] == "executing"
+
+        self.age(a.store, 600)
+        b._supervise_cycle()
+
+        assert b.store.get_incident("inc-1")["status"] == "approved"
+        assert b.cycles == 2
 
     def test_a_promotion_runs_the_takeover_once_and_survives_its_failure(self, replica):
         a = replica("a")

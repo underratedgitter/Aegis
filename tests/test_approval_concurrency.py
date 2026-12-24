@@ -3,6 +3,7 @@
 import threading
 
 import pytest
+from approvals import reviewed
 from fastapi.testclient import TestClient
 
 from aegis.control_plane import app, store
@@ -13,7 +14,7 @@ RECOMMENDATION = {
     "target": "inventory",
     "parameters": {"fault": "dependency"},
 }
-REVIEW = {"approver": "op", "recommendation_revision": recommendation_revision(RECOMMENDATION)}
+REVIEW = {"approver": "op", "recommendation_revision": recommendation_revision(reviewed(RECOMMENDATION))}
 
 
 @pytest.fixture

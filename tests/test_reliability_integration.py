@@ -4,6 +4,7 @@ import dataclasses
 from types import SimpleNamespace
 
 import pytest
+from approvals import approval_of, reviewed, run
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
@@ -189,7 +190,7 @@ def client(monkeypatch):
 
 
 RECOMMENDATION = {"action": "clear_fault", "target": "checkout", "parameters": {"fault": "errors"}}
-REVISION = recommendation_revision(RECOMMENDATION)
+REVISION = recommendation_revision(reviewed(RECOMMENDATION))
 
 
 def stale_recommendation(incident_id, status):
@@ -199,7 +200,7 @@ def stale_recommendation(incident_id, status):
     store.upsert_incident(incident_id, "t", "high", f"service:{incident_id}", {"rule": DOWN})
     data: dict = {"recommendation": RECOMMENDATION}
     if status == "approved":
-        data["approval"] = {"approver": "op", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": RECOMMENDATION}
+        data["approval"] = approval_of(RECOMMENDATION)
     store.merge_incident(incident_id, data, status=status)
 
 
@@ -216,7 +217,7 @@ def test_an_approved_fix_is_not_executed_against_a_checkout_that_is_down(client,
     stale_recommendation("inc-down-exec", "approved")
     monkeypatch.setattr(control_plane.remediation._client, "post", lambda *a, **k: pytest.fail("service was called"))
 
-    response = client.post("/api/incidents/inc-down-exec/execute", json={"approver": "op"})
+    response = client.post("/api/incidents/inc-down-exec/execute", json={"approver": "op", "recommendation_revision": REVISION})
 
     assert response.status_code == 409
     assert control_plane.store.get_incident("inc-down-exec")["status"] == "approved"
@@ -299,11 +300,11 @@ def test_the_executor_refuses_a_down_checkout_directly(tmp_path):
     store = Store(settings.db_path)
     executor = RemediationExecutor(settings, store)
     store.upsert_incident("inc-1", "t", "high", "service:checkout", {"rule": DOWN})
-    approval = {"approver": "op", "approved_at": "t", "recommendation": RECOMMENDATION}
+    approval = approval_of(RECOMMENDATION, settings)
     store.merge_incident("inc-1", {"recommendation": RECOMMENDATION, "approval": approval}, status="approved")
 
     with pytest.raises(RemediationError, match="not answering"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
 
 # The local investigator proposes the fault that actually fired -------------------------

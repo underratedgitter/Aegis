@@ -124,7 +124,7 @@ stateDiagram-v2
     Open --> Investigating: Engine creates incident
     Investigating --> RecommendationPending: Agent completes investigation
     RecommendationPending --> Approved: Operator approves the reviewed revision
-    Approved --> RecommendationPending: New investigation proposes a different fix
+    Approved --> RecommendationPending: Different fix proposed, or destination changed
     Approved --> Open: Remediation executed
     Open --> Resolved: 2+ healthy cycles
     Resolved --> [*]
@@ -218,7 +218,7 @@ POST /api/incidents/{id}/approve (with the reviewed recommendation_revision)
         ↓
 Operator clicks "Execute fix"
         ↓
-POST /api/incidents/{id}/execute
+POST /api/incidents/{id}/execute (with the approved recommendation_revision)
         ↓
 Remediation Executor → POST /admin/faults/clear
         ↓

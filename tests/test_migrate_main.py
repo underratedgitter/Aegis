@@ -4,9 +4,11 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from approvals import finish, reserve
 
 from aegis import migrate_main
 from aegis.migrate_main import TABLES, main
+from aegis.models import ExecutionState
 from aegis.storage import MIGRATIONS, Store
 
 
@@ -30,11 +32,8 @@ def populate(path):
     store.upsert_incident("inc-2", "Down", "low", "svc:b", {"rule": "down"})
     store.merge_incident("inc-1", {"investigation": {"hypothesis": "h"}}, status="approved")
     store.add_event("inc-1", "note", "hello", {"k": [1, 2]})
-    store.claim_execution(
-        "key-1", "inc-1", "clear_fault", "checkout", {"fault": "latency"}, "alice",
-        max_per_window=5, window_seconds=60,
-    )
-    store.finish_execution("key-1", "succeeded", 1, {"ok": True})
+    reserve(store, "key-1", "inc-1", target="checkout", parameters={"fault": "latency"}, approver="alice")
+    finish(store, "key-1", ExecutionState.SUCCEEDED, 1, {"ok": True})
     store.add_audit("approve", {"incident_id": "inc-1", "approver": "alice"}, client_ip="203.0.113.9")
     store.create_principal("Bob", "viewer", "hash-b")
     store.set_notification_paused("slack", True)

@@ -6,18 +6,21 @@ import threading
 
 import httpx
 import pytest
+from approvals import approval_of, finish, reserve, reviewed, revision_of, run
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app
-from aegis.models import recommendation_revision
+from aegis.models import ExecutionState, recommendation_revision
 from aegis.remediation import RemediationError, RemediationExecutor
 from aegis.settings import Settings
 
-REVIEWED = {"action": "clear_fault", "target": "checkout", "parameters": {"fault": "latency"}, "reason": "p95 is high"}
-OTHER_TARGET = {**REVIEWED, "target": "inventory"}
+REVIEWED = reviewed(
+    {"action": "clear_fault", "target": "checkout", "parameters": {"fault": "latency"}, "reason": "p95 is high"}
+)
+OTHER_TARGET = reviewed({**REVIEWED, "target": "inventory"})
 CHANGES = {
-    "action": {**REVIEWED, "action": "scale_simulation", "parameters": {"replicas": 2}},
+    "action": reviewed({**REVIEWED, "action": "scale_simulation", "parameters": {"replicas": 2}}),
     "target": OTHER_TARGET,
     "parameters": {**REVIEWED, "parameters": {"fault": "errors"}},
 }
@@ -31,10 +34,6 @@ def pending(store, incident_id, recommendation=REVIEWED):
     store.upsert_incident(incident_id, f"Incident {incident_id}", "high", f"service:{incident_id}", {"n": 0})
     store.record_investigation(incident_id, investigation(recommendation))
     return {"id": incident_id, "recommendation_revision": recommendation_revision(recommendation)}
-
-
-def approval_of(recommendation, at="2026-01-01T00:00:00+00:00"):
-    return {"approver": "op", "approved_at": at, "recommendation": recommendation}
 
 
 def approve_in(store, incident_id, recommendation=REVIEWED):
@@ -175,14 +174,17 @@ class TestApprovedSnapshot:
         withdrawn = shown["events"][-1]
         assert withdrawn["kind"] == "approval_withdrawn"
         assert withdrawn["data"] == {"approval": approval, "recommendation": OTHER_TARGET}
-        refused = client.post(f"/api/incidents/{entry['id']}/execute", json={"approver": "op"})
+        url = f"/api/incidents/{entry['id']}/execute"
+        old = {"approver": "op", "recommendation_revision": entry["recommendation_revision"]}
+        refused = client.post(url, json=old)
         assert refused.status_code == 409
         assert calls == []
 
         assert approve(client, shown).status_code == 200
-        assert client.post(f"/api/incidents/{entry['id']}/execute", json={"approver": "op"}).status_code == 200
-        [(url, _)] = calls
-        assert url.startswith(control_plane.remediation.settings.inventory_url)
+        new = {"approver": "op", "recommendation_revision": shown["recommendation_revision"]}
+        assert client.post(url, json=new).status_code == 200
+        [(sent_to, _)] = calls
+        assert sent_to.startswith(control_plane.remediation.settings.inventory_url)
 
     def test_executing_with_the_revision_of_another_action_is_refused_and_audited(self, client, store, calls):
         entry = pending(store, "inc-int-stale-execute")
@@ -297,7 +299,7 @@ class TestStorage:
 
         [row] = store.query_incidents()[0]
 
-        assert row["recommendation_revision"] == entry["recommendation_revision"]
+        assert recommendation_revision(row["data"]["recommendation"]) == entry["recommendation_revision"]
         assert row["data"]["recommendation"] == odd
 
     def test_the_summary_leaves_out_a_recommendation_nobody_can_approve(self, store):
@@ -358,14 +360,15 @@ class TestStorage:
     @pytest.mark.parametrize(
         ("proposal", "status"), [(REVIEWED, "approved"), (OTHER_TARGET, "recommendation_pending"), (None, "open")]
     )
-    @pytest.mark.parametrize("release", ["release_execution", "recover_interrupted_executions"])
+    @pytest.mark.parametrize("release", ["finish_execution", "recover_interrupted_executions"])
     def test_an_execution_that_did_not_complete_rechecks_the_approval(self, store, release, proposal, status):
         approve_in(store, "inc-1")
-        store.merge_incident("inc-1", status="executing")
+        approval = store.get_incident("inc-1")["data"]["approval"]
+        assert reserve(store, approval=approval)[0] == "claimed"
         store.record_investigation("inc-1", investigation(proposal))
 
-        if release == "release_execution":
-            store.release_execution("inc-1")
+        if release == "finish_execution":
+            assert finish(store, "k1", ExecutionState.FAILED, 1, {})
         else:
             assert store.recover_interrupted_executions() == ["inc-1"]
 
@@ -373,17 +376,17 @@ class TestStorage:
         assert ("approval_withdrawn" in kinds(store, "inc-1")) is (status != "approved")
 
     def test_only_an_executing_incident_is_released(self, store):
+        reserve(store)
         pending(store, "inc-1")
+        store.merge_incident("inc-1", status="recommendation_pending")
 
-        store.release_execution("inc-1")
+        assert finish(store, "k1", ExecutionState.FAILED, 1, {})
 
         assert store.get_incident("inc-1")["status"] == "recommendation_pending"
 
     def test_an_approval_racing_an_investigation_never_covers_the_other_action(self, make_store):
         """Whoever writes first, no approval of the reviewed action survives another proposal."""
-        first = make_store()
-        # Replicas share PostgreSQL; SQLite serves one process, so its threads share one store.
-        second = make_store() if first.shared else first
+        first, second = make_store(), make_store()
         for n in range(15):
             entry = pending(first, f"inc-{n}")
             barrier = threading.Barrier(2)
@@ -444,19 +447,20 @@ class TestExecutor:
         approve_in(store, "inc-1")
         sent = []
         monkeypatch.setattr(executor._client, "post", lambda url, **_: sent.append(url))
+        revision = revision_of(store, "inc-1")
         real_get = store.get_incident
 
         def get_then_reapprove(incident_id):
             snapshot = real_get(incident_id)
             monkeypatch.setattr(store, "get_incident", real_get)
             store.record_investigation(incident_id, investigation(OTHER_TARGET))
-            store.merge_incident(incident_id, {"approval": approval_of(OTHER_TARGET, "later")}, status="approved")
+            store.merge_incident(incident_id, {"approval": approval_of(OTHER_TARGET, approved_at="later")}, status="approved")
             return snapshot
 
         monkeypatch.setattr(store, "get_incident", get_then_reapprove)
 
         with pytest.raises(RemediationError, match="no longer approved"):
-            executor.execute("inc-1", "op")
+            executor.execute("inc-1", "op", revision)
 
         assert sent == []
         assert real_get("inc-1")["status"] == "approved"
@@ -471,8 +475,8 @@ class TestExecutor:
         monkeypatch.setattr(executor._client, "post", investigate_then_fail)
 
         with pytest.raises(RemediationError):
-            executor.execute("inc-1", "op")
+            run(executor)
 
         assert store.get_incident("inc-1")["status"] == "recommendation_pending"
         with pytest.raises(RemediationError, match="requires an approved"):
-            executor.execute("inc-1", "op")
+            run(executor)

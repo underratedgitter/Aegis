@@ -1,4 +1,5 @@
 import pytest
+from approvals import approval_of, reviewed, revision_of, run
 
 from aegis.remediation import RemediationError, RemediationExecutor
 from aegis.settings import Settings
@@ -71,7 +72,7 @@ def test_execute_uses_the_approved_recommendation_snapshot(tmp_path, monkeypatch
             "target": "checkout",
             "parameters": {"fault": "errors"},
         },
-        "approval": {"approver": "operator", "recommendation": approved},
+        "approval": approval_of(approved, settings, "operator"),
     }
     store.update_incident(incident["id"], status="approved", data=data)
 
@@ -83,7 +84,7 @@ def test_execute_uses_the_approved_recommendation_snapshot(tmp_path, monkeypatch
 
     executor = RemediationExecutor(settings, store)
     monkeypatch.setattr(executor._client, "post", fake_post)
-    result = executor.execute(incident["id"], "operator")
+    result = run(executor, incident["id"], "operator")
 
     assert result["target"] == "inventory"
     assert calls == [
@@ -115,12 +116,12 @@ def test_execute_requires_the_service_key(tmp_path):
     store.update_incident(
         incident["id"],
         status="approved",
-        data={"approval": {"recommendation": recommendation}},
+        data={"recommendation": reviewed(recommendation, settings), "approval": approval_of(recommendation, settings)},
     )
     executor = RemediationExecutor(settings, store)
 
     with pytest.raises(RemediationError, match="AEGIS_SERVICE_KEY"):
-        executor.execute(incident["id"], "operator")
+        run(executor, incident["id"], "operator")
 
 
 @pytest.mark.parametrize("bad", [["clear_fault"], {"a": 1}])
@@ -161,7 +162,7 @@ def _approved_executor(tmp_path):
         "parameters": {"fault": "dependency"},
     }
     store.update_incident(
-        "inc-race", status="approved", data={"approval": {"recommendation": recommendation}}
+        "inc-race", status="approved", data={"recommendation": reviewed(recommendation, settings), "approval": approval_of(recommendation, settings)}
     )
     return RemediationExecutor(settings, store), store
 
@@ -182,10 +183,11 @@ def test_concurrent_execute_fires_the_admin_action_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(executor._client, "post", slow_post)
     outcomes: list[object] = []
+    revision = revision_of(store, "inc-race")
 
     def run():
         try:
-            outcomes.append(executor.execute("inc-race", "operator"))
+            outcomes.append(executor.execute("inc-race", "operator", revision))
         except RemediationError as exc:
             outcomes.append(exc)
 
@@ -214,6 +216,6 @@ def test_failed_execute_returns_incident_to_approved_for_retry(tmp_path, monkeyp
     monkeypatch.setattr(executor._client, "post", failing_post)
 
     with pytest.raises(RemediationError, match="request failed"):
-        executor.execute("inc-race", "operator")
+        run(executor, "inc-race", "operator")
 
     assert store.get_incident("inc-race")["status"] == "approved"

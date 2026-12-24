@@ -1,6 +1,7 @@
 """Tests for control plane API endpoints."""
 
 import pytest
+from approvals import approve_for_claim
 from fastapi.testclient import TestClient
 
 from aegis.control_plane import app, store
@@ -188,6 +189,7 @@ class TestStartupRecovery:
             monkeypatch.setattr(target, "close", lambda: None, raising=False)
         monkeypatch.setattr(store, "close", lambda: None)
         store.upsert_incident("inc-crashed", "Crashed", "high", "service:crashed", {"v": 1})
+        approve_for_claim(store, "inc-crashed")
         store.update_incident("inc-crashed", status="executing")
 
         with TestClient(app):

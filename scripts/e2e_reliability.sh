@@ -228,13 +228,18 @@ approve() {
     "{\"approver\":\"e2e-operator\",\"recommendation_revision\":\"$(incf "$1" '.recommendation_revision // "none"')\"}"
 }
 
+# The body that executes what was approved: the server refuses any other revision.
+execution() {
+  printf '{"approver":"e2e-operator","recommendation_revision":"%s"}' "$(incf "$1" '.approved_revision // "none"')"
+}
+
 # Approve and execute an incident's recommendation through the API; an incident left waiting for
 # an operator is never auto-resolved, so this is how a scenario finishes its incident. Sets REM_CODE.
 remediate() {
   approve "$1"
   REM_CODE="$API_CODE"
   [[ "$API_CODE" == 200 ]] || return 1
-  api POST "/api/incidents/$1/execute" '{"approver":"e2e-operator"}'
+  api POST "/api/incidents/$1/execute" "$(execution "$1")"
   REM_CODE="$REM_CODE/$API_CODE"
   [[ "$API_CODE" == 200 ]]
 }
@@ -244,7 +249,7 @@ remediate() {
 s1_latency() {
   log "== 1. latency fault on checkout: one incident, investigated, fixed, verified, resolved"
   quiesce
-  local before after inc clears_before f1 f2 f3 statuses
+  local before after inc body clears_before f1 f2 f3 statuses
   before="$(cycles)"
   chaos checkout latency 2
   check "1.inject latency fault" "HTTP $API_CODE" "$([[ $API_CODE == 200 ]] && echo 0 || echo 1)"
@@ -261,16 +266,17 @@ s1_latency() {
   clears_before="$(cleared_count)"
   approve "$inc"
   check "1.approve" "HTTP $API_CODE" "$([[ $API_CODE == 200 ]] && echo 0 || echo 1)"
+  body="$(execution "$inc")"
   f1="$WORK/exec1"
   f2="$WORK/exec2"
   local pids=()
   for f in "$f1" "$f2"; do
     (curl -sS -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-      -d '{"approver":"e2e-operator"}' -w '\n%{http_code}' "$CONTROL/api/incidents/$inc/execute" >"$f" 2>&1) &
+      -d "$body" -w '\n%{http_code}' "$CONTROL/api/incidents/$inc/execute" >"$f" 2>&1) &
     pids+=($!)
   done
   wait "${pids[@]}" 2>/dev/null
-  api POST "/api/incidents/$inc/execute" '{"approver":"e2e-operator"}'
+  api POST "/api/incidents/$inc/execute" "$body"
   f3="$(echo "$API_BODY" | jq -r .status 2>/dev/null)"
   statuses="$(for f in "$f1" "$f2"; do sed '$d' "$f" | jq -r '.status // .detail' 2>/dev/null; done | tr '\n' ',')"
   check "1.concurrent double execute: exactly one runs, a later one replays" "responses: ${statuses}third=$f3/$API_CODE" \
@@ -380,16 +386,17 @@ s4_loki() {
 s5_restart() {
   log "== 5. control restarted mid-execution and mid-verification: no duplicate, verification resumes"
   quiesce
-  local inc inflight
+  local inc body inflight
   chaos inventory dependency
   wait_for 120 has_new dependency:inventory
   inc="$(first_new dependency:inventory)"
   wait_for 90 has_recommendation "$inc"
   approve "$inc"
+  body="$(execution "$inc")"
   # Hold the admin call open so the restart lands while the execution is in flight.
   dc pause inventory >/dev/null 2>&1
   (curl -sS -m 60 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-    -d '{"approver":"e2e-operator"}' "$CONTROL/api/incidents/$inc/execute" >"$WORK/exec-inflight" 2>&1) &
+    -d "$body" "$CONTROL/api/incidents/$inc/execute" >"$WORK/exec-inflight" 2>&1) &
   inflight=$!
   sleep 3
   log "in flight: status=$(incf "$inc" .status); restarting control"
@@ -401,7 +408,7 @@ s5_restart() {
   check "5.nothing stuck executing after the restart" "status=$(incf "$inc" .status)" "$(ok status_not "$inc" executing)"
   check "5.no execution recorded twice" "remediation_executed events=$(event_count "$inc" remediation_executed)" "$([[ $(event_count "$inc" remediation_executed) -le 1 ]] && echo 0 || echo 1)"
   if [[ "$(incf "$inc" .status)" == approved ]]; then
-    api POST "/api/incidents/$inc/execute" '{"approver":"e2e-operator"}'
+    api POST "/api/incidents/$inc/execute" "$body"
     check "5.the interrupted execution can be completed" "HTTP $API_CODE status=$(echo "$API_BODY" | jq -r '.status // .detail')" "$([[ $API_CODE == 200 ]] && echo 0 || echo 1)"
   fi
   wait_for 30 verification_is "$inc" verifying

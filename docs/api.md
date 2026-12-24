@@ -65,7 +65,7 @@ curl -X POST http://localhost:8000/api/incidents/<incident-id>/investigate \
   -H "Authorization: Bearer $AEGIS_API_KEY"
 
 # The UI normally performs these two calls after investigation. Read the recommendation first:
-# the approval names the revision you reviewed.
+# both calls name the revision you reviewed.
 curl http://localhost:8000/api/incidents/<incident-id> \
   -H "Authorization: Bearer $AEGIS_API_KEY" | jq '{recommendation_revision, recommendation: .data.recommendation}'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/approve \
@@ -74,12 +74,13 @@ curl -X POST http://localhost:8000/api/incidents/<incident-id>/approve \
   -d '{"approver":"demo-operator","recommendation_revision":"<recommendation_revision>"}'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
   -H "Authorization: Bearer $AEGIS_API_KEY" \
-  -H 'content-type: application/json' -d '{"approver":"demo-operator"}'
+  -H 'content-type: application/json' \
+  -d '{"approver":"demo-operator","recommendation_revision":"<approved_revision>"}'
 ```
 
-`recommendation_revision` identifies the action, target and parameters of a recommendation; its wording and new evidence do not change it. The incident detail returns it, and the incident list does for incidents in `recommendation_pending`. `approve` requires it (422 without) and answers HTTP 409 when the stored recommendation is no longer that one: read the incident and review it again. The detail also returns `approved_revision`, the revision of the approved action. If a later investigation proposes something else before the fix runs, the approval is withdrawn (an `approval_withdrawn` timeline event) and the incident needs a new one.
+`recommendation_revision` identifies the action, target, parameters and destination of a recommendation; its wording and new evidence do not change it. `data.recommendation` is shown as it would run now: `parameters` holds every value that will be sent, defaults included, and `destination` is where it goes, `{"url"}` for a service's admin API or `{"cluster", "namespace", "deployment"}` for Kubernetes, never with credentials. A recommendation that cannot run as configured has no `destination`, and approving it is refused with the reason. The incident detail returns it, and the incident list does for incidents in `recommendation_pending`. `approve` requires it (422 without) and answers HTTP 409 when the stored recommendation is no longer that one: read the incident and review it again. The approve response and the detail also return `approved_revision`, the revision of the approved action. It is null when nothing is approved, or when the approval does not record which version was reviewed (it may come from an earlier release); such an approval never runs, and trying to execute it returns the incident to review. If a later investigation proposes something else before the fix runs, the approval is withdrawn (an `approval_withdrawn` timeline event) and the incident needs a new one.
 
-`execute` always runs the approved action. It accepts an optional `recommendation_revision` and answers 409 unless that is the approved one; the control room sends the revision its dialog showed.
+`execute` always runs the approved action. It requires `recommendation_revision` (422 without) and answers 409 unless that is the `approved_revision`. This is checked before anything else, so a repeat that names another revision is refused instead of being told `already_executed`. It also answers 409, and returns the incident to review, when the destination or a value that would be sent has changed since the approval.
 
 `execute` returns `status` `executed`, `already_executed` (this approval already ran; nothing was called) or `dry_run`, plus the `idempotency_key`, `attempts` and initial `verification` state. It answers HTTP 409 when refused (not approved, already executing, not permitted, target busy), 429 with `Retry-After` over the per-target limit, and 502 when the service did not accept the action.
 

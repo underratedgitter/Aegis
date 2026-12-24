@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from aegis.memory import rank
-from aegis.models import ExecutionState, Severity, recommendation_revision
+from aegis.models import ExecutionState, Severity, approved_revision, recommendation_revision
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Sequence
@@ -210,10 +210,16 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
           trial_started_at TEXT NOT NULL
         )""",
     ),
+    # 11: which run holds an execution, so only that run may send its fix or record its outcome.
+    ("ALTER TABLE remediation_executions ADD COLUMN owner TEXT NOT NULL DEFAULT ''",),
 )
 
 
 CLOSED_STATUSES = ("resolved", "closed")
+UNVERIFIABLE_APPROVAL = (
+    "it does not record which version of the recommendation was reviewed (it may come from an "
+    "earlier Aegis release); review it again"
+)
 # Nothing is approved yet, so a finished investigation decides the status.
 _REVIEWABLE_STATUSES = frozenset({"open", "investigating", "recommendation_pending"})
 # Open work first, finished incidents last, newest first within a status.
@@ -248,25 +254,48 @@ class _Change:
 
 
 def _withdrawal(incident: dict[str, Any], recommendation: dict[str, Any] | None) -> _Change | None:
-    """Take back an approval when `recommendation` is not the action that was approved.
+    """Take back an approval that does not cover `recommendation`, or cannot be shown to.
 
-    None when the approval still stands. The approval itself is never edited: it is removed from
-    the incident and kept whole in the timeline.
+    None when the approval still stands.
+    """
+    approved = approved_revision(incident["data"].get("approval"))
+    if approved is None:
+        return _withdrawn(incident, recommendation, UNVERIFIABLE_APPROVAL)
+    if approved == recommendation_revision(recommendation):
+        return None
+    return _withdrawn(
+        incident,
+        recommendation,
+        "the investigation now proposes "
+        + ("a different action, which needs its own approval" if recommendation else "no automated fix"),
+    )
+
+
+def _withdrawn(incident: dict[str, Any], recommendation: dict[str, Any] | None, reason: str) -> _Change:
+    """The change that takes an approval back and leaves `recommendation` to be reviewed.
+
+    The approval itself is never edited: it is removed from the incident and kept whole in the
+    timeline.
     """
     approval = incident["data"].get("approval") or {}
-    approved = recommendation_revision(approval.get("recommendation"))
-    if approved is None or approved == recommendation_revision(recommendation):
-        return None
     return _Change(
         {"approval": None},
         status="recommendation_pending" if recommendation else "open",
         events=((
             "approval_withdrawn",
-            f"Approval from {approval.get('approver')} withdrawn: the investigation now proposes "
-            + ("a different action, which needs its own approval" if recommendation else "no automated fix"),
+            f"Approval from {approval.get('approver') or 'an unnamed operator'} withdrawn: {reason}",
             {"approval": approval, "recommendation": recommendation},
         ),),
     )
+
+
+def _released(incident: dict[str, Any]) -> _Change:
+    """Give back an "executing" incident whose action did not complete, so it can be retried.
+
+    It returns to approved, unless an investigation that finished meanwhile proposes another
+    action or the approval cannot be tied to what was reviewed: then the approval is withdrawn.
+    """
+    return _withdrawal(incident, incident["data"].get("recommendation")) or _Change({}, status="approved")
 
 
 def utc_now() -> str:
@@ -296,7 +325,7 @@ class Store:
     # The few places where the SQL differs between backends; PostgresStore overrides them.
     _investigated_count_sql = _INVESTIGATED_COUNT_SQL
     _summary_columns = _SUMMARY_COLUMNS
-    # Appended to the read of a read-modify-write. The store lock is enough for one process.
+    # Appended to the read of a read-modify-write. SQLite locks the whole database instead.
     _row_lock = ""
     _principal_name_order = "name COLLATE NOCASE"
     # Whether several processes use one database, so leader election and cross-process locks apply.
@@ -321,14 +350,21 @@ class Store:
             raise
 
     def _lock_key(self, key: str) -> None:
-        """Take a lock on `key` that lasts until the transaction ends; SQLite has one process."""
+        """Take a lock on `key` that lasts until the transaction ends.
+
+        SQLite has one writer at a time, so starting the write transaction before the first read
+        keeps every other connection out. A transaction still open here is what a failed write
+        left behind; its caller already saw the error.
+        """
+        self.db.rollback()
+        self.db.execute("BEGIN IMMEDIATE")
 
     @contextmanager
     def _exclusive(self, key: str) -> Iterator[None]:
-        """Run a read-modify-write that no other replica may interleave with, then commit it.
+        """Run a read-modify-write that no other connection may interleave with, then commit it.
 
-        The body's changes are rolled back if it raises. With one process the store lock
-        already makes it atomic, so only a shared database takes a lock here.
+        The body's changes are rolled back if it raises. Not reentrant: the body must not call a
+        store method that opens its own.
         """
         self._lock_key(key)
         try:
@@ -537,7 +573,6 @@ class Store:
             }
         if result["status"] == "recommendation_pending" and recommendation:
             data["recommendation"] = recommendation
-            result["recommendation_revision"] = recommendation_revision(recommendation)
         result["data"] = data
         return result
 
@@ -787,7 +822,7 @@ class Store:
         Before an approval the recommendation decides the status: pending review, or open when
         there is nothing to approve. An approval stands only while the investigation proposes the
         approved action; otherwise it is withdrawn. Executing and finished incidents keep their
-        status, see `release_execution`.
+        status, see `finish_execution`.
         """
         recommendation = investigation["recommendation"]
         data = {"investigation": investigation, "recommendation": recommendation}
@@ -802,24 +837,40 @@ class Store:
 
         self._change_incident(incident_id, decide)
 
-    def release_execution(
-        self, incident_id: str, event: tuple[str, str, dict[str, Any]] | None = None
-    ) -> None:
-        """Give back an "executing" incident whose action did not complete, so it can be retried.
+    def withdraw_approval(
+        self, incident_id: str, approval: dict[str, Any], recommendation: dict[str, Any] | None, reason: str
+    ) -> bool:
+        """Send an approved incident back to review with `recommendation`; False if it moved on.
 
-        It returns to approved, unless an investigation that finished meanwhile proposes another
-        action: then the approval is withdrawn.
+        Only the approval the caller judged is taken back, never one given since.
         """
 
         def decide(current: dict[str, Any]) -> _Change | None:
-            if current["status"] != "executing":
+            if current["status"] != "approved" or (current["data"].get("approval") or {}) != approval:
                 return None
-            data = current["data"]
-            withdrawal = _withdrawal(current, data["recommendation"]) if "recommendation" in data else None
-            change = withdrawal or _Change({}, status="approved")
-            return replace(change, events=((event,) if event else ()) + change.events)
+            change = _withdrawn(current, recommendation, reason)
+            return replace(change, data={**change.data, "recommendation": recommendation})
 
-        self._change_incident(incident_id, decide)
+        return self._change_incident(incident_id, decide) is not None
+
+    def withdraw_unverifiable_approvals(self) -> list[str]:
+        """Send back to review every approval that cannot be tied to what a person reviewed.
+
+        Call it at startup and on promotion: approvals from earlier releases are only as good as
+        what those releases recorded.
+
+        Returns:
+            IDs of the incidents that went back to review.
+        """
+
+        def decide(current: dict[str, Any]) -> _Change | None:
+            if current["status"] != "approved" or approved_revision(current["data"].get("approval")):
+                return None
+            return _withdrawn(current, current["data"].get("recommendation"), UNVERIFIABLE_APPROVAL)
+
+        with self.lock:
+            rows = self.db.execute("SELECT id FROM incidents WHERE status = 'approved'").fetchall()
+        return [row["id"] for row in rows if self._change_incident(row["id"], decide)]
 
     def _change_incident(
         self, incident_id: str, decide: Callable[[dict[str, Any]], _Change | None]
@@ -830,27 +881,35 @@ class Store:
             The updated incident, or None if it is missing or `decide` returned None.
         """
         with self.lock, self._exclusive("incidents"):
-            current = self._row(
-                self.db.execute(
-                    f"SELECT * FROM incidents WHERE id = ?{self._row_lock}", (incident_id,)
-                ).fetchone()
-            )
+            current = self._locked_incident(incident_id)
             change = decide(current) if current else None
             if current is None or change is None:
                 return None
-            updates: dict[str, Any] = {"data_json": json.dumps({**current["data"], **change.data})}
-            if change.status is not None:
-                updates["status"] = change.status
-            if change.resolved_at is not None:
-                updates["resolved_at"] = change.resolved_at
-            sql = ", ".join(f"{key} = ?" for key in updates)
-            self.db.execute(
-                f"UPDATE incidents SET {sql} WHERE id = ?",
-                (*updates.values(), incident_id),
-            )
-            for kind, message, detail in change.events:
-                self.add_event(incident_id, kind, message, detail, commit=False)
+            self._write_change(current, change)
             return self.get_incident(incident_id)
+
+    def _locked_incident(self, incident_id: str) -> dict[str, Any] | None:
+        """Read an incident inside `_exclusive`, keeping other writers off its row."""
+        return self._row(
+            self.db.execute(
+                f"SELECT * FROM incidents WHERE id = ?{self._row_lock}", (incident_id,)
+            ).fetchone()
+        )
+
+    def _write_change(self, current: dict[str, Any], change: _Change) -> None:
+        """Write a change to the incident read by `_locked_incident`, in the same transaction."""
+        updates: dict[str, Any] = {"data_json": json.dumps({**current["data"], **change.data})}
+        if change.status is not None:
+            updates["status"] = change.status
+        if change.resolved_at is not None:
+            updates["resolved_at"] = change.resolved_at
+        sql = ", ".join(f"{key} = ?" for key in updates)
+        self.db.execute(
+            f"UPDATE incidents SET {sql} WHERE id = ?",
+            (*updates.values(), current["id"]),
+        )
+        for kind, message, detail in change.events:
+            self.add_event(current["id"], kind, message, detail, commit=False)
 
     def transition_status(self, incident_id: str, expected: str, new: str) -> bool:
         """Atomically move an incident from the expected status to a new one.
@@ -868,64 +927,88 @@ class Store:
             return cursor.rowcount == 1
 
     def recover_interrupted_executions(self, stale_before: str | None = None) -> list[str]:
-        """Return incidents left in "executing" by a crash to "approved" so they can be retried.
+        """Take over the executions a crash interrupted, so their incidents can be retried.
 
         Without `stale_before` this assumes one process, so call it at startup, before anything
         can start a new execution. With replicas sharing the database another replica may be
-        running a fix right now, so only executions last touched before `stale_before` (an ISO
-        time, older than any run can last) are recovered; younger ones are left to their owner.
+        running a fix right now, so only reservations last touched before `stale_before` (an ISO
+        time, older than any run can last) are taken over; younger ones are left to their owner.
+        The incident and its reservation change together, so the run that lost them sends nothing
+        more: it checks its reservation before every request.
 
         Returns:
             IDs of the incidents that were recovered.
         """
         with self.lock:
             rows = self.db.execute("SELECT id FROM incidents WHERE status = 'executing'").fetchall()
-            recovered = []
-            for incident_id in (row["id"] for row in rows):
-                latest = self.db.execute(
-                    "SELECT * FROM remediation_executions WHERE incident_id = ? "
-                    "ORDER BY id DESC LIMIT 1",
-                    (incident_id,),
-                ).fetchone()
-                execution = self._execution(latest)
-                if stale_before is not None and (
-                    execution is None
-                    or (execution["finished_at"] or execution["started_at"]) >= stale_before
-                ):
-                    continue
-                recovered.append(incident_id)
-                if execution and execution["state"] == ExecutionState.SUCCEEDED:
-                    # The action was applied and recorded; only the incident write was lost.
-                    self.merge_incident(incident_id, {"remediation": execution["detail"]}, status="open")
-                    self.add_event(
-                        incident_id,
-                        "remediation_executed",
-                        "Remediation completed before a control-plane restart; recovered its result.",
-                        {"idempotency_key": execution["idempotency_key"]},
-                    )
-                    continue
-                self.release_execution(
-                    incident_id,
-                    (
-                        "recovery",
-                        "Remediation was interrupted by a control-plane restart; the action may or "
-                        "may not have been applied. Check the target, then retry Execute if needed.",
-                        {},
-                    ),
-                )
-            self.db.execute(
-                "UPDATE remediation_executions SET state = ?, finished_at = ?, detail_json = ? "
-                "WHERE state = ?" + ("" if stale_before is None else " AND started_at < ?"),
-                (
-                    ExecutionState.UNKNOWN.value,
-                    utc_now(),
-                    json.dumps({"error": "interrupted by a control-plane restart"}),
-                    ExecutionState.IN_FLIGHT.value,
-                    *(() if stale_before is None else (stale_before,)),
-                ),
+            recovered = [row["id"] for row in rows if self._recover_execution(row["id"], stale_before)]
+            # Reservations whose incident is no longer executing would block their target for ever.
+            self._interrupt_executions(
+                *(("", ()) if stale_before is None else (" AND started_at < ?", (stale_before,)))
             )
             self.db.commit()
             return recovered
+
+    def _recover_execution(self, incident_id: str, stale_before: str | None) -> bool:
+        """Take over one executing incident; False when it moved on or its run may still be alive."""
+        with self._exclusive("incidents"):
+            incident = self._locked_incident(incident_id)
+            if incident is None or incident["status"] != "executing":
+                return False
+            execution = self._execution(
+                self.db.execute(
+                    "SELECT * FROM remediation_executions WHERE incident_id = ? "
+                    "ORDER BY started_at DESC, id DESC LIMIT 1",
+                    (incident_id,),
+                ).fetchone()
+            )
+            # An incident without a reservation was left by an earlier release that crashed between
+            # its two writes: nothing was sent and nobody holds it.
+            if (
+                execution is not None
+                and stale_before is not None
+                and (execution["finished_at"] or execution["started_at"]) >= stale_before
+            ):
+                return False
+            remediation = incident["data"].get("remediation") or {}
+            if (
+                execution is not None
+                and execution["state"] == ExecutionState.SUCCEEDED
+                and execution["idempotency_key"] != remediation.get("idempotency_key")
+            ):
+                # The action was applied and recorded; only the incident write was lost.
+                self._write_change(incident, _Change(
+                    {"remediation": execution["detail"]},
+                    status="open",
+                    events=((
+                        "remediation_executed",
+                        "Remediation completed before a control-plane restart; recovered its result.",
+                        {"idempotency_key": execution["idempotency_key"]},
+                    ),),
+                ))
+                return True
+            self._interrupt_executions(" AND incident_id = ?", (incident_id,))
+            released = _released(incident)
+            self._write_change(incident, replace(released, events=((
+                "recovery",
+                "Remediation was interrupted by a control-plane restart; the action may or "
+                "may not have been applied. Check the target, then retry Execute if needed.",
+                {},
+            ), *released.events)))
+            return True
+
+    def _interrupt_executions(self, where: str, parameters: tuple[str, ...]) -> None:
+        """Mark in-flight reservations as unknown: nobody saw how they ended."""
+        self.db.execute(
+            f"UPDATE remediation_executions SET state = ?, finished_at = ?, detail_json = ? WHERE state = ?{where}",
+            (
+                ExecutionState.UNKNOWN.value,
+                utc_now(),
+                json.dumps({"error": "interrupted by a control-plane restart"}),
+                ExecutionState.IN_FLIGHT.value,
+                *parameters,
+            ),
+        )
 
     @staticmethod
     def _execution(row: Row | None) -> dict[str, Any] | None:
@@ -964,25 +1047,39 @@ class Store:
         parameters: dict[str, Any],
         approver: str,
         *,
+        owner: str,
+        approval: dict[str, Any],
         max_per_window: int,
         window_seconds: int,
     ) -> tuple[str, dict[str, Any]]:
-        """Atomically reserve the right to run one action, enforcing the guardrails.
+        """Reserve the right to run one approved action, enforcing the guardrails.
+
+        One transaction checks that `approval` still stands, moves the incident to "executing" and
+        records `owner` as the only run that may send the action, so there is no moment at which
+        a withdrawn approval can still be claimed or a crash leaves half a reservation.
 
         Returns:
             ("claimed", row) when the caller may call the target now (a first claim, or
-            a retry of an attempt that is known not to have applied); ("existing", row)
+            a retry of an attempt that is known not to have applied); ("not_approved",
+            incident) when the incident no longer carries this approval; ("existing", row)
             when the key was already claimed and must not be repeated; ("target_busy",
-            row) when another execution is in flight on the target; ("rate_limited",
-            row) with the oldest execution still counted in the window.
+            row) when another execution is in flight on the target or for the incident;
+            ("rate_limited", row) with the oldest execution still counted in the window.
         """
-        with self.lock, self._exclusive("executions"):
+        with self.lock, self._exclusive("incidents"):
+            incident = self._locked_incident(incident_id)
             existing = self.get_execution(idempotency_key)
             if existing and existing["state"] != ExecutionState.FAILED:
                 return "existing", existing
-            busy = self._in_flight(target)
+            busy = self._in_flight(target, incident_id)
             if busy is not None:
                 return "target_busy", busy
+            if (
+                incident is None
+                or incident["status"] != "approved"
+                or incident["data"].get("approval") != approval
+            ):
+                return "not_approved", incident or {}
             now = utc_now()
             cutoff = (datetime.fromisoformat(now) - timedelta(seconds=window_seconds)).isoformat()
             counted = self.db.execute(
@@ -992,18 +1089,19 @@ class Store:
             ).fetchall()
             if len(counted) >= max_per_window:
                 return "rate_limited", self._execution(counted[0]) or {}
-            # Another replica may claim between the checks above and this write. The unique
-            # key and the one-in-flight-per-target index make the database refuse the second
-            # writer, and a retry only takes a row that is still failed.
+            # The unique key and the one-in-flight-per-target index make the database refuse a
+            # second reservation whatever wrote the first, and a retry only takes a row that is
+            # still failed.
             try:
                 if existing:
                     taken = self.db.execute(
-                        "UPDATE remediation_executions SET state = ?, approver = ?, attempts = 0, "
+                        "UPDATE remediation_executions SET state = ?, approver = ?, owner = ?, attempts = 0, "
                         "started_at = ?, finished_at = NULL, detail_json = '{}' "
                         "WHERE idempotency_key = ? AND state = ?",
                         (
                             ExecutionState.IN_FLIGHT.value,
                             approver,
+                            owner,
                             now,
                             idempotency_key,
                             ExecutionState.FAILED.value,
@@ -1012,7 +1110,7 @@ class Store:
                 else:
                     self.db.execute(
                         "INSERT INTO remediation_executions(idempotency_key,incident_id,action,target,"
-                        "parameters_json,approver,state,started_at) VALUES(?,?,?,?,?,?,?,?)",
+                        "parameters_json,approver,owner,state,started_at) VALUES(?,?,?,?,?,?,?,?,?)",
                         (
                             idempotency_key,
                             incident_id,
@@ -1020,6 +1118,7 @@ class Store:
                             target,
                             json.dumps(parameters),
                             approver,
+                            owner,
                             ExecutionState.IN_FLIGHT.value,
                             now,
                         ),
@@ -1029,35 +1128,81 @@ class Store:
                 taken = 0
             if taken != 1:
                 self.db.rollback()
-                return self._lost_claim(idempotency_key, target)
-            self.db.commit()
+                return self._lost_claim(idempotency_key, target, incident_id)
+            self._write_change(incident, _Change({}, status="executing"))
             return "claimed", self.get_execution(idempotency_key) or {}
 
-    def _in_flight(self, target: str) -> dict[str, Any] | None:
+    def _in_flight(self, target: str, incident_id: str) -> dict[str, Any] | None:
         row = self.db.execute(
-            "SELECT * FROM remediation_executions WHERE target = ? AND state = ?",
-            (target, ExecutionState.IN_FLIGHT.value),
+            "SELECT * FROM remediation_executions WHERE state = ? AND (target = ? OR incident_id = ?)",
+            (ExecutionState.IN_FLIGHT.value, target, incident_id),
         ).fetchone()
         return None if row is None else self._execution(row) or {}
 
-    def _lost_claim(self, idempotency_key: str, target: str) -> tuple[str, dict[str, Any]]:
+    def _lost_claim(
+        self, idempotency_key: str, target: str, incident_id: str
+    ) -> tuple[str, dict[str, Any]]:
         """The answer for a claim another replica won: its row, as an existing or busy execution."""
         existing = self.get_execution(idempotency_key)
         if existing and existing["state"] != ExecutionState.FAILED:
             return "existing", existing
-        return "target_busy", self._in_flight(target) or {}
+        return "target_busy", self._in_flight(target, incident_id) or {}
+
+    def holds_execution(self, idempotency_key: str, owner: str) -> bool:
+        """Whether `owner` may still send this action: its reservation was not taken over."""
+        execution = self.get_execution(idempotency_key)
+        return (
+            execution is not None
+            and execution["owner"] == owner
+            and execution["state"] == ExecutionState.IN_FLIGHT
+        )
 
     def finish_execution(
-        self, idempotency_key: str, state: str, attempts: int, detail: dict[str, Any]
-    ) -> None:
-        """Record how an execution ended; `detail` is the full outcome kept for the audit trail."""
-        with self.lock:
-            self.db.execute(
+        self,
+        idempotency_key: str,
+        owner: str,
+        state: ExecutionState,
+        attempts: int,
+        detail: dict[str, Any],
+        *,
+        approval: dict[str, Any],
+    ) -> bool:
+        """Record how `owner`'s execution ended, and what that means for the incident, together.
+
+        `detail` is the full outcome kept for the audit trail; for a success it is also the
+        incident's remediation. The incident only changes while it still carries `approval`: a
+        success opens it, anything else gives an "executing" incident back. A result that arrives
+        after a takeover is still recorded, unless another run has reserved the action since.
+
+        Returns:
+            False when the execution belongs to another run now or is already known to have
+            succeeded: nothing was recorded.
+        """
+        with self.lock, self._exclusive("incidents"):
+            row = self.get_execution(idempotency_key)
+            incident = self._locked_incident(row["incident_id"]) if row else None
+            updated = self.db.execute(
                 "UPDATE remediation_executions SET state = ?, attempts = ?, finished_at = ?, "
-                "detail_json = ? WHERE idempotency_key = ?",
-                (state, attempts, utc_now(), json.dumps(detail), idempotency_key),
-            )
-            self.db.commit()
+                "detail_json = ? WHERE idempotency_key = ? AND owner = ? AND state != ?",
+                (
+                    state.value,
+                    attempts,
+                    utc_now(),
+                    json.dumps(detail),
+                    idempotency_key,
+                    owner,
+                    ExecutionState.SUCCEEDED.value,
+                ),
+            ).rowcount
+            if updated != 1:
+                return False
+            if incident is None or incident["data"].get("approval") != approval:
+                return True
+            if state is ExecutionState.SUCCEEDED and incident["status"] in {"approved", "executing"}:
+                self._write_change(incident, _Change({"remediation": detail}, status="open"))
+            elif state is not ExecutionState.SUCCEEDED and incident["status"] == "executing":
+                self._write_change(incident, _released(incident))
+            return True
 
     def add_event(
         self,

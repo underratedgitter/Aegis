@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from approvals import reviewed
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
@@ -177,7 +178,7 @@ class TestBatchApproveRouting:
                 "incidents": [
                     {
                         "id": incident["id"],
-                        "recommendation_revision": recommendation_revision(recommendation),
+                        "recommendation_revision": recommendation_revision(reviewed(recommendation)),
                     }
                 ],
             },
