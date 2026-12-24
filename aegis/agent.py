@@ -22,7 +22,11 @@ from aegis.models import (
     RemediationAction,
 )
 from aegis.redact import redact_text
-from aegis.remediation import RemediationExecutor, no_remediation_reason
+from aegis.remediation import (
+    effective_recommendation,
+    no_remediation_reason,
+    reviewable_recommendation,
+)
 from aegis.selfmetrics import BACKEND_ERRORS
 from aegis.storage import Store, utc_now
 from aegis.telemetry import query_source
@@ -60,10 +64,6 @@ LOG_FIELDS = ("ts", "level", "service", "message", "status", "duration_ms", "fau
 INCIDENT_MEMORY_LIMIT = 3
 # Log lines a local investigation reads from the incident's services.
 INCIDENT_LOG_LINES = 12
-
-# Statuses in which a finished investigation may (re)propose a recommendation.
-# Later statuses keep their status: the approved proposal is stored separately.
-_REVIEWABLE_STATUSES = frozenset({"open", "investigating", "recommendation_pending"})
 
 
 def _clip(text: str, limit: int) -> str:
@@ -123,9 +123,7 @@ class AgentInvestigator:
                 # A proposal the executor would refuse can never be approved; fail it here.
                 # Only a cause with no automated fix may come back without one.
                 if result["recommendation"] is not None or self._has_fix(incident):
-                    RemediationExecutor.validate_recommendation(
-                        result["recommendation"], self.catalog.faults_by_target, self.settings.kubernetes_scope
-                    )
+                    effective_recommendation(result["recommendation"], self.settings)
             except Exception as exc:
                 logger.warning("LLM investigation of %s failed: %s", log_safe(incident_id), log_safe(exc))
                 result = self._local_investigation(incident)
@@ -135,19 +133,11 @@ class AgentInvestigator:
             result = self._local_investigation(incident)
             result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
 
-        # Merge under the store lock: the snapshot read above is stale by now, and
-        # writing it back would drop evidence appended while the investigation ran.
-        data = {"investigation": result, "recommendation": result["recommendation"]}
-        updated = self.store.merge_incident(
-            incident_id,
-            data,
-            # With nothing to approve the incident goes back to open for an operator.
-            status="recommendation_pending" if result["recommendation"] else "open",
-            only_if_status=_REVIEWABLE_STATUSES,
-        )
-        if updated is None:
-            # Approved, executing or resolved while we worked: keep the status.
-            self.store.merge_incident(incident_id, data)
+        # Reviewed as it would run: defaults filled in, and the real destination.
+        result["recommendation"] = reviewable_recommendation(result["recommendation"], self.settings)
+        # The snapshot read above is stale by now: evidence may have been appended, or the
+        # incident approved, executed or resolved, while the investigation ran.
+        self.store.record_investigation(incident_id, result)
         self.store.add_event(
             incident_id,
             "agent_completed",

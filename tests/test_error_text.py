@@ -2,6 +2,7 @@
 
 import httpx
 import pytest
+from approvals import approval_of, reviewed, run
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
@@ -129,7 +130,7 @@ def test_remediation_failure_events_carry_no_url(tmp_path, monkeypatch):
     recommendation = {"action": "clear_fault", "target": "inventory", "parameters": {"fault": "dependency"}}
     store.merge_incident(
         "inc-1",
-        {"recommendation": recommendation, "approval": {"approver": "op", "recommendation": recommendation}},
+        {"recommendation": reviewed(recommendation, settings), "approval": approval_of(recommendation, settings)},
         status="approved",
     )
     executor = RemediationExecutor(settings, store)
@@ -140,7 +141,7 @@ def test_remediation_failure_events_carry_no_url(tmp_path, monkeypatch):
     monkeypatch.setattr(executor._client, "post", fail)
 
     with pytest.raises(Exception, match="failed") as raised:
-        executor.execute("inc-1", "op")
+        run(executor)
 
     events = [e for e in store.events("inc-1") if e["kind"] == "remediation_failed"]
     texts = [str(raised.value), events[0]["message"], str(events[0]["data"])]

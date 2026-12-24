@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from approvals import approval_of
 
 from aegis import agent as agent_module
 from aegis.agent import AgentInvestigator
@@ -321,7 +322,10 @@ def test_investigation_finishing_after_approval_keeps_the_approved_status(tmp_pa
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     telemetry = FakeTelemetry()
     agent, store, _ = _setup(tmp_path, telemetry)
-    telemetry.on_logs = lambda: store.update_incident("inc-1", status="approved")
+    approval = approval_of(
+        {"action": "clear_fault", "target": "inventory", "parameters": {"fault": "dependency"}}, agent.settings
+    )
+    telemetry.on_logs = lambda: store.merge_incident("inc-1", {"approval": approval}, status="approved")
 
     agent.investigate("inc-1")
 

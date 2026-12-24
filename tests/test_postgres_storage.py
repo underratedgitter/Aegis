@@ -7,6 +7,7 @@ import json
 import threading
 
 import pytest
+from approvals import finish, reserve
 
 from aegis.models import ExecutionState
 from aegis.storage import INTEGRITY_ERRORS, MIGRATIONS
@@ -21,8 +22,8 @@ def evidence(rule="latency", **extra):
 
 
 def claim(store, key="k1", target="checkout", **limits):
-    return store.claim_execution(
-        key, "inc-1", "clear_fault", target, {"fault": "latency"}, "alice",
+    return reserve(
+        store, key, "inc-1", "clear_fault", target, {"fault": "latency"}, "alice",
         max_per_window=limits.get("max_per_window", 5), window_seconds=60,
     )
 
@@ -199,17 +200,17 @@ class TestExecutions:
 
     def test_a_failed_claim_can_be_retried_and_a_finished_one_cannot(self, store):
         assert claim(store)[0] == "claimed"
-        store.finish_execution("k1", ExecutionState.FAILED.value, 3, {"error": "boom"})
+        finish(store, "k1", ExecutionState.FAILED, 3, {"error": "boom"})
 
         assert store.get_execution("k1")["detail"] == {"error": "boom"}
         assert claim(store)[0] == "claimed"
-        store.finish_execution("k1", ExecutionState.SUCCEEDED.value, 1, {"ok": True})
+        finish(store, "k1", ExecutionState.SUCCEEDED, 1, {"ok": True})
         assert claim(store)[0] == "existing"
         assert [e["idempotency_key"] for e in store.executions("inc-1")] == ["k1"]
 
     def test_the_rate_limit_counts_executions_in_the_window(self, store):
         assert claim(store, "k1", max_per_window=1)[0] == "claimed"
-        store.finish_execution("k1", ExecutionState.SUCCEEDED.value, 1, {})
+        finish(store, "k1", ExecutionState.SUCCEEDED, 1, {})
 
         outcome, oldest = claim(store, "k2", max_per_window=1)
 
@@ -229,7 +230,6 @@ class TestExecutions:
 
     def test_executions_interrupted_by_a_crash_are_recovered(self, store):
         store.upsert_incident("inc-1", "Slow", "high", "svc:a", evidence())
-        store.update_incident("inc-1", status="executing")
         claim(store)
 
         assert store.recover_interrupted_executions() == ["inc-1"]

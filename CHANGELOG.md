@@ -170,6 +170,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking for API clients:** `POST /api/incidents/{id}/approve` and
+  `POST /api/incidents/{id}/execute` require `recommendation_revision`, and `POST /api/incidents/batch/approve` requires `incidents`, a list of 1 to 500
+  `{"id", "recommendation_revision"}` entries; without them both answer 422. Read the revision from
+  the incident detail, or from the list for incidents waiting for approval. The batch response gained
+  `skipped` with a reason per entry. The approve response and the incident detail also return
+  `approved_revision`, which is the one to execute; any other is refused with 409, also after the fix
+  ran.
+- **Breaking when upgrading:** an approval that does not record which version was reviewed returns to
+  review with an `approval_withdrawn` event, so approve it again. Stop every old control plane before
+  starting this version; see "Upgrading and rolling back" in `docs/operations.md`.
+- What is approved now includes the destination (the service address, or the cluster, namespace and
+  deployment, never credentials) and every value that will be sent, defaults included. The control
+  room shows both in all its approval and execution dialogs, and the postmortem lists the destination.
+  A change to either after the approval needs a new review. An `admin_url` or
+  `AEGIS_KUBERNETES_API_URL` with a query or fragment can no longer be used for a fix.
+- The audit log has one `approve` entry per approved incident with its `recommendation_revision`, for
+  single and batch approvals.
 - Incident memory also finds finished incidents with another root cause when their text is related
   (BM25), after those with the same root cause. `similar_incidents` entries gained `signal`.
 - Anomaly scores use the median and MAD instead of the mean and standard deviation, so an outage in
@@ -205,6 +222,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An approval covers only the recommendation that was reviewed. When an investigation changed the
+  action, target or parameters in between, approving answers 409 and the control room asks for a
+  fresh review; it used to record the new action under the reviewer's name.
+- The Execute dialog shows the action that will run. It used to show the latest recommendation, while
+  the approved one ran. An investigation that proposes something else now withdraws an approval that
+  has not run (`approval_withdrawn` in the timeline), and the new action needs its own approval.
+- A fix that was withdrawn or taken over during a failover is not sent any more. Checking the approval,
+  reserving the execution and moving the incident to `executing` are one database step with an owner,
+  the owner is checked before every attempt, and recovery takes over only a stale reservation. The
+  leader looks for those before every cycle, so a crash can no longer leave an incident `executing`.
+- An attempt whose outcome is unknown is checked against its signal before a newly approved fix for the
+  same incident is sent, not only before a repeat of the same approval.
+- Two connections to one SQLite database can no longer overwrite each other's change to an incident.
+- Batch approval covers only the incidents listed in its dialog. It used to approve everything pending
+  on the server, including incidents that arrived after the list was loaded.
 - The control room gives up on a read that gets no answer within 15 seconds and tries again. One
   stalled request used to block every later refresh, including after switching views.
 - `AEGIS_SLO_WINDOW` changed only the label of the SLO card; it now changes the queried window too.

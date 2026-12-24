@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Pydantic resolves field annotations at class creation, so Role cannot move under TYPE_CHECKING.
 from aegis.rbac import Role  # noqa: TC001
@@ -102,13 +104,54 @@ class Recommendation(BaseModel):
     reason: str = ""
 
 
+class ReviewableRecommendation(Recommendation):
+    """A recommendation as a person reviews it. Aegis fills in where the action goes, without credentials."""
+
+    destination: dict[str, str] | None = None
+
+
+def recommendation_revision(recommendation: dict[str, Any] | None) -> str | None:
+    """Identify what a recommendation would do: its action, target, parameters and destination.
+
+    An approval names the revision the person reviewed. The wording of `reason` is left out, so a
+    re-investigation that reaches the same fix keeps the revision. None without a recommendation.
+    """
+    if not recommendation:
+        return None
+    identity = json.dumps(
+        [
+            recommendation.get("action"),
+            recommendation.get("target"),
+            recommendation.get("parameters") or {},
+            recommendation.get("destination"),
+        ],
+        sort_keys=True,
+    )
+    return hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+def approved_revision(approval: dict[str, Any] | None) -> str | None:
+    """The revision an approval covers, or None when the approval cannot be tied to one.
+
+    Approvals stored by releases that did not record the reviewed revision, and any whose stored
+    recommendation is missing or is not the one the revision names, are not proof of what a
+    person reviewed.
+    """
+    if not approval:
+        return None
+    reviewed = approval.get("recommendation_revision")
+    if not isinstance(reviewed, str) or reviewed != recommendation_revision(approval.get("recommendation")):
+        return None
+    return reviewed
+
+
 class Investigation(BaseModel):
     mode: InvestigationMode
     hypothesis: str
     confidence: str = Field(pattern="^(low|medium|high)$")
     evidence: list[Evidence] = Field(default_factory=list)
     # None when no safe automated action exists (telemetry blind, checkout not answering).
-    recommendation: Recommendation | None = None
+    recommendation: ReviewableRecommendation | None = None
     next_checks: list[str] = Field(default_factory=list)
     tools_used: list[str] = Field(default_factory=list)
     generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -126,7 +169,7 @@ class ChaosRequest(BaseModel):
     intensity: float = Field(default=1, ge=0.1, le=10)
 
 
-class ApprovalRequest(BaseModel):
+class ApproverRequest(BaseModel):
     """Approver names are stored in events and the audit log and rendered in the UI, so keep them plain."""
 
     model_config = ConfigDict(extra="forbid")
@@ -134,6 +177,40 @@ class ApprovalRequest(BaseModel):
     approver: str = Field(
         default="human-operator", min_length=2, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._@+-]*$"
     )
+
+
+class ApprovalRequest(ApproverRequest):
+    """`recommendation_revision` is the one read with the recommendation the person reviewed."""
+
+    recommendation_revision: str = Field(min_length=1, max_length=64)
+
+
+class ReviewedIncident(BaseModel):
+    """One entry of a batch approval: the incident and the recommendation revision reviewed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    recommendation_revision: str = Field(min_length=1, max_length=64)
+
+
+class BatchApprovalRequest(ApproverRequest):
+    """Only the incidents listed here are approved, each at the revision that was reviewed."""
+
+    incidents: list[ReviewedIncident] = Field(min_length=1, max_length=500)
+
+    @field_validator("incidents")
+    @classmethod
+    def _each_incident_once(cls, incidents: list[ReviewedIncident]) -> list[ReviewedIncident]:
+        if len({incident.id for incident in incidents}) != len(incidents):
+            raise ValueError("an incident is listed more than once")
+        return incidents
+
+
+class ExecuteRequest(ApproverRequest):
+    """`recommendation_revision` is the approved one the person saw; any other is refused."""
+
+    recommendation_revision: str = Field(min_length=1, max_length=64)
 
 
 class AlertmanagerAlert(BaseModel):
@@ -152,7 +229,7 @@ class AlertmanagerWebhook(BaseModel):
     alerts: list[AlertmanagerAlert] = Field(max_length=500)
 
 
-class ResolveRequest(ApprovalRequest):
+class ResolveRequest(ApproverRequest):
     """Closing an incident by hand records who did it and why."""
 
     note: str = Field(min_length=3, max_length=500)
@@ -257,6 +334,8 @@ class ApprovalResponse(BaseModel):
     resolved_at: str | None
     data: dict[str, Any]
     events: list[dict[str, Any]]
+    recommendation_revision: str | None
+    approved_revision: str | None
 
 
 class ExecuteResponse(BaseModel):

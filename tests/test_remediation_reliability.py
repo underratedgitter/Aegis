@@ -2,6 +2,7 @@
 
 import httpx
 import pytest
+from approvals import approval_of, reviewed, run
 
 from aegis.remediation import RemediationError, RemediationExecutor
 from aegis.settings import Settings
@@ -34,7 +35,7 @@ def _executor(tmp_path):
     }
     store.merge_incident(
         "inc-1",
-        {"recommendation": recommendation, "approval": {"approver": "op", "recommendation": recommendation}},
+        {"recommendation": reviewed(recommendation, settings), "approval": approval_of(recommendation, settings)},
         status="approved",
     )
     return RemediationExecutor(settings, store), store
@@ -65,7 +66,7 @@ def test_failed_execute_records_an_event_saying_whether_it_may_have_applied(
     monkeypatch.setattr(executor._client, "post", failing_post)
 
     with pytest.raises(RemediationError, match=expected):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     failed = [e for e in store.events("inc-1") if e["kind"] == "remediation_failed"]
     assert len(failed) == 1
@@ -86,7 +87,7 @@ def test_server_rejection_is_recorded_as_not_applied(tmp_path, monkeypatch):
     monkeypatch.setattr(executor._client, "post", lambda url, json, headers=None: Rejected())
 
     with pytest.raises(RemediationError, match="rejected, not applied"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
 
 def test_a_malformed_url_is_a_remediation_error_not_a_crash(tmp_path, monkeypatch):
@@ -98,7 +99,7 @@ def test_a_malformed_url_is_a_remediation_error_not_a_crash(tmp_path, monkeypatc
     monkeypatch.setattr(executor._client, "post", bad_url)
 
     with pytest.raises(RemediationError):
-        executor.execute("inc-1", "op")
+        run(executor)
     assert store.get_incident("inc-1")["status"] == "approved"
 
 
@@ -106,7 +107,7 @@ def test_unreadable_success_body_still_counts_as_executed(tmp_path, monkeypatch)
     executor, store = _executor(tmp_path)
     monkeypatch.setattr(executor._client, "post", lambda url, json, headers=None: OkResponse())
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert result["status"] == "executed"
     assert store.get_incident("inc-1")["status"] == "open"
@@ -121,7 +122,7 @@ def test_evidence_that_arrives_during_the_admin_call_survives(tmp_path, monkeypa
         return OkResponse()
 
     monkeypatch.setattr(executor._client, "post", slow_post)
-    executor.execute("inc-1", "op")
+    run(executor)
 
     data = store.get_incident("inc-1")["data"]
     assert [item["n"] for item in data["evidence"]] == [0, 1]

@@ -3,6 +3,8 @@
 import threading
 import time
 
+from approvals import approve_for_claim
+
 from aegis.storage import Store, utc_now
 
 
@@ -193,6 +195,7 @@ def test_recover_interrupted_executions_returns_them_to_approved_with_an_event(t
     store = Store(str(tmp_path / "db.sqlite"))
     for incident_id, status in [("inc-stuck", "executing"), ("inc-done", "resolved")]:
         store.upsert_incident(incident_id, "t", "high", f"service:{incident_id}", {})
+        approve_for_claim(store, incident_id)
         store.update_incident(incident_id, status=status)
 
     assert store.recover_interrupted_executions() == ["inc-stuck"]

@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 
 from aegis import storage
+from aegis.models import ExecutionState
 from aegis.storage import MIGRATIONS, Store
 
 LEGACY_SCHEMA = """
@@ -110,6 +111,30 @@ def test_a_version_8_database_gains_the_leader_lease_and_keeps_its_rows(tmp_path
         assert version(path) == len(MIGRATIONS)
         assert store.acquire_lease("engine", "a", 30) is True
         assert store.find_active_by_root("service:a")["id"] == "inc-2"
+    finally:
+        store.close()
+
+
+def test_a_fix_in_flight_in_a_version_10_database_is_recovered_and_can_be_settled(tmp_path):
+    """Its row names no owner, because the release that wrote it recorded none."""
+    path = str(tmp_path / "aegis.db")
+    database_at_version(path, 10)
+    db = sqlite3.connect(path)
+    db.execute("UPDATE incidents SET status = 'executing' WHERE id = 'inc-2'")
+    db.execute(
+        "INSERT INTO remediation_executions(idempotency_key,incident_id,action,target,approver,"
+        "state,started_at) VALUES('k-old','inc-2','clear_fault','checkout','ops','in_flight','2026-01-01T00:00:00+00:00')"
+    )
+    db.commit()
+    db.close()
+
+    store = Store(path)
+    try:
+        assert store.recover_interrupted_executions() == ["inc-2"]
+        row = store.get_execution("k-old")
+        assert row["state"] == "unknown"
+        assert store.finish_execution("k-old", row["owner"], ExecutionState.FAILED, 0, {}, approval={}) is True
+        assert store.get_execution("k-old")["state"] == "failed"
     finally:
         store.close()
 

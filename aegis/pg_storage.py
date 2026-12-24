@@ -41,6 +41,7 @@ _RUNBOOK_LABELS = (
 _SUMMARY_COLUMNS = (
     "id, title, severity, status, root_cause_key, first_seen, last_seen, resolved_at, "
     "(data_json::jsonb #> '{remediation,verification,state}') AS verification_state, "
+    "(data_json::json -> 'recommendation')::text AS recommendation, "  # json keeps numbers as written
     f"{_RUNBOOK_LABELS} AS runbooks"
 )
 
@@ -159,6 +160,8 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
           trial_started_at TEXT NOT NULL
         )""",
     ),
+    # 11: which run holds an execution, so only that run may send its fix or record its outcome.
+    ("ALTER TABLE remediation_executions ADD COLUMN owner TEXT NOT NULL DEFAULT ''",),
 )
 
 _PLACEHOLDER = re.compile(r"\?")
@@ -269,6 +272,8 @@ class PostgresStore(Store):
 
     _investigated_count_sql = _INVESTIGATED_COUNT_SQL
     _summary_columns = _SUMMARY_COLUMNS
+    # `transition_status` takes no advisory lock, so a read-modify-write also holds the row.
+    _row_lock = " FOR UPDATE"
     _principal_name_order = "LOWER(name)"
 
     @staticmethod

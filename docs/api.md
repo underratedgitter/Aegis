@@ -2,7 +2,7 @@
 
 ## Useful API calls
 
-Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_API_KEY` is configured, because incidents, logs and metrics are customer data. The token is the shared `AEGIS_API_KEY` (an admin credential) or a named principal's token; the UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open (`/metrics` can be protected with `AEGIS_METRICS_TOKEN`). The control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
+Every `/api` endpoint, reads included, requires a bearer token or OIDC session whenever `AEGIS_API_KEY` is configured, because incidents, logs and metrics are customer data. The token is the shared `AEGIS_API_KEY` (an admin credential) or a named principal's token; the UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open (`/metrics` can be protected with `AEGIS_METRICS_TOKEN`). The control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
 
 ### Principals and roles
 
@@ -10,12 +10,13 @@ Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_A
 
 | Role | Allowed |
 |------|---------|
+| `auditor` | Read and export incidents (including postmortems) and the audit log only. |
 | `viewer` | Read incidents, logs, metrics, catalog, engine status and notification health. |
 | `responder` | Viewer plus investigate and resolve incidents, force an engine cycle, and send Alertmanager webhooks. |
 | `approver` | Responder plus approve and execute remediations, and read the audit log. |
 | `admin` | Everything, including principals, chaos injection and notification settings. |
 
-`GET /api/me` returns the caller's name, role, source (`shared_key`, `token`, or `open` in demo mode) and permission list. The control room uses it to hide actions your role cannot perform, such as Approve or Execute; the permission checks themselves stay on the server, so a hidden button is a convenience, not the guarantee.
+`GET /api/me` returns the caller's name, role, source (`shared_key`, `token`, `oidc`, or `open` in demo mode) and permission list. The control room uses it to hide actions your role cannot perform, such as Approve or Execute; the permission checks themselves stay on the server, so a hidden button is a convenience, not the guarantee.
 
 ```bash
 # Who am I, and what may I do?
@@ -64,14 +65,23 @@ curl 'http://localhost:8000/api/incidents/export?format=csv'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/investigate \
   -H "Authorization: Bearer $AEGIS_API_KEY"
 
-# The UI normally performs these two calls after investigation
+# The UI normally performs these two calls after investigation. Read the recommendation first:
+# both calls name the revision you reviewed.
+curl http://localhost:8000/api/incidents/<incident-id> \
+  -H "Authorization: Bearer $AEGIS_API_KEY" | jq '{recommendation_revision, recommendation: .data.recommendation}'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/approve \
   -H "Authorization: Bearer $AEGIS_API_KEY" \
-  -H 'content-type: application/json' -d '{"approver":"demo-operator"}'
+  -H 'content-type: application/json' \
+  -d '{"approver":"demo-operator","recommendation_revision":"<recommendation_revision>"}'
 curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
   -H "Authorization: Bearer $AEGIS_API_KEY" \
-  -H 'content-type: application/json' -d '{"approver":"demo-operator"}'
+  -H 'content-type: application/json' \
+  -d '{"approver":"demo-operator","recommendation_revision":"<approved_revision>"}'
 ```
+
+`recommendation_revision` identifies the action, target, parameters and destination of a recommendation; its wording and new evidence do not change it. `data.recommendation` is shown as it would run now: `parameters` holds every value that will be sent, defaults included, and `destination` is where it goes, `{"url"}` for a service's admin API or `{"cluster", "namespace", "deployment"}` for Kubernetes, never with credentials. A recommendation that cannot run as configured has no `destination`, and approving it is refused with the reason. The incident detail returns it, and the incident list does for incidents in `recommendation_pending`. `approve` requires it (422 without) and answers HTTP 409 when the stored recommendation is no longer that one: read the incident and review it again. The approve response and the detail also return `approved_revision`, the revision of the approved action. It is null when nothing is approved, or when the approval does not record which version was reviewed (it may come from an earlier release); such an approval never runs, and trying to execute it returns the incident to review. If a later investigation proposes something else before the fix runs, the approval is withdrawn (an `approval_withdrawn` timeline event) and the incident needs a new one.
+
+`execute` always runs the approved action. It requires `recommendation_revision` (422 without) and answers 409 unless that is the `approved_revision`. This is checked before anything else, so a repeat that names another revision is refused instead of being told `already_executed`. It also answers 409, and returns the incident to review, when the destination or a value that would be sent has changed since the approval.
 
 `execute` returns `status` `executed`, `already_executed` (this approval already ran; nothing was called) or `dry_run`, plus the `idempotency_key`, `attempts` and initial `verification` state. It answers HTTP 409 when refused (not approved, already executing, not permitted, target busy), 429 with `Retry-After` over the per-target limit, and 502 when the service did not accept the action.
 
@@ -80,11 +90,12 @@ curl -X POST http://localhost:8000/api/incidents/<incident-id>/execute \
 Other control-plane routes:
 - `POST /api/incidents/{id}/resolve` (requires key): Close an incident by hand with `{"approver": "...", "note": "why"}` (note required, 3 to 500 characters). Allowed from `open`, `investigating`, `recommendation_pending` and `approved`; refused with 409 for `executing` (a remediation owns the incident until it finishes) and for incidents already resolved or closed. It records a `resolved` event, an `incident_resolve` audit entry and `data.resolution`. The Resolve button in the incident detail does the same after a confirmation that asks for the note. If the signal is still firing the incident reopens within `AEGIS_REOPEN_COOLDOWN_SECONDS`.
 - `POST /api/v1/alertmanager` (requires a key with the `ingest` permission, held by `responder` and above): Alertmanager webhook receiver; see [Alertmanager](#alertmanager) below.
-- `POST /api/incidents/batch/approve` (requires key): Batch-approve the incidents in `recommendation_pending` that can be approved one by one; those with no automated fix or a recommendation the allowlist refuses are skipped.
+- `POST /api/incidents/batch/approve` (requires key): Approve the listed incidents and no others: `{"approver": "...", "incidents": [{"id": "...", "recommendation_revision": "..."}]}` with 1 to 500 entries, each incident once. Every entry is checked as if approved on its own. The response has `approved` (ids), `count`, and `skipped` (`id` and `reason`) for entries that changed, are no longer pending, have no automated fix or are refused by the allowlist.
 - `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
 - `GET /api/license`: Whether this installation is on its trial, licensed or past either (`state`, `message`, `ends_at`, `days_left`, `customer`, `plan`, `license_id`); see [Licensing](licensing.md). It never returns the key.
 - `GET /api/ai`: Where AI requests go: `kind` (`none`, `this_computer`, `public`, or `custom` for a gateway or another Ollama server), `host` (name only) and a plain `message`. It never returns the key or the full address.
 - `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
+- `GET /api/audit/export?format=csv&since=2026-01-01&until=2026-01-31` and the audit list both require `audit:read` (auditor, approver or admin). Both dates are optional and inclusive in UTC. The default JSON response contains `entries`, `count` and `exported_at`. Both formats stream newest first and include only ID, time, action, incident ID, approver, principal and actor verification. Known credential patterns are masked. CSV prefixes formula-like cells with an apostrophe. The server records `audit_export` before sending data and returns 503 if it cannot record the request. The download excludes that event and later IDs. Concurrent pruning may remove rows during a download.
 - `GET /api/engine/status`: Engine heartbeat (last success, last error, consecutive failures, cycle counts, and `role`: `single`, or `leader`/`standby` when replicas share a PostgreSQL database) and the state of the Prometheus, Loki and LLM circuit breakers.
 - `GET /api/notifications/status`: Per-destination delivery counts, paused/active state, last success/failure times, the next scheduled quiet-window change (`pause_next_change`, with the earliest in `next_pause_change`), queue depth and worker state. It never returns endpoint URLs or credentials.
 - `GET /api/notifications/history`: The newest delivery outcomes (`?limit=20`, max 100; optional `destination=webhook|slack|pagerduty|opsgenie|teams|email`, `result=delivered|failed|dropped`, and `since`/`until` dates in `YYYY-MM-DD` form) for the Settings log. Payloads and endpoint details are not stored.

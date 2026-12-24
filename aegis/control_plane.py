@@ -8,13 +8,14 @@ import csv
 import io
 import json
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any
@@ -57,8 +58,11 @@ from aegis.models import (
     AlertmanagerWebhook,
     ApprovalRequest,
     ApprovalResponse,
+    ApproverRequest,
+    BatchApprovalRequest,
     ChaosRequest,
     ChaosResponse,
+    ExecuteRequest,
     ExecuteResponse,
     HealthResponse,
     InvestigateResponse,
@@ -73,6 +77,8 @@ from aegis.models import (
     Runbook,
     ServiceStatus,
     TelemetryStatus,
+    approved_revision,
+    recommendation_revision,
 )
 from aegis.notifications import DESTINATIONS, EVENT_RESOLVED, WebhookNotifier
 from aegis.oidc import (
@@ -91,6 +97,7 @@ from aegis.postmortem import render_postmortem
 from aegis.rbac import (
     MAX_TOKEN_LENGTH,
     ROLE_PERMISSIONS,
+    TOKEN_PREFIX,
     VERIFIED_SOURCES,
     Permission,
     Principal,
@@ -98,7 +105,13 @@ from aegis.rbac import (
     hash_token,
     new_token,
 )
-from aegis.remediation import RemediationError, RemediationExecutor, no_remediation_reason
+from aegis.redact import redact_text
+from aegis.remediation import (
+    RemediationError,
+    RemediationExecutor,
+    effective_recommendation,
+    no_remediation_reason,
+)
 from aegis.selfmetrics import ControlPlaneCollector
 from aegis.settings import Settings, pause_window_problems
 from aegis.setup import SetupCatalogRequest, build_catalog_toml, loki_check, prometheus_check
@@ -136,18 +149,24 @@ llm_breaker = CircuitBreaker("llm", LLM_BREAKER_FAILURES, LLM_BREAKER_COOLDOWN_S
 agent = AgentInvestigator(settings, store, telemetry, llm_breaker=llm_breaker)
 
 
-def _recover_after_failover() -> None:
-    """Finish what a crashed replica left behind, without touching what live replicas are doing.
-
-    A single process recovers everything at startup. With replicas sharing the database, a new
-    leader only takes runs and verifications that are older than any can last.
-    """
+def _older_than_any_run(extra_seconds: int = 0) -> str:
     grace = max(RECOVERY_GRACE_SECONDS, 10 * settings.remediation_timeout_seconds)
-    runs_before = (datetime.now(UTC) - timedelta(seconds=grace)).isoformat()
-    verifications_before = (
-        datetime.now(UTC) - timedelta(seconds=grace + settings.remediation_verify_seconds)
-    ).isoformat()
-    store.recover_interrupted_executions(stale_before=runs_before)
+    return (datetime.now(UTC) - timedelta(seconds=grace + extra_seconds)).isoformat()
+
+
+def _recover_stale_executions() -> None:
+    """Take over the fixes a crashed replica left behind, never one a live replica may be running.
+
+    The leader does this before every cycle: a replica that crashes without having led causes no
+    promotion, and right after a promotion the crashed run is still too recent to take over.
+    """
+    store.recover_interrupted_executions(stale_before=_older_than_any_run())
+
+
+def _recover_after_failover() -> None:
+    """Finish what the previous leader left behind. A single process does all of this at startup."""
+    verifications_before = _older_than_any_run(settings.remediation_verify_seconds)
+    store.withdraw_unverifiable_approvals()
     remediation.resume_verifications(stale_before=verifications_before)
 
 
@@ -164,6 +183,7 @@ engine = SupervisedEngine(
     # Replicas of one shared database elect a leader for the engine; one process needs no election.
     election=LeaderElection(store, settings.leader_lease_seconds) if store.shared else None,
     on_promoted=_recover_after_failover,
+    on_lead=_recover_stale_executions,
 )
 
 # One investigator for manual and automatic investigations, so they share the LLM breaker.
@@ -203,6 +223,13 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     The action it records has already happened, so a database error is logged loudly
     rather than turned into a failed response.
     """
+    try:
+        _write_audit(action, detail)
+    except DATABASE_ERRORS:
+        logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
+
+
+def _write_audit(action: str, detail: dict[str, Any]) -> int:
     client_ip, request_id = _audit_origin.get()
     principal = _audit_principal.get()
     if principal is not None and "principal" not in detail:
@@ -212,10 +239,8 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
         detail = {**detail, "sub": subject}
     if "approver" in detail and "actor_verified" not in detail:
         detail = {**detail, "actor_verified": _audit_source.get() in VERIFIED_SOURCES}
-    try:
-        store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
-    except DATABASE_ERRORS:
-        logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
+    return store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
+
 
 
 remediation = RemediationExecutor(
@@ -489,6 +514,7 @@ def _actor(http_request: Request, requested: str) -> tuple[str, bool]:
 
 
 # Reads expose incident history, logs and metrics, so they need at least the viewer role.
+INCIDENTS = [Depends(verify_api_key), Depends(require(Permission.INCIDENTS_READ))]
 READ = [Depends(verify_api_key), Depends(require(Permission.READ))]
 DESTINATION_PATTERN = "^(" + "|".join(DESTINATIONS) + ")$"
 AUDIT = [Depends(verify_api_key), Depends(require(Permission.AUDIT_READ))]
@@ -550,6 +576,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     notifier.start()
     if not store.shared:
         store.recover_interrupted_executions()
+        store.withdraw_unverifiable_approvals()
         remediation.resume_verifications()
     engine.start()
     try:
@@ -914,7 +941,7 @@ def _build_overview() -> OverviewResponse:
     total = sum(counts.values())
     durations = store.resolved_durations()
     return OverviewResponse(
-        incidents=recent,
+        incidents=_summaries(recent),
         open_incidents=sum(n for status, n in counts.items() if status not in CLOSED_STATUSES),
         mttr_seconds=round(mean(durations), 2) if durations else None,
         resolved_incidents=len(durations),
@@ -929,16 +956,16 @@ def _build_overview() -> OverviewResponse:
 
 CSV_CHUNK_BYTES = 64 * 1024
 
-@app.get("/api/incidents", dependencies=READ)
+@app.get("/api/incidents", dependencies=INCIDENTS)
 def list_incidents(page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200), status: str | None = Query(None, max_length=64), severity: str | None = Query(None, max_length=64), search: str | None = Query(None, max_length=200)) -> dict[str, Any]:
     """One page of incident summaries (no evidence history); GET /api/incidents/{id} has the rest."""
     incidents, total = store.query_incidents(
         status=status, severity=severity, search=search, offset=(page - 1) * limit, limit=limit
     )
-    return {"incidents": incidents, "pagination": {"page": page, "limit": limit, "total": total, "pages": (total + limit - 1) // limit}}
+    return {"incidents": _summaries(incidents), "pagination": {"page": page, "limit": limit, "total": total, "pages": (total + limit - 1) // limit}}
 
 
-@app.get("/api/incidents/export", dependencies=READ)
+@app.get("/api/incidents/export", dependencies=INCIDENTS)
 def export_incidents(
     export_format: str = Query("json", alias="format", pattern="^(json|csv)$"),
 ) -> Any:
@@ -948,38 +975,89 @@ def export_incidents(
     return StreamingResponse(_incidents_json(), media_type="application/json")
 
 
-@app.post("/api/incidents/batch/approve", dependencies=APPROVE)
-def batch_approve(request: ApprovalRequest, http_request: Request) -> dict[str, Any]:
+RECOMMENDATION_CHANGED = "The recommendation changed after it was reviewed; review it again before approving"
+
+
+def _approve_reviewed(
+    incident_id: str, revision: str, request: ApproverRequest, http_request: Request, message: str
+) -> str:
+    """Approve one incident at the recommendation revision a person reviewed; returns the approver.
+
+    Raises:
+        HTTPException: 404 unknown incident, 409 nothing to approve or the recommendation is no
+            longer the reviewed one, 400 the action is not permitted.
+    """
+    incident = store.get_incident(incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    if incident["status"] != "recommendation_pending":
+        raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
+    if reason := no_remediation_reason(incident, settings.catalog):
+        raise HTTPException(status_code=409, detail=reason)
+    recommendation = remediation.reviewable(incident["data"].get("recommendation"))
+    if recommendation_revision(recommendation) != revision:
+        raise HTTPException(status_code=409, detail=RECOMMENDATION_CHANGED)
+    try:
+        remediation.ensure_permitted(recommendation)
+        # One that cannot run as configured has no destination to approve.
+        effective_recommendation(recommendation, remediation.settings)
+    except RemediationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     approver, verified = _actor(http_request, request.approver)
-    pending = [i for i in store.active_incidents() if i["status"] == "recommendation_pending"]
-    approved = []
-    for inc in pending:
-        if no_remediation_reason(inc, settings.catalog):
-            continue
-        rec = inc["data"].get("recommendation") or {}
+    approval = {
+        "approver": approver,
+        "actor_verified": verified,
+        **_subject(http_request),
+        "approved_at": utc_now(),
+        "recommendation": recommendation,
+        "recommendation_revision": revision,
+    }
+    # Atomic: refused if another approval or an investigation got in since the read above, while
+    # evidence appended since then is kept.
+    if not store.merge_incident(
+        incident_id,
+        {"approval": approval, "recommendation": recommendation},
+        status="approved",
+        only_if_status={"recommendation_pending"},
+        only_if=lambda current: recommendation_revision(
+            remediation.reviewable(current["data"].get("recommendation"))
+        ) == revision,
+        event=("approval", f"{message} from {approver}", approval),
+    ):
+        latest = store.get_incident(incident_id)
+        pending = latest is not None and latest["status"] == "recommendation_pending"
+        raise HTTPException(
+            status_code=409,
+            detail=RECOMMENDATION_CHANGED if pending else "Incident has no pending recommendation",
+        )
+    _audit("approve", {
+        "incident_id": incident_id,
+        "approver": approver,
+        "actor_verified": verified,
+        **_subject(http_request),
+        "recommendation_revision": revision,
+    })
+    return approver
+
+
+@app.post("/api/incidents/batch/approve", dependencies=APPROVE)
+def batch_approve(request: BatchApprovalRequest, http_request: Request) -> dict[str, Any]:
+    """Approve the listed incidents, and only those; `skipped` says why an entry was not approved."""
+    approved: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for entry in request.incidents:
         try:
-            remediation.ensure_permitted(rec)
-        except RemediationError:
-            continue
-        approval = {
-            "approver": approver,
-            "actor_verified": verified,
-            **_subject(http_request),
-            "approved_at": utc_now(),
-            "recommendation": rec,
-        }
-        # Atomic: skips an incident that left recommendation_pending since the listing.
-        if not store.merge_incident(
-            inc["id"], {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
-        ):
-            continue
-        store.add_event(inc["id"], "approval", f"Batch approval from {approver}", approval)
-        approved.append(inc["id"])
+            _approve_reviewed(entry.id, entry.recommendation_revision, request, http_request, "Batch approval")
+        except HTTPException as exc:
+            skipped.append({"id": entry.id, "reason": exc.detail})
+        else:
+            approved.append(entry.id)
+    approver, _ = _actor(http_request, request.approver)
     _audit("batch_approve", {"approver": approver, "count": len(approved)})
-    return {"approved": approved, "count": len(approved)}
+    return {"approved": approved, "count": len(approved), "skipped": skipped}
 
 
-@app.get("/api/incidents/{incident_id}", dependencies=READ)
+@app.get("/api/incidents/{incident_id}", dependencies=INCIDENTS)
 def get_incident(
     incident_id: str,
     events_limit: int = Query(DEFAULT_EVENT_LIMIT, ge=1, le=1000),
@@ -989,7 +1067,7 @@ def get_incident(
     return _incident_with_events(incident_id, events_limit, events_before)
 
 
-@app.get("/api/incidents/{incident_id}/postmortem", dependencies=READ)
+@app.get("/api/incidents/{incident_id}/postmortem", dependencies=INCIDENTS)
 def postmortem(incident_id: str) -> Response:
     """Download a Markdown postmortem for a resolved or closed incident."""
     incident = store.get_incident(incident_id)
@@ -1035,33 +1113,9 @@ def investigate(incident_id: str) -> InvestigateResponse:
 def approve(
     incident_id: str, request: ApprovalRequest, http_request: Request
 ) -> ApprovalResponse:
-    incident = store.get_incident(incident_id)
-    if not incident:
-        raise HTTPException(status_code=404, detail="Incident not found")
-    if incident["status"] != "recommendation_pending":
-        raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
-    if reason := no_remediation_reason(incident, settings.catalog):
-        raise HTTPException(status_code=409, detail=reason)
-    recommendation = incident["data"].get("recommendation") or {}
-    try:
-        remediation.ensure_permitted(recommendation)
-    except RemediationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    approver, verified = _actor(http_request, request.approver)
-    approval = {
-        "approver": approver,
-        "actor_verified": verified,
-        **_subject(http_request),
-        "approved_at": utc_now(),
-        "recommendation": recommendation,
-    }
-    # Atomic: a concurrent approval, or evidence appended since the read above, is not overwritten.
-    if not store.merge_incident(
-        incident_id, {"approval": approval}, status="approved", only_if_status={"recommendation_pending"}
-    ):
-        raise HTTPException(status_code=409, detail="Incident has no pending recommendation")
-    store.add_event(incident_id, "approval", f"Human approval recorded from {approver}", approval)
-    _audit("approve", {"incident_id": incident_id, "approver": approver})
+    _approve_reviewed(
+        incident_id, request.recommendation_revision, request, http_request, "Human approval recorded"
+    )
     return ApprovalResponse(**_incident_with_events(incident_id))
 
 
@@ -1134,11 +1188,11 @@ def resolve_incident(
 
 @app.post("/api/incidents/{incident_id}/execute", response_model=ExecuteResponse, dependencies=EXECUTE)
 def execute(
-    incident_id: str, request: ApprovalRequest, http_request: Request
+    incident_id: str, request: ExecuteRequest, http_request: Request
 ) -> ExecuteResponse:
     try:
         approver, _ = _actor(http_request, request.approver)
-        result = remediation.execute(incident_id, approver)
+        result = remediation.execute(incident_id, approver, request.recommendation_revision)
     except RemediationError as exc:
         # 409 refused, 429 over the limit, 502 the service did not accept the action.
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
@@ -1161,6 +1215,63 @@ def audit_log(
         limit=limit, offset=offset, action=action, incident_id=incident_id, approver=approver
     )
     return {"entries": entries, "total": total, "limit": limit, "offset": offset}
+
+
+@app.get("/api/audit/export", dependencies=[Depends(_bind_audit_origin), *AUDIT])
+def export_audit(
+    export_format: str = Query("json", alias="format", pattern="^(json|csv)$"),
+    since: date | None = None,
+    until: date | None = None,
+) -> StreamingResponse:
+    """Download audit metadata for inclusive UTC dates, newest first."""
+    if since and until and since > until:
+        raise HTTPException(status_code=422, detail="since must not be later than until")
+    start = since.isoformat() if since else None
+    end = until.isoformat() if until else None
+    try:
+        before = _write_audit("audit_export", {"format": export_format, "since": start, "until": end})
+    except DATABASE_ERRORS as exc:
+        raise HTTPException(status_code=503, detail="Could not record audit export") from exc
+    return StreamingResponse(
+        _audit_download(store.iter_audit(before, start, end), export_format),
+        media_type="text/csv" if export_format == "csv" else "application/json",
+        headers={"Content-Disposition": f'attachment; filename="aegis-audit.{export_format}"', "Cache-Control": "no-store"},
+    )
+
+
+def _audit_cell(value: str | int | None, csv_mode: bool) -> str | int | None:
+    if not isinstance(value, str):
+        return value
+    value = redact_text(re.sub(rf"{TOKEN_PREFIX}[A-Za-z0-9_-]{{43}}", "[redacted:token]", value))
+    if csv_mode and re.match(r"^[\s\ufeff]*[=+@\-\t\r\n]", value):
+        return "'" + value
+    return value
+
+
+def _audit_download(rows: Iterator[dict[str, str | int | None]], fmt: str) -> Iterator[str]:
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer, fieldnames=("id", "at", "action", "incident_id", "approver", "principal", "actor_verified")
+    )
+    if fmt == "csv":
+        writer.writeheader()
+    else:
+        buffer.write('{"entries": [')
+    count = 0
+    for row in rows:
+        entry = {key: _audit_cell(value, fmt == "csv") for key, value in row.items()}
+        if fmt == "csv":
+            writer.writerow(entry)
+        else:
+            buffer.write(("," if count else "") + json.dumps(entry))
+        count += 1
+        if buffer.tell() >= CSV_CHUNK_BYTES:
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate()
+    if fmt == "json":
+        buffer.write(f'], "exported_at": {json.dumps(utc_now())}, "count": {count}}}')
+    yield buffer.getvalue()
 
 
 # ─── Identity ─────────────────────────────────────────────────────────────────
@@ -1564,14 +1675,30 @@ def _incidents_json() -> Iterator[str]:
     yield f'], "exported_at": {json.dumps(utc_now())}, "count": {count}}}'
 
 
+def _reviewable(incident: dict[str, Any]) -> dict[str, Any]:
+    """The incident with its recommendation as it would run now, and the revision to approve."""
+    recommendation = remediation.reviewable(incident["data"].get("recommendation"))
+    data = incident["data"]
+    if recommendation:
+        data = {**data, "recommendation": recommendation}
+    return {**incident, "data": data, "recommendation_revision": recommendation_revision(recommendation)}
+
+
+def _summaries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Incident summaries, with what to review on those that wait for an approval."""
+    return [_reviewable(row) if "recommendation" in row["data"] else row for row in rows]
+
+
 def _incident_with_events(
     incident_id: str, events_limit: int = DEFAULT_EVENT_LIMIT, events_before: int | None = None
 ) -> dict[str, Any]:
     incident = store.get_incident(incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
+    incident = _reviewable(incident)
     return {
         **incident,
+        "approved_revision": approved_revision(incident["data"].get("approval")),
         "events": store.events(incident_id, events_limit, events_before),
         "events_total": store.count_events(incident_id),
         "similar_incidents": store.similar_incidents(

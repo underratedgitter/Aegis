@@ -3,11 +3,13 @@
 from pathlib import Path
 
 import pytest
+from approvals import reviewed
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app
+from aegis.models import recommendation_revision
 from aegis.settings import Settings
 
 # (method, path) pairs that must require a key once one is configured.
@@ -171,7 +173,15 @@ class TestBatchApproveRouting:
 
         response = client.post(
             "/api/incidents/batch/approve",
-            json={"approver": "tester"},
+            json={
+                "approver": "tester",
+                "incidents": [
+                    {
+                        "id": incident["id"],
+                        "recommendation_revision": recommendation_revision(reviewed(recommendation)),
+                    }
+                ],
+            },
             headers={"Authorization": f"Bearer {with_api_key}"},
         )
 

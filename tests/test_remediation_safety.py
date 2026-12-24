@@ -4,6 +4,7 @@ import threading
 
 import httpx
 import pytest
+from approvals import approval_of, reserve, run
 
 from aegis.remediation import (
     RemediationActionError,
@@ -66,13 +67,14 @@ def build(tmp_path, *, telemetry=None, audit=None, **overrides):
     return executor, store
 
 
-def approve(store, incident_id="inc-1", recommendation=CLEAR_DEPENDENCY, root="dependency:inventory",
+def approve(executor, incident_id="inc-1", recommendation=CLEAR_DEPENDENCY, root="dependency:inventory",
             approved_at="2026-01-01T00:00:00+00:00", evidence=None):
+    store = executor.store
     store.upsert_incident(incident_id, "t", "high", root, evidence or {"n": 0})
-    approval = {"approver": "op", "approved_at": approved_at, "recommendation": recommendation}
+    approval = approval_of(recommendation, executor.settings, approved_at=approved_at)
     store.merge_incident(
         incident_id,
-        {"recommendation": recommendation, "approval": approval},
+        {"recommendation": approval["recommendation"], "approval": approval},
         status="approved",
     )
 
@@ -93,10 +95,10 @@ def posts(executor, monkeypatch, responder=None):
 
 def test_the_execution_is_recorded_under_an_idempotency_key(tmp_path, monkeypatch):
     executor, store = build(tmp_path)
-    approve(store)
+    approve(executor)
     posts(executor, monkeypatch)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     row = store.get_execution(result["idempotency_key"])
     assert row["state"] == "succeeded"
@@ -108,11 +110,11 @@ def test_the_execution_is_recorded_under_an_idempotency_key(tmp_path, monkeypatc
 
 def test_pressing_execute_again_replays_the_result_without_calling_the_service(tmp_path, monkeypatch):
     executor, store = build(tmp_path)
-    approve(store)
+    approve(executor)
     calls = posts(executor, monkeypatch)
 
-    first = executor.execute("inc-1", "op")
-    second = executor.execute("inc-1", "op")
+    first = run(executor)
+    second = run(executor)
 
     assert len(calls) == 1
     assert second["status"] == "already_executed"
@@ -123,13 +125,13 @@ def test_pressing_execute_again_replays_the_result_without_calling_the_service(t
 
 def test_a_new_approval_is_a_new_execution(tmp_path, monkeypatch):
     executor, store = build(tmp_path, remediation_max_per_window=10)
-    approve(store)
+    approve(executor)
     calls = posts(executor, monkeypatch)
-    first = executor.execute("inc-1", "op")
+    first = run(executor)
 
     store.merge_incident("inc-1", {}, status="recommendation_pending")
-    approve(store, approved_at="2026-01-01T00:05:00+00:00")
-    second = executor.execute("inc-1", "op")
+    approve(executor, approved_at="2026-01-01T00:05:00+00:00")
+    second = run(executor)
 
     assert second["status"] == "executed"
     assert second["idempotency_key"] != first["idempotency_key"]
@@ -138,26 +140,25 @@ def test_a_new_approval_is_a_new_execution(tmp_path, monkeypatch):
 
 def test_a_stale_approval_is_not_replayed_for_a_new_recommendation(tmp_path, monkeypatch):
     executor, store = build(tmp_path)
-    approve(store)
+    approve(executor)
     posts(executor, monkeypatch)
-    executor.execute("inc-1", "op")
+    run(executor)
     store.merge_incident("inc-1", {}, status="recommendation_pending")
 
     with pytest.raises(RemediationError, match="requires an approved"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
 
 def test_an_interrupted_execution_is_not_repeated_blindly(tmp_path, monkeypatch):
     executor, store = build(tmp_path)  # no telemetry: it cannot tell whether the action applied
-    approve(store)
+    approve(executor)
     key = executor.idempotency_key("inc-1", store.get_incident("inc-1")["data"]["approval"])
-    store.transition_status("inc-1", "approved", "executing")
-    store.claim_execution(key, "inc-1", "clear_fault", "inventory", {}, "op", max_per_window=5, window_seconds=300)
+    reserve(store, key, approval=store.get_incident("inc-1")["data"]["approval"])
     store.recover_interrupted_executions()
     calls = posts(executor, monkeypatch)
 
     with pytest.raises(RemediationError, match="may have been applied"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert calls == []
     assert store.get_incident("inc-1")["status"] == "approved"
@@ -165,14 +166,13 @@ def test_an_interrupted_execution_is_not_repeated_blindly(tmp_path, monkeypatch)
 
 def test_after_an_interruption_a_cleared_signal_means_it_applied_and_it_is_not_repeated(tmp_path, monkeypatch):
     executor, store = build(tmp_path, telemetry=FakeTelemetry(0.0))
-    approve(store, root="service:checkout:cpu", evidence={"rule": "checkout_cpu_burn"})
+    approve(executor, root="service:checkout:cpu", evidence={"rule": "checkout_cpu_burn"})
     key = executor.idempotency_key("inc-1", store.get_incident("inc-1")["data"]["approval"])
-    store.transition_status("inc-1", "approved", "executing")
-    store.claim_execution(key, "inc-1", "clear_fault", "inventory", {}, "op", max_per_window=5, window_seconds=300)
+    reserve(store, key, approval=store.get_incident("inc-1")["data"]["approval"])
     store.recover_interrupted_executions()
     calls = posts(executor, monkeypatch)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert calls == []
     assert result["status"] == "already_executed"
@@ -182,14 +182,13 @@ def test_after_an_interruption_a_cleared_signal_means_it_applied_and_it_is_not_r
 
 def test_after_an_interruption_a_firing_signal_allows_one_new_attempt(tmp_path, monkeypatch):
     executor, store = build(tmp_path, telemetry=FakeTelemetry(1.0))
-    approve(store, root="service:checkout:cpu", evidence={"rule": "checkout_cpu_burn"})
+    approve(executor, root="service:checkout:cpu", evidence={"rule": "checkout_cpu_burn"})
     key = executor.idempotency_key("inc-1", store.get_incident("inc-1")["data"]["approval"])
-    store.transition_status("inc-1", "approved", "executing")
-    store.claim_execution(key, "inc-1", "clear_fault", "inventory", {}, "op", max_per_window=5, window_seconds=300)
+    reserve(store, key, approval=store.get_incident("inc-1")["data"]["approval"])
     store.recover_interrupted_executions()
     calls = posts(executor, monkeypatch)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert len(calls) == 1
     assert result["status"] == "executed"
@@ -208,7 +207,7 @@ def test_the_admin_timeout_comes_from_settings(tmp_path):
 
 def test_transient_failures_are_retried_with_exponential_backoff(tmp_path, monkeypatch):
     executor, store = build(tmp_path, remediation_max_attempts=4, remediation_backoff_ms=100)
-    approve(store)
+    approve(executor)
     waits = []
     monkeypatch.setattr(executor._stop, "wait", lambda seconds: waits.append(seconds) or False)
 
@@ -223,7 +222,7 @@ def test_transient_failures_are_retried_with_exponential_backoff(tmp_path, monke
 
     calls = posts(executor, monkeypatch, responder)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert len(calls) == 4
     assert waits == [0.1, 0.2, 0.4]
@@ -233,7 +232,7 @@ def test_transient_failures_are_retried_with_exponential_backoff(tmp_path, monke
 
 def test_a_rejection_is_not_retried(tmp_path, monkeypatch):
     executor, store = build(tmp_path)
-    approve(store)
+    approve(executor)
 
     def responder(call):
         raise status_error(403)
@@ -241,7 +240,7 @@ def test_a_rejection_is_not_retried(tmp_path, monkeypatch):
     calls = posts(executor, monkeypatch, responder)
 
     with pytest.raises(RemediationActionError, match="rejected, not applied"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert len(calls) == 1
     assert [e["state"] for e in store.executions("inc-1")] == ["failed"]
@@ -250,7 +249,7 @@ def test_a_rejection_is_not_retried(tmp_path, monkeypatch):
 
 def test_exhausted_retries_report_the_action_as_failed_with_every_attempt(tmp_path, monkeypatch):
     executor, store = build(tmp_path, remediation_max_attempts=3)
-    approve(store)
+    approve(executor)
 
     def responder(call):
         raise httpx.ConnectError("refused")
@@ -258,7 +257,7 @@ def test_exhausted_retries_report_the_action_as_failed_with_every_attempt(tmp_pa
     calls = posts(executor, monkeypatch, responder)
 
     with pytest.raises(RemediationActionError) as caught:
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert len(calls) == 3
     assert caught.value.status_code == 502
@@ -271,7 +270,7 @@ def test_exhausted_retries_report_the_action_as_failed_with_every_attempt(tmp_pa
 
 def test_a_timeout_that_may_have_applied_leaves_the_execution_unknown(tmp_path, monkeypatch):
     executor, store = build(tmp_path, remediation_max_attempts=1)
-    approve(store)
+    approve(executor)
 
     def responder(call):
         raise httpx.ReadTimeout("slow")
@@ -279,7 +278,7 @@ def test_a_timeout_that_may_have_applied_leaves_the_execution_unknown(tmp_path, 
     posts(executor, monkeypatch, responder)
 
     with pytest.raises(RemediationActionError, match="may have been applied"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert store.executions("inc-1")[0]["state"] == "unknown"
     assert store.get_incident("inc-1")["status"] == "approved"
@@ -287,7 +286,7 @@ def test_a_timeout_that_may_have_applied_leaves_the_execution_unknown(tmp_path, 
 
 def test_an_unexpected_error_releases_the_incident_and_the_target(tmp_path, monkeypatch):
     executor, store = build(tmp_path)
-    approve(store)
+    approve(executor)
 
     def responder(call):
         raise RuntimeError("boom")
@@ -295,7 +294,7 @@ def test_an_unexpected_error_releases_the_incident_and_the_target(tmp_path, monk
     posts(executor, monkeypatch, responder)
 
     with pytest.raises(RuntimeError):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert store.get_incident("inc-1")["status"] == "approved"
     assert [e["state"] for e in store.executions("inc-1")] == ["unknown"]
@@ -306,11 +305,11 @@ def test_an_unexpected_error_releases_the_incident_and_the_target(tmp_path, monk
 
 def test_actions_outside_the_configured_allowlist_are_refused_before_any_call(tmp_path, monkeypatch):
     executor, store = build(tmp_path, remediation_allowed_actions_raw="checkout:clear_fault")
-    approve(store)
+    approve(executor)
     calls = posts(executor, monkeypatch)
 
     with pytest.raises(RemediationError, match="not permitted"):
-        executor.execute("inc-1", "op")
+        run(executor)
     with pytest.raises(RemediationError, match="not permitted"):
         executor.ensure_permitted(CLEAR_DEPENDENCY)
 
@@ -342,25 +341,25 @@ def test_scale_parameters_in_bounds_are_accepted(replicas):
 
 
 def test_the_scale_payload_sent_is_the_validated_integer(tmp_path, monkeypatch):
-    executor, store = build(tmp_path)
+    executor, _ = build(tmp_path)
     recommendation = {"action": "scale_simulation", "target": "checkout", "parameters": {"replicas": "3"}}
-    approve(store, recommendation=recommendation, root="service:checkout")
+    approve(executor, recommendation=recommendation, root="service:checkout")
     calls = posts(executor, monkeypatch)
 
-    executor.execute("inc-1", "op")
+    run(executor)
 
     assert calls == [("http://checkout/admin/scale", {"replicas": 3})]
 
 
 def test_executions_beyond_the_per_target_limit_are_refused_with_a_retry_hint(tmp_path, monkeypatch):
     executor, store = build(tmp_path, remediation_max_per_window=1)
-    approve(store, "inc-1")
-    approve(store, "inc-2", root="dependency:inventory:2")
+    approve(executor, "inc-1")
+    approve(executor, "inc-2", root="dependency:inventory:2")
     calls = posts(executor, monkeypatch)
-    executor.execute("inc-1", "op")
+    run(executor)
 
     with pytest.raises(RemediationRateLimitError) as caught:
-        executor.execute("inc-2", "op")
+        run(executor, "inc-2")
 
     assert len(calls) == 1
     assert caught.value.status_code == 429
@@ -370,8 +369,8 @@ def test_executions_beyond_the_per_target_limit_are_refused_with_a_retry_hint(tm
 
 def test_a_second_execution_on_a_busy_target_is_refused(tmp_path, monkeypatch):
     executor, store = build(tmp_path)
-    approve(store, "inc-1")
-    approve(store, "inc-2", root="dependency:inventory:2")
+    approve(executor, "inc-1")
+    approve(executor, "inc-2", root="dependency:inventory:2")
     in_flight, release = threading.Event(), threading.Event()
     calls = []
 
@@ -382,13 +381,13 @@ def test_a_second_execution_on_a_busy_target_is_refused(tmp_path, monkeypatch):
         return Ok()
 
     monkeypatch.setattr(executor._client, "post", slow_post)
-    first = threading.Thread(target=lambda: executor.execute("inc-1", "op"))
+    first = threading.Thread(target=lambda: run(executor))
     first.start()
     assert in_flight.wait(timeout=5)
 
     try:
         with pytest.raises(RemediationError, match="already running on inventory"):
-            executor.execute("inc-2", "op")
+            run(executor, "inc-2")
     finally:
         release.set()
         first.join(timeout=5)
@@ -399,10 +398,10 @@ def test_a_second_execution_on_a_busy_target_is_refused(tmp_path, monkeypatch):
 
 def test_dry_run_validates_and_reports_but_changes_nothing(tmp_path, monkeypatch):
     executor, store = build(tmp_path, remediation_dry_run=True)
-    approve(store)
+    approve(executor)
     calls = posts(executor, monkeypatch)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert calls == []
     assert result["status"] == "dry_run"
@@ -416,11 +415,11 @@ def test_dry_run_validates_and_reports_but_changes_nothing(tmp_path, monkeypatch
 
 
 def test_dry_run_still_refuses_what_a_real_run_would_refuse(tmp_path):
-    executor, store = build(tmp_path, remediation_dry_run=True, remediation_allowed_actions_raw="checkout:clear_fault")
-    approve(store)
+    executor, _ = build(tmp_path, remediation_dry_run=True, remediation_allowed_actions_raw="checkout:clear_fault")
+    approve(executor)
 
     with pytest.raises(RemediationError, match="not permitted"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
 
 # ─── Audit trail ──────────────────────────────────────────────────────────────
@@ -428,14 +427,14 @@ def test_dry_run_still_refuses_what_a_real_run_would_refuse(tmp_path):
 
 def test_every_outcome_is_audited_with_enough_detail_to_reconstruct_it(tmp_path, monkeypatch):
     entries = []
-    executor, store = build(tmp_path, audit=lambda action, detail: entries.append((action, detail)))
-    approve(store)
+    executor, _ = build(tmp_path, audit=lambda action, detail: entries.append((action, detail)))
+    approve(executor)
     calls = posts(executor, monkeypatch)
 
-    first = executor.execute("inc-1", "op")
-    executor.execute("inc-1", "op")
+    first = run(executor)
+    run(executor)
     with pytest.raises(RemediationError):
-        executor.execute("missing", "op")
+        run(executor, "missing")
 
     assert len(calls) == 1
     actions = [action for action, _ in entries]
@@ -454,10 +453,10 @@ def test_every_outcome_is_audited_with_enough_detail_to_reconstruct_it(tmp_path,
 
 def test_a_failed_action_is_audited_with_its_attempts_and_outcome(tmp_path, monkeypatch):
     entries = []
-    executor, store = build(
+    executor, _ = build(
         tmp_path, audit=lambda action, detail: entries.append((action, detail)), remediation_max_attempts=2
     )
-    approve(store)
+    approve(executor)
 
     def responder(call):
         raise httpx.ConnectError("refused")
@@ -465,7 +464,7 @@ def test_a_failed_action_is_audited_with_its_attempts_and_outcome(tmp_path, monk
     posts(executor, monkeypatch, responder)
 
     with pytest.raises(RemediationActionError):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     action, detail = entries[0]
     assert action == "execute_failed"
@@ -477,11 +476,11 @@ def test_a_failed_action_is_audited_with_its_attempts_and_outcome(tmp_path, monk
 
 def test_dry_run_is_audited(tmp_path, monkeypatch):
     entries = []
-    executor, store = build(
+    executor, _ = build(
         tmp_path, audit=lambda action, detail: entries.append((action, detail)), remediation_dry_run=True
     )
-    approve(store)
+    approve(executor)
 
-    executor.execute("inc-1", "op")
+    run(executor)
 
     assert [action for action, _ in entries] == ["execute_dry_run"]

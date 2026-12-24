@@ -21,7 +21,7 @@ What you get:
 | `AEGIS_OIDC_SCOPES` | `openid profile email` | Scopes requested. Add the one your IdP needs to release groups, if any |
 | `AEGIS_OIDC_GROUPS_CLAIM` | `groups` | ID token claim holding the user's groups (a list, or a single string) |
 | `AEGIS_OIDC_NAME_CLAIM` | `preferred_username` | Claim shown as the user's name in audit entries; falls back to `sub` |
-| `AEGIS_OIDC_ROLE_MAPPING` | empty | `group=role,group=role` with roles `viewer`, `responder`, `approver`, `admin`. Empty maps nobody, so nobody can sign in unless a default role is set |
+| `AEGIS_OIDC_ROLE_MAPPING` | empty | `group=role,group=role` with roles `auditor`, `viewer`, `responder`, `approver`, `admin`. Empty maps nobody, so nobody can sign in unless a default role is set |
 | `AEGIS_OIDC_DEFAULT_ROLE` | empty (deny) | Role for a user in no mapped group. Leave it empty so only mapped groups get in; set it (for example `viewer`) only when every account your IdP lets through should have that access |
 | `AEGIS_OIDC_SESSION_TTL_SECONDS` | `28800` | Session lifetime (8 hours); sign in again afterwards |
 | `AEGIS_OIDC_ALLOW_CROSS_HOST_ENDPOINTS` | `false` | By default the `token_endpoint` (which receives the client secret) and `jwks_uri` from discovery must use the issuer's scheme (https) and sit on the issuer's host or a subdomain of it, so a tampered discovery document cannot point Aegis at another server. Set `true` for an IdP that serves them from other hosts, such as Google |
@@ -58,7 +58,7 @@ Other providers work the same way: use their issuer URL (the one in their discov
 
 ## Roles and names
 
-Roles come from the groups in the ID token **at sign-in**; a change at the IdP applies after the user signs in again. A group name must match exactly; a user matching none is refused unless a default role is set. When a user is in several mapped groups the most privileged role wins. Mapping a group to `admin` lets its members manage principals and settings, so keep that group small.
+Roles come from the groups in the ID token **at sign-in**; a change at the IdP applies after the user signs in again. A group name must match exactly; a user matching none is refused unless a default role is set. If any matched group maps to `auditor`, the session is read-only even if another group maps to `admin`. Otherwise the most privileged mapped role wins. A default role applies only when no group matches. Mapping a group to `admin` lets its members manage principals and settings, so keep that group small.
 
 The name in the audit log is `oidc:<name claim>` when the claim is already made of letters, digits and `. _ @ + -` and fits in 80 characters. Otherwise (a character replaced or trimmed, the name cut short, or the `sub` used because the claim is missing) it ends in `~` and eight hex digits of a hash of the `sub`, so two accounts cannot end up with the same cleaned name. Use a claim that your IdP keeps unique and users cannot edit: two accounts with the same clean claim still share a name. Every sign-in is audited (`oidc_login`) with the immutable `sub`, and so are the audit entries and approval, batch approval and resolution records made through a session, so a name can always be traced back to one account. Failed sign-ins are audited as `oidc_login_failed` with a reason that never contains a token. `/auth/callback` is reachable by anyone, so each client address may write at most `AEGIS_AUTH_FAIL_MAX` such entries per `AEGIS_AUTH_FAIL_WINDOW` seconds; further failures from it are only written to the application log.
 

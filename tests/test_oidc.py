@@ -20,11 +20,13 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import jwt
 import pytest
+from approvals import reviewed
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app, store
+from aegis.models import recommendation_revision
 from aegis.oidc import (
     DISCOVERY_RETRY_SECONDS,
     MAX_PENDING_PER_ADDRESS,
@@ -50,6 +52,7 @@ RECOMMENDATION = {
     "target": "checkout",
     "parameters": {"fault": "latency"},
 }
+REVISION = recommendation_revision(reviewed(RECOMMENDATION))
 
 
 class FakeIdp:
@@ -805,7 +808,7 @@ class TestSessionAuthentication:
 
         response = client.post(
             "/api/incidents/inc-sso-approve/approve",
-            json={"approver": "someone-else"},
+            json={"approver": "someone-else", "recommendation_revision": REVISION},
             headers=_csrf(client),
         )
 
@@ -832,7 +835,14 @@ class TestSessionAuthentication:
             headers=_csrf(client),
         )
         _pending("inc-sso-sub-batch")
-        batch = client.post("/api/incidents/batch/approve", json={"approver": "someone"}, headers=_csrf(client))
+        batch = client.post(
+            "/api/incidents/batch/approve",
+            json={
+                "approver": "someone",
+                "incidents": [{"id": "inc-sso-sub-batch", "recommendation_revision": REVISION}],
+            },
+            headers=_csrf(client),
+        )
 
         assert resolved.status_code == 200, resolved.text
         assert resolved.json()["data"]["resolution"]["sub"] == "user-1"
@@ -848,7 +858,7 @@ class TestSessionAuthentication:
 
         response = client.post(
             "/api/incidents/inc-sso-responder/approve",
-            json={"approver": "alice"},
+            json={"approver": "alice", "recommendation_revision": REVISION},
             headers=_csrf(client),
         )
 
@@ -858,7 +868,7 @@ class TestSessionAuthentication:
         _sign_in(client, idp, groups=["sre"])
         _pending("inc-sso-csrf")
 
-        response = client.post("/api/incidents/inc-sso-csrf/approve", json={"approver": "alice"})
+        response = client.post("/api/incidents/inc-sso-csrf/approve", json={"approver": "alice", "recommendation_revision": REVISION})
 
         assert response.status_code == 403
         assert store.get_incident("inc-sso-csrf")["status"] == "recommendation_pending"
@@ -869,7 +879,7 @@ class TestSessionAuthentication:
 
         response = client.post(
             "/api/incidents/inc-sso-csrf-wrong/approve",
-            json={"approver": "alice"},
+            json={"approver": "alice", "recommendation_revision": REVISION},
             headers={"X-CSRF-Token": "guess"},
         )
 
@@ -883,7 +893,7 @@ class TestSessionAuthentication:
         _pending("inc-sso-csrf-other")
 
         response = client.post(
-            "/api/incidents/inc-sso-csrf-other/approve", json={"approver": "alice"}, headers=stolen
+            "/api/incidents/inc-sso-csrf-other/approve", json={"approver": "alice", "recommendation_revision": REVISION}, headers=stolen
         )
 
         assert response.status_code == 403
@@ -892,7 +902,7 @@ class TestSessionAuthentication:
         _pending("inc-sso-bearer")
 
         response = client.post(
-            "/api/incidents/inc-sso-bearer/approve", json={"approver": "ada"}, headers=ADMIN
+            "/api/incidents/inc-sso-bearer/approve", json={"approver": "ada", "recommendation_revision": REVISION}, headers=ADMIN
         )
 
         assert response.status_code == 200
@@ -1050,3 +1060,15 @@ class TestOffByDefault:
         paths = plain.get("/openapi.json").json()["paths"]
 
         assert not [path for path in paths if path.startswith("/auth")]
+
+
+def test_auditor_group_stays_read_only_even_with_other_groups(client, idp, monkeypatch):
+    settings = _settings(oidc_role_mapping_raw=MAPPING + ",reviewers=auditor")
+    monkeypatch.setattr(
+        control_plane, "oidc_client",
+        OidcClient(settings, http=httpx.Client(transport=httpx.MockTransport(idp.handler))),
+    )
+    _sign_in(client, idp, groups=["aegis-admins", "reviewers"])
+    assert client.get("/api/me").json()["role"] == "auditor"
+    assert client.get("/api/audit/export").status_code == 200
+    assert client.post("/api/engine/run-once", headers=_csrf(client)).status_code == 403

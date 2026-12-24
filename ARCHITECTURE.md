@@ -91,7 +91,7 @@ flowchart TB
 | `POST` | `/api/incidents/{incident_id}/approve` | Approve remediation | Yes |
 | `POST` | `/api/incidents/{incident_id}/execute` | Execute approved fix | Yes |
 | `POST` | `/api/incidents/{incident_id}/resolve` | Close an incident manually with a note | Yes |
-| `POST` | `/api/incidents/batch/approve` | Batch approve all | Yes |
+| `POST` | `/api/incidents/batch/approve` | Approve the listed incidents | Yes |
 | `POST` | `/api/chaos` | Inject chaos fault | Yes (503 while no key is set) |
 | `GET` | `/api/catalog` | Services, SLO and mode (demo or catalog) the control room adapts to | Yes |
 | `GET` | `/api/license` | Trial or license state of this installation (never the key; nothing is enforced from it) | Yes |
@@ -102,6 +102,7 @@ flowchart TB
 | `GET` | `/api/logs` | Recent logs | Yes |
 | `GET` | `/api/runbooks` | List runbooks | Yes |
 | `GET` | `/api/audit` | Audit log | Yes |
+| `GET` | `/api/audit/export` | Stream audit metadata as JSON or CSV for an inclusive UTC date range | Yes |
 | `GET` | `/api/me` | The caller's principal, role and permissions | Yes |
 | `GET` | `/api/principals` | Named principals and roles (never tokens) | Yes |
 | `POST` | `/api/principals` | Create a principal; returns its token once | Yes |
@@ -115,7 +116,7 @@ flowchart TB
 | `POST` | `/auth/logout` | End the session (needs the session's CSRF token) | No |
 | `POST` | `/api/v1/alertmanager` | Alertmanager webhook receiver: firing alerts open or refresh incidents, resolved ones close them | Yes |
 
-"Yes" means a bearer token is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The token is either the shared `AEGIS_API_KEY`, which authenticates as an admin, or a named principal's token, which grants only its role (`viewer`, `responder`, `approver` or `admin`). With `AEGIS_OIDC_ISSUER` set, a single sign-on session cookie is accepted in place of a token (writes also need its `X-CSRF-Token`), and the `/auth/*` routes are open because they perform the sign-in itself; see [docs/sso.md](docs/sso.md). The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health; `AEGIS_METRICS_TOKEN` can require its own bearer token) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
+"Yes" means a bearer token is required whenever `AEGIS_API_KEY` is set: every `/api` route, reads included, because incidents, logs and metrics are customer data. The token is either the shared `AEGIS_API_KEY`, which authenticates as an admin, or a named principal's token, which grants only its role (`auditor`, `viewer`, `responder`, `approver` or `admin`). With `AEGIS_OIDC_ISSUER` set, a single sign-on session cookie is accepted in place of a token (writes also need its `X-CSRF-Token`), and the `/auth/*` routes are open because they perform the sign-in itself; see [docs/sso.md](docs/sso.md). The UI shell, `/healthz`, `/readyz`, `/metrics` (the control plane's own health; `AEGIS_METRICS_TOKEN` can require its own bearer token) and the OpenAPI docs stay open. With no key the demo runs open (and logs a security warning), except fault injection, which stays disabled. Every request must also carry an allowed `Host` header (`AEGIS_ALLOWED_HOSTS`).
 
 ## 🔄 Incident Lifecycle
 
@@ -124,7 +125,8 @@ stateDiagram-v2
     [*] --> Open: Alert fires
     Open --> Investigating: Engine creates incident
     Investigating --> RecommendationPending: Agent completes investigation
-    RecommendationPending --> Approved: Operator approves
+    RecommendationPending --> Approved: Operator approves the reviewed revision
+    Approved --> RecommendationPending: Different fix proposed, or destination changed
     Approved --> Open: Remediation executed
     Open --> Resolved: 2+ healthy cycles
     Resolved --> [*]
@@ -151,7 +153,7 @@ stateDiagram-v2
 | **Path Traversal** | `Path(slug).name` in `_read_runbook()` |
 | **Timing Attacks** | `hmac.compare_digest()` for API key comparison |
 | **Auth on state changes** | `AEGIS_API_KEY` guards every mutating control-plane route; demo `/admin/*` routes require the separate `AEGIS_SERVICE_KEY` (never the admin key) and fail closed when it is unset |
-| **Role separation** | Principal tokens are checked against a deny-by-default permission matrix: viewers cannot respond, responders cannot approve or execute, and principals, chaos and notification settings are admin-only |
+| **Role separation** | Principal tokens are checked against a deny-by-default permission matrix. Auditors can only read and export incidents and the audit log, viewers cannot respond, responders cannot approve or execute, and principals, chaos and notification settings are admin-only |
 | **Bounded memory** | Audit buffer and rate-limit buckets are capped and evicted |
 | **Input Validation** | Pydantic models with regex patterns for fault types |
 | **Remediation Safety** | Allowlist-based actions, no shell/Docker access |
@@ -183,7 +185,7 @@ stateDiagram-v2
 1. **Keep the API key set** — `make start` generates `AEGIS_API_KEY` in `.env`; set it explicitly for direct `docker compose` runs. Enter the key in the control room's Settings view (kept in the tab's session storage and sent as a bearer token), or send the header from scripts
 2. **Restrict CORS** — Leave `AEGIS_CORS_ORIGINS` empty, or list only the origins you trust
 3. **Set the allowed hosts** — Add the name you reach Aegis by to `AEGIS_ALLOWED_HOSTS`
-4. **Persist audit log** — Store in SQLite for compliance
+4. **Protect the audit log** — Restrict access to the SQLite or PostgreSQL database and exported files
 5. **Use HTTPS** — Deploy behind a TLS-terminating proxy
 
 ## 📊 Data Flow
@@ -214,11 +216,11 @@ Status: recommendation_pending
         ↓
 Operator clicks "Approve" in dashboard
         ↓
-POST /api/incidents/{id}/approve
+POST /api/incidents/{id}/approve (with the reviewed recommendation_revision)
         ↓
 Operator clicks "Execute fix"
         ↓
-POST /api/incidents/{id}/execute
+POST /api/incidents/{id}/execute (with the approved recommendation_revision)
         ↓
 Remediation Executor → POST /admin/faults/clear
         ↓

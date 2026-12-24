@@ -186,11 +186,16 @@ class TestChaosRequest:
 
 class TestApprovalRequest:
     def test_default_approver(self):
-        req = ApprovalRequest()
+        req = ApprovalRequest(recommendation_revision="rev")
         assert req.approver == "human-operator"
 
+    @pytest.mark.parametrize("revision", [{}, {"recommendation_revision": None}, {"recommendation_revision": ""}])
+    def test_the_reviewed_revision_is_required(self, revision):
+        with pytest.raises(ValidationError, match="recommendation_revision"):
+            ApprovalRequest(approver="admin", **revision)
+
     def test_custom_approver(self):
-        req = ApprovalRequest(approver="admin")
+        req = ApprovalRequest(recommendation_revision="rev", approver="admin")
         assert req.approver == "admin"
 
     @pytest.mark.parametrize(
@@ -199,18 +204,18 @@ class TestApprovalRequest:
     )
     def test_approver_rejects_markup_and_control_characters(self, approver):
         with pytest.raises(ValidationError):
-            ApprovalRequest(approver=approver)
+            ApprovalRequest(recommendation_revision="rev", approver=approver)
 
     @pytest.mark.parametrize("approver", ["demo-operator", "Ada Lovelace", "ops.team+1@example.com"])
     def test_approver_accepts_plain_names(self, approver):
-        assert ApprovalRequest(approver=approver).approver == approver
+        assert ApprovalRequest(recommendation_revision="rev", approver=approver).approver == approver
 
     def test_unknown_fields_are_rejected(self):
         with pytest.raises(ValidationError):
-            ApprovalRequest(approver="admin", role="root")  # type: ignore[call-arg]
+            ApprovalRequest(recommendation_revision="rev", approver="admin", role="root")  # type: ignore[call-arg]
 
     def test_approver_length_bounds(self):
         with pytest.raises(ValidationError):
-            ApprovalRequest(approver="a")
+            ApprovalRequest(recommendation_revision="rev", approver="a")
         with pytest.raises(ValidationError):
-            ApprovalRequest(approver="x" * 81)
+            ApprovalRequest(recommendation_revision="rev", approver="x" * 81)
