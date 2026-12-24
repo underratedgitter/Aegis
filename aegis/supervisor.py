@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from typing import TYPE_CHECKING, Literal
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field
 
 from aegis.breaker import BreakerStatus  # noqa: TC001 - pydantic resolves the field type at runtime
+from aegis.database import storage_problem
 from aegis.errors import error_summary
 from aegis.incidents import IncidentEngine
 from aegis.selfmetrics import ENGINE_CYCLE_FAILURES, ENGINE_CYCLE_SECONDS
@@ -217,7 +219,7 @@ class SupervisedEngine(IncidentEngine):
             if cycle.error is None:
                 self._record_success(duration)
             else:
-                logger.error("Incident engine cycle failed", exc_info=cycle.error)
+                logger.error("Incident engine cycle failed%s", self._cause(cycle.error), exc_info=cycle.error)
                 self._record_failure("error", cycle.error, duration)
             return
         self._abandoned = worker
@@ -230,9 +232,16 @@ class SupervisedEngine(IncidentEngine):
         else:
             logger.warning("Shutting down with an engine cycle still running; abandoning it")
 
+    def _cause(self, error: Exception) -> str:
+        """What is wrong with the SQLite volume, for the log, when that is what failed."""
+        problem = storage_problem(error, self.settings.db_path) if isinstance(error, sqlite3.Error) else None
+        return f": {problem}" if problem else ""
+
     def _cycle_body(self, cycle: _Cycle) -> None:
         try:
             self.run_once()
+            # Contained per rule, but an engine that cannot store incidents is not healthy.
+            cycle.error = self.storage_error
         except Exception as exc:
             cycle.error = exc
         finally:

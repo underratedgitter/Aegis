@@ -21,7 +21,7 @@ from aegis.errors import error_summary
 from aegis.models import ALERTMANAGER_ROOT_PREFIX, BLIND_ROOT, AlertRule, Severity
 from aegis.notifications import EVENT_OPENED, EVENT_RESOLVED
 from aegis.slo import WINDOW_SECONDS
-from aegis.storage import Store, utc_now
+from aegis.storage import DATABASE_ERRORS, INTEGRITY_ERRORS, Store, utc_now
 from aegis.telemetry import query_source
 
 if TYPE_CHECKING:
@@ -112,6 +112,8 @@ class IncidentEngine:
         self._investigation_queue: deque[str] = deque()
         self._investigations: set[threading.Thread] = set()
         self._investigations_lock = threading.Lock()
+        # The last database failure of the latest cycle, which the cycle itself contains.
+        self.storage_error: Exception | None = None
         self._misses: dict[str, int] = {}
         self._degraded: set[str] = set()
         self._cycle_lock = threading.Lock()
@@ -209,13 +211,15 @@ class IncidentEngine:
         fired: list[dict[str, Any]] = []
         fired_ids: set[str] = set()
         unverified: set[str] = set()
+        self.storage_error = None
         readings = self._read_all()
 
         for rule in self.rules:
             try:
                 incident = self._evaluate_rule(rule, readings, unverified)
-            except Exception:
+            except Exception as exc:
                 logger.exception("Evaluating rule %s failed", rule.name)
+                self._note_storage_error(exc)
                 self._mark(rule, "unavailable")
                 unverified.add(rule.root_cause_key)
                 continue
@@ -228,15 +232,22 @@ class IncidentEngine:
             if blind:
                 fired.append(blind)
                 fired_ids.add(blind["id"])
-        except Exception:
+        except Exception as exc:
             logger.exception("Recording telemetry blindness failed")
+            self._note_storage_error(exc)
 
         try:
             self._resolve_missing(fired_ids, unverified)
-        except Exception:
+        except Exception as exc:
             logger.exception("Resolving quiet incidents failed")
+            self._note_storage_error(exc)
         self._prune_history()
         return fired
+
+    def _note_storage_error(self, error: Exception) -> None:
+        """Keep a database failure, unlike a conflict between rows, for whoever reports health."""
+        if isinstance(error, DATABASE_ERRORS) and not isinstance(error, INTEGRITY_ERRORS):
+            self.storage_error = error
 
     @property
     def signal_states(self) -> dict[str, str]:
