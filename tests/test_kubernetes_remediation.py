@@ -8,6 +8,7 @@ import re
 
 import httpx
 import pytest
+from approvals import approval_of, revision_of, run
 
 from aegis.agent import AgentInvestigator
 from aegis.catalog import CatalogError, load_catalog
@@ -19,7 +20,12 @@ from aegis.kubernetes import (
     STRATEGIC_MERGE_PATCH,
     KubernetesClient,
 )
-from aegis.remediation import RemediationActionError, RemediationError, RemediationExecutor
+from aegis.remediation import (
+    RemediationActionError,
+    RemediationError,
+    RemediationExecutor,
+    reviewable_recommendation,
+)
 from aegis.settings import Settings, SettingsError
 from aegis.storage import Store
 
@@ -199,11 +205,12 @@ def build(tmp_path, token_file, cluster, *, telemetry=None, **overrides):
     return RemediationExecutor(settings, store, telemetry=telemetry, kubernetes=client), store
 
 
-def approve(store, recommendation, incident_id="inc-1", approved_at="2026-01-01T00:00:00+00:00", root="service:payments"):
+def approve(executor, recommendation, incident_id="inc-1", approved_at="2026-01-01T00:00:00+00:00", root="service:payments"):
+    store = executor.store
     store.upsert_incident(incident_id, "t", "high", root, {"rule": "payments_error_rate"})
-    approval = {"approver": "op", "approved_at": approved_at, "recommendation": recommendation}
+    approval = approval_of(recommendation, executor.settings, approved_at=approved_at)
     store.merge_incident(
-        incident_id, {"recommendation": recommendation, "approval": approval}, status="approved"
+        incident_id, {"recommendation": approval["recommendation"], "approval": approval}, status="approved"
     )
 
 
@@ -211,10 +218,10 @@ def approve(store, recommendation, incident_id="inc-1", approved_at="2026-01-01T
 
 
 def test_restart_patches_a_restart_annotation_onto_the_pod_template(tmp_path, token_file, cluster):
-    executor, store = build(tmp_path, token_file, cluster)
-    approve(store, RESTART)
+    executor, _ = build(tmp_path, token_file, cluster)
+    approve(executor, RESTART)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert result["status"] == "executed"
     [request] = cluster.requests
@@ -227,11 +234,43 @@ def test_restart_patches_a_restart_annotation_onto_the_pod_template(tmp_path, to
     assert result["result"]["deployment"] == "payments-api"
 
 
-def test_scale_sets_the_replicas_through_the_scale_subresource(tmp_path, token_file, cluster):
-    executor, store = build(tmp_path, token_file, cluster)
-    approve(store, SCALE)
+def test_the_review_shows_the_cluster_namespace_and_deployment_without_credentials(tmp_path, token_file):
+    settings = make_settings(tmp_path, token_file, kubernetes_api_url="https://user:pw@kube.test")
 
-    executor.execute("inc-1", "op")
+    assert reviewable_recommendation(RESTART, settings)["destination"] == {
+        "cluster": "https://kube.test",
+        "namespace": "shop",
+        "deployment": "payments-api",
+    }
+
+
+@pytest.mark.parametrize("moved", ["cluster", "namespace", "deployment"])
+def test_a_deployment_that_moved_since_the_approval_needs_a_new_review(tmp_path, token_file, cluster, moved):
+    before, store = build(tmp_path, token_file, cluster)
+    approve(before, RESTART)
+    revision = revision_of(store, "inc-1")
+    overrides = {"kubernetes_api_url": "https://other.test"} if moved == "cluster" else {}
+    moves = {"namespace": ('"shop"', '"shop-b"'), "deployment": ("payments-api", "payments-v2")}
+    if moved in moves:
+        catalog = tmp_path / "moved.toml"
+        catalog.write_text(CATALOG.replace(*moves[moved]))
+        overrides["catalog_path"] = str(catalog)
+    settings = make_settings(tmp_path, token_file, kubernetes_namespaces_raw="shop,shop-b", **overrides)
+    client = KubernetesClient(settings.kubernetes_scope, transport=httpx.MockTransport(cluster.handle))
+    after = RemediationExecutor(settings, store, kubernetes=client)
+
+    with pytest.raises(RemediationError, match="review it again"):
+        after.execute("inc-1", "op", revision)
+
+    assert cluster.requests == []
+    assert store.get_incident("inc-1")["status"] == "recommendation_pending"
+
+
+def test_scale_sets_the_replicas_through_the_scale_subresource(tmp_path, token_file, cluster):
+    executor, _ = build(tmp_path, token_file, cluster)
+    approve(executor, SCALE)
+
+    run(executor)
 
     [request] = cluster.requests
     assert (request.method, request.url.path) == ("PATCH", f"{DEPLOYMENT_PATH}/scale")
@@ -240,10 +279,10 @@ def test_scale_sets_the_replicas_through_the_scale_subresource(tmp_path, token_f
 
 
 def test_rollback_restores_the_newest_older_revision_of_this_deployment_only(tmp_path, token_file, cluster):
-    executor, store = build(tmp_path, token_file, cluster)
-    approve(store, ROLLBACK)
+    executor, _ = build(tmp_path, token_file, cluster)
+    approve(executor, ROLLBACK)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert result["result"] == {
         "namespace": "shop",
@@ -267,8 +306,8 @@ def test_rollback_restores_the_newest_older_revision_of_this_deployment_only(tmp
 def test_a_repeated_rollback_never_flips_back_to_the_bad_revision(tmp_path, token_file, cluster):
     # The first call landed but its answer was lost: the retry finds the approval's own key.
     executor, store = build(tmp_path, token_file, cluster)
-    approve(store, ROLLBACK)
-    first = executor.execute("inc-1", "op")
+    approve(executor, ROLLBACK)
+    first = run(executor)
     store.merge_incident("inc-1", {}, status="approved")
     store.transition_status("inc-1", "approved", "approved")
     client = executor.kubernetes
@@ -302,10 +341,10 @@ def test_a_rollout_that_started_meanwhile_is_not_overwritten(tmp_path, token_fil
 def test_rollback_with_no_earlier_revision_changes_nothing(tmp_path, token_file, cluster):
     cluster.replica_sets = cluster.replica_sets[2:3]  # only the current revision exists
     executor, store = build(tmp_path, token_file, cluster)
-    approve(store, ROLLBACK)
+    approve(executor, ROLLBACK)
 
     with pytest.raises(RemediationActionError, match="no previous revision"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert cluster.writes() == []
     assert store.get_incident("inc-1")["status"] == "approved"
@@ -319,21 +358,21 @@ def test_rollback_with_no_earlier_revision_changes_nothing(tmp_path, token_file,
 
 def test_an_unapproved_incident_is_never_sent_to_the_cluster(tmp_path, token_file, cluster):
     executor, store = build(tmp_path, token_file, cluster)
-    approve(store, RESTART)
+    approve(executor, RESTART)
     store.merge_incident("inc-1", {}, status="recommendation_pending")
 
     with pytest.raises(RemediationError, match="requires an approved recommendation"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert cluster.requests == []
 
 
 def test_pressing_execute_twice_calls_the_cluster_once(tmp_path, token_file, cluster):
-    executor, store = build(tmp_path, token_file, cluster)
-    approve(store, RESTART)
+    executor, _ = build(tmp_path, token_file, cluster)
+    approve(executor, RESTART)
 
-    first = executor.execute("inc-1", "op")
-    second = executor.execute("inc-1", "op")
+    first = run(executor)
+    second = run(executor)
 
     assert second["status"] == "already_executed"
     assert second["idempotency_key"] == first["idempotency_key"]
@@ -342,9 +381,9 @@ def test_pressing_execute_twice_calls_the_cluster_once(tmp_path, token_file, clu
 
 def test_a_dry_run_sends_nothing_and_says_what_it_would_do(tmp_path, token_file, cluster):
     executor, store = build(tmp_path, token_file, cluster, remediation_dry_run=True)
-    approve(store, SCALE)
+    approve(executor, SCALE)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert result["status"] == "dry_run"
     assert result["result"] == {
@@ -358,13 +397,13 @@ def test_a_dry_run_sends_nothing_and_says_what_it_would_do(tmp_path, token_file,
 @pytest.mark.parametrize("recommendation", [RESTART, SCALE, ROLLBACK])
 def test_every_action_must_be_listed_in_the_allowlist(tmp_path, token_file, cluster, recommendation):
     others = [a for a in ALL_PAYMENTS.split(",") if not a.endswith(recommendation["action"])]
-    executor, store = build(
+    executor, _ = build(
         tmp_path, token_file, cluster, remediation_allowed_actions_raw=",".join(others)
     )
-    approve(store, recommendation)
+    approve(executor, recommendation)
 
     with pytest.raises(RemediationError, match="is not permitted by AEGIS_REMEDIATION_ALLOWED_ACTIONS"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert cluster.requests == []
 
@@ -395,10 +434,10 @@ def test_the_namespace_comes_from_the_catalog_and_must_be_allowed(tmp_path, toke
     [{"deployment": "kube-dns"}, {"namespace": "kube-system"}, {"name": "../../secrets"}],
 )
 def test_a_recommendation_cannot_name_a_deployment_or_namespace(tmp_path, token_file, cluster, extra):
-    executor, store = build(tmp_path, token_file, cluster)
-    approve(store, {**RESTART, "parameters": extra})
+    executor, _ = build(tmp_path, token_file, cluster)
+    approve(executor, {**RESTART, "parameters": extra})
 
-    executor.execute("inc-1", "op")
+    run(executor)
 
     [request] = cluster.requests
     assert request.url.path == DEPLOYMENT_PATH
@@ -414,22 +453,22 @@ def test_a_target_outside_the_catalog_is_refused(tmp_path, token_file, target):
 
 @pytest.mark.parametrize("replicas", [0, 4, -1, 2.5, "many", True, None, [3]])
 def test_scale_stays_within_the_configured_bounds(tmp_path, token_file, cluster, replicas):
-    executor, store = build(tmp_path, token_file, cluster)
-    approve(store, {**SCALE, "parameters": {"replicas": replicas}})
+    executor, _ = build(tmp_path, token_file, cluster)
+    approve(executor, {**SCALE, "parameters": {"replicas": replicas}})
 
     with pytest.raises(RemediationError, match="Deployment scale must be"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert cluster.requests == []
 
 
 def test_scale_bounds_are_settings(tmp_path, token_file, cluster):
-    executor, store = build(
+    executor, _ = build(
         tmp_path, token_file, cluster, kubernetes_min_replicas=2, kubernetes_max_replicas=6
     )
-    approve(store, {**SCALE, "parameters": {"replicas": 6}})
+    approve(executor, {**SCALE, "parameters": {"replicas": 6}})
 
-    executor.execute("inc-1", "op")
+    run(executor)
 
     assert cluster.bodies("PATCH") == [{"spec": {"replicas": 6}}]
     with pytest.raises(RemediationError, match="between 2 and 6"):
@@ -460,10 +499,10 @@ def status(code):
 
 def test_a_server_error_is_retried_and_then_succeeds(tmp_path, token_file, cluster):
     cluster.fail_with = [status(503)]
-    executor, store = build(tmp_path, token_file, cluster)
-    approve(store, RESTART)
+    executor, _ = build(tmp_path, token_file, cluster)
+    approve(executor, RESTART)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert result["attempts"] == 2
     assert len(cluster.requests) == 2
@@ -472,10 +511,10 @@ def test_a_server_error_is_retried_and_then_succeeds(tmp_path, token_file, clust
 def test_a_forbidden_answer_is_not_retried_and_leaves_the_incident_approved(tmp_path, token_file, cluster):
     cluster.fail_with = [status(403)]
     executor, store = build(tmp_path, token_file, cluster)
-    approve(store, RESTART)
+    approve(executor, RESTART)
 
     with pytest.raises(RemediationActionError) as caught:
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert caught.value.status_code == 502
     assert "rejected, not applied" in str(caught.value)
@@ -487,21 +526,21 @@ def test_a_forbidden_answer_is_not_retried_and_leaves_the_incident_approved(tmp_
 def test_a_timeout_may_have_applied_so_it_is_not_repeated_blindly(tmp_path, token_file, cluster):
     cluster.fail_with = [httpx.ReadTimeout("slow")] * 3
     executor, store = build(tmp_path, token_file, cluster)
-    approve(store, RESTART)
+    approve(executor, RESTART)
 
     with pytest.raises(RemediationActionError, match="may have been applied"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     [execution] = store.executions("inc-1")
     assert execution["state"] == "unknown"
 
 
 def test_an_unreadable_service_account_token_sends_nothing(tmp_path, cluster):
-    executor, store = build(tmp_path, tmp_path / "missing-token", cluster)
-    approve(store, RESTART)
+    executor, _ = build(tmp_path, tmp_path / "missing-token", cluster)
+    approve(executor, RESTART)
 
     with pytest.raises(RemediationActionError, match="cannot read the ServiceAccount token"):
-        executor.execute("inc-1", "op")
+        run(executor)
 
     assert cluster.requests == []
 
@@ -526,9 +565,9 @@ def test_verification_runs_after_a_kubernetes_action_and_escalates_when_the_sign
         remediation_verify_interval=1,
     )
     executor._stop.wait = lambda seconds: False  # type: ignore[method-assign]
-    approve(store, RESTART)
+    approve(executor, RESTART)
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
     executor.close()  # waits for the verification thread
 
     assert result["verification"] == "verifying"
@@ -541,9 +580,9 @@ def test_verification_runs_after_a_kubernetes_action_and_escalates_when_the_sign
 def test_a_cleared_signal_verifies_a_kubernetes_action(tmp_path, token_file, cluster):
     executor, store = build(tmp_path, token_file, cluster, telemetry=Telemetry(0.0), remediation_verify_seconds=2)
     executor._stop.wait = lambda seconds: False  # type: ignore[method-assign]
-    approve(store, ROLLBACK)
+    approve(executor, ROLLBACK)
 
-    executor.execute("inc-1", "op")
+    run(executor)
     executor.close()
 
     assert store.get_incident("inc-1")["data"]["remediation"]["verification"]["state"] == "verified"
@@ -555,9 +594,9 @@ def test_the_audit_entry_names_the_kubernetes_action(tmp_path, token_file, clust
     store = Store(settings.db_path)
     client = KubernetesClient(settings.kubernetes_scope, transport=httpx.MockTransport(cluster.handle))
     executor = RemediationExecutor(settings, store, audit=lambda kind, detail: audit.append((kind, detail)), kubernetes=client)
-    approve(store, SCALE)
+    approve(executor, SCALE)
 
-    executor.execute("inc-1", "alice")
+    run(executor, "inc-1", "alice")
 
     [(kind, detail)] = audit
     assert kind == "execute"

@@ -3,15 +3,18 @@
 import threading
 
 import pytest
+from approvals import reviewed
 from fastapi.testclient import TestClient
 
 from aegis.control_plane import app, store
+from aegis.models import recommendation_revision
 
 RECOMMENDATION = {
     "action": "clear_fault",
     "target": "inventory",
     "parameters": {"fault": "dependency"},
 }
+REVIEW = {"approver": "op", "recommendation_revision": recommendation_revision(reviewed(RECOMMENDATION))}
 
 
 @pytest.fixture
@@ -34,7 +37,7 @@ def test_approval_keeps_evidence_appended_after_the_read(pending, monkeypatch):
 
     monkeypatch.setattr(store, "get_incident", get_then_signal)
 
-    response = TestClient(app).post(f"/api/incidents/{pending}/approve", json={"approver": "op"})
+    response = TestClient(app).post(f"/api/incidents/{pending}/approve", json=REVIEW)
 
     assert response.status_code == 200
     data = real_get(pending)["data"]
@@ -47,7 +50,7 @@ def test_concurrent_approvals_succeed_exactly_once(pending):
     codes: list[int] = []
 
     def approve():
-        codes.append(client.post(f"/api/incidents/{pending}/approve", json={"approver": "op"}).status_code)
+        codes.append(client.post(f"/api/incidents/{pending}/approve", json=REVIEW).status_code)
 
     threads = [threading.Thread(target=approve) for _ in range(6)]
     for thread in threads:

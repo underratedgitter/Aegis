@@ -58,7 +58,7 @@ class TestManualResolve:
         incident_id = make_incident("inc-res-exec", "approved")
         assert resolve(client, incident_id).status_code == 200
 
-        response = client.post(f"/api/incidents/{incident_id}/execute", json={"approver": "ops"})
+        response = client.post(f"/api/incidents/{incident_id}/execute", json={"approver": "ops", "recommendation_revision": "0"})
 
         assert response.status_code == 409
 

@@ -92,11 +92,13 @@ class SupervisedEngine(IncidentEngine):
         notifier: WebhookNotifier | None = None,
         election: LeaderElection | None = None,
         on_promoted: Callable[[], None] | None = None,
+        on_lead: Callable[[], None] | None = None,
     ):
         super().__init__(settings, store, telemetry, notifier=notifier)
         self.breakers = dict(breakers or {})
         self.election = election
         self._on_promoted = on_promoted
+        self._on_lead = on_lead
         self._last_renewed = 0.0
         self._health_lock = threading.Lock()
         self._started_at: float | None = None
@@ -147,6 +149,11 @@ class SupervisedEngine(IncidentEngine):
                     self._on_promoted()
                 except Exception:
                     logger.exception("Taking over from the previous leader failed")
+        if leader and self._on_lead is not None:
+            try:
+                self._on_lead()
+            except Exception:
+                logger.exception("Recovering executions left by another replica failed")
         return leader
 
     def _renew_if_due(self) -> None:

@@ -6,6 +6,7 @@ import threading
 import time
 
 import pytest
+from approvals import approve_for_claim
 
 from aegis import supervisor as supervisor_module
 from aegis.breaker import CircuitBreaker
@@ -323,7 +324,8 @@ def test_a_restart_after_an_abandoned_execution_recovers_and_resumes(tmp_path, m
     )
     store = Store(settings.db_path)
     store.upsert_incident("inc-1", "t", "high", "service:checkout", {"value": 1})
-    store.transition_status("inc-1", "open", "executing")
+    approve_for_claim(store)
+    store.transition_status("inc-1", "approved", "executing")
     engine = SupervisedEngine(settings, store, FakeTelemetry())
     started, release = threading.Event(), threading.Event()
     monkeypatch.setattr(engine, "run_once", lambda: (started.set(), release.wait(30), [])[2])

@@ -55,6 +55,13 @@ def _parameters(parameters: dict[str, Any] | None) -> str:
     return ", ".join(f"`{_cell(key)}={_cell(value)}`" for key, value in parameters.items())
 
 
+def _destination(destination: dict[str, str] | None) -> str:
+    """Where the action is sent; the stored value never holds credentials."""
+    if not destination:
+        return "—"
+    return ", ".join(f"{_cell(key)} `{_cell(value)}`" for key, value in destination.items())
+
+
 def _verification_line(verification: dict[str, Any]) -> str:
     state = verification.get("state") or "not recorded"
     window = verification.get("window_seconds")
@@ -142,13 +149,22 @@ def render_postmortem(
             f"- Proposed: **{_cell(recommendation.get('action'))}** on "
             f"**{_cell(recommendation.get('target'))}**",
             f"- Parameters: {_parameters(recommendation.get('parameters'))}",
+            f"- Destination: {_destination(recommendation.get('destination'))}",
             f"- Why: {_one_line(recommendation.get('reason'), 500) or '—'}",
         ]
     else:
         lines.append("- No automated remediation was proposed.")
     if approval:
+        approved = approval.get("recommendation") or {}
+        action = (
+            f"{_cell(approved.get('action'))} on {_cell(approved.get('target'))} "
+            f"({_parameters(approved.get('parameters'))}) at "
+            f"{_destination(approved.get('destination'))} approved"
+            if approved
+            else "Approved"
+        )
         lines.append(
-            f"- Approved by **{_cell(approval.get('approver'))}** at "
+            f"- {action} by **{_cell(approval.get('approver'))}** at "
             f"{_cell(approval.get('approved_at'))}"
         )
     else:

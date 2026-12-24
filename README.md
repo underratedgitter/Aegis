@@ -91,7 +91,7 @@ That is a complete catalog. Signals, liveness checks, dependency correlation, ru
 - **Memory.** An investigation reads finished incidents with the same root cause and says what fixed them last time.
 - **Postmortems for free.** Every resolved incident downloads as a Markdown postmortem with its timeline, evidence, fix and verification.
 - **Notifications.** Signed webhooks, Slack, PagerDuty, Opsgenie, Microsoft Teams and email for opened, resolved and escalated incidents, with per-destination quiet hours. Each is off until you configure it. Mobile push is not included.
-- **Roles and sign-in.** Named principals with four roles (viewer, responder, approver, admin), and optional OIDC single sign-on that maps IdP groups onto them ([Single sign-on](docs/sso.md)).
+- **Roles and sign-in.** Named principals with five roles (auditor, viewer, responder, approver, admin), and optional OIDC single sign-on that maps IdP groups onto them ([Single sign-on](docs/sso.md)).
 - **Your existing alerts.** An Alertmanager webhook receiver turns the alerts you already run into tracked, notified incidents, with findings only and no automated fix ([API reference](docs/api.md#alertmanager)).
 - **History.** Incidents, events and the audit trail live in SQLite (or PostgreSQL when you set `AEGIS_DATABASE_URL`), with MTTR on the overview.
 
@@ -163,7 +163,7 @@ The executor only calls the service admin endpoints and Kubernetes Deployments n
 
 ## Status
 
-Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run against services that implement the Aegis admin API and, if you enable it, Kubernetes Deployments; the demo uses simulated faults and scaling. Named principals have one of four roles, and optional OIDC single sign-on ([docs/sso.md](docs/sso.md)) maps IdP groups onto them, but there is no user account model. Aegis is built for one organization to host itself, not as a multi-tenant service. Changes are listed in the [changelog](CHANGELOG.md).
+Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run against services that implement the Aegis admin API and, if you enable it, Kubernetes Deployments; the demo uses simulated faults and scaling. Named principals have one of five roles, and optional OIDC single sign-on ([docs/sso.md](docs/sso.md)) maps IdP groups onto them, but there is no user account model. Aegis is built for one organization to host itself, not as a multi-tenant service. Changes are listed in the [changelog](CHANGELOG.md).
 
 ## License
 

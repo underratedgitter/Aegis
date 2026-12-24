@@ -3,6 +3,7 @@
 import time
 
 import pytest
+from approvals import approval_of, run
 
 from aegis.remediation import RemediationExecutor
 from aegis.settings import Settings
@@ -180,11 +181,11 @@ def test_a_newer_execution_is_not_overwritten_by_a_stale_verification(tmp_path):
 def test_execute_verifies_in_the_background_and_reports_the_state(tmp_path, monkeypatch):
     executor, store = build(tmp_path, SequenceTelemetry(0.0))
     store.upsert_incident("inc-1", "t", "high", "service:checkout:cpu", {"rule": "checkout_cpu_burn"})
-    approval = {"approver": "op", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": RECOMMENDATION}
+    approval = approval_of(RECOMMENDATION, executor.settings)
     store.merge_incident("inc-1", {"approval": approval}, status="approved")
     monkeypatch.setattr(executor._client, "post", lambda url, json, headers=None: Ok())
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert result["verification"] == "verifying"
     assert wait_for(lambda: verification(store)["state"] == "verified")
@@ -195,24 +196,24 @@ def test_execute_verifies_in_the_background_and_reports_the_state(tmp_path, monk
 def test_a_replay_reports_the_current_verification_state(tmp_path, monkeypatch):
     executor, store = build(tmp_path, SequenceTelemetry(0.0))
     store.upsert_incident("inc-1", "t", "high", "service:checkout:cpu", {"rule": "checkout_cpu_burn"})
-    approval = {"approver": "op", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": RECOMMENDATION}
+    approval = approval_of(RECOMMENDATION, executor.settings)
     store.merge_incident("inc-1", {"approval": approval}, status="approved")
     monkeypatch.setattr(executor._client, "post", lambda url, json, headers=None: Ok())
-    executor.execute("inc-1", "op")
+    run(executor)
     assert wait_for(lambda: verification(store)["state"] == "verified")
 
-    assert executor.execute("inc-1", "op")["verification"] == "verified"
+    assert run(executor)["verification"] == "verified"
     executor.close()
 
 
 def test_verification_is_off_when_the_window_is_zero(tmp_path, monkeypatch):
     executor, store = build(tmp_path, SequenceTelemetry(0.0), window=0)
     store.upsert_incident("inc-1", "t", "high", "service:checkout:cpu", {"rule": "checkout_cpu_burn"})
-    approval = {"approver": "op", "approved_at": "2026-01-01T00:00:00+00:00", "recommendation": RECOMMENDATION}
+    approval = approval_of(RECOMMENDATION, executor.settings)
     store.merge_incident("inc-1", {"approval": approval}, status="approved")
     monkeypatch.setattr(executor._client, "post", lambda url, json, headers=None: Ok())
 
-    result = executor.execute("inc-1", "op")
+    result = run(executor)
 
     assert result["verification"] is None
     assert "verification" not in store.get_incident("inc-1")["data"]["remediation"]

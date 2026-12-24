@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from approvals import approval_of, run
 
 from aegis.remediation import RemediationError, RemediationExecutor
 from aegis.settings import Settings
@@ -100,12 +101,12 @@ class TestRemediationExecutor:
 
     def test_execute_incident_not_found(self, executor):
         with pytest.raises(RemediationError, match="not found"):
-            executor.execute("nonexistent", "approver")
+            run(executor, "nonexistent", "approver")
 
     def test_execute_not_approved(self, executor, store):
         store.upsert_incident("inc-1", "Test", "high", "service:test", {})
         with pytest.raises(RemediationError, match="requires an approved recommendation"):
-            executor.execute("inc-1", "approver")
+            run(executor, "inc-1", "approver")
 
     def test_execute_clear_fault(self, executor, store):
         store.upsert_incident("inc-1", "Test", "high", "service:test", {})
@@ -118,11 +119,7 @@ class TestRemediationExecutor:
             "inc-1",
             status="approved",
             data={
-                "approval": {
-                    "approver": "test",
-                    "approved_at": "2024-01-01T00:00:00",
-                    "recommendation": recommendation,
-                }
+                "approval": approval_of(recommendation, executor.settings, "test")
             },
         )
 
@@ -131,7 +128,7 @@ class TestRemediationExecutor:
         mock_response.raise_for_status = MagicMock()
 
         with patch.object(executor._client, "post", return_value=mock_response):
-            result = executor.execute("inc-1", "approver")
+            result = run(executor, "inc-1", "approver")
             assert result["status"] == "executed"
             assert result["action"] == "clear_fault"
 
@@ -146,11 +143,7 @@ class TestRemediationExecutor:
             "inc-1",
             status="approved",
             data={
-                "approval": {
-                    "approver": "test",
-                    "approved_at": "2024-01-01T00:00:00",
-                    "recommendation": recommendation,
-                }
+                "approval": approval_of(recommendation, executor.settings, "test")
             },
         )
 
@@ -159,6 +152,6 @@ class TestRemediationExecutor:
         mock_response.raise_for_status = MagicMock()
 
         with patch.object(executor._client, "post", return_value=mock_response):
-            result = executor.execute("inc-1", "approver")
+            result = run(executor, "inc-1", "approver")
             assert result["status"] == "executed"
             assert result["action"] == "scale_simulation"

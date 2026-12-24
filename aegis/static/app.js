@@ -235,9 +235,25 @@ function can(permission) {
   return !permissions || permissions.includes(permission);
 }
 
+const auditorViews = new Set(["incidents", "audit", "settings"]);
+
 async function loadSession() {
   try {
     state.session = await getJson("/api/me");
+    const auditor = state.session.role === "auditor";
+    for (const link of document.querySelectorAll(".nav a")) {
+      if (!auditorViews.has(link.dataset.route)) link.hidden = auditor;
+    }
+    for (const panel of document.querySelectorAll('#view-settings .panel:not([aria-labelledby="set-key-h"])')) {
+      panel.hidden = auditor;
+    }
+    $("approver").closest("label").hidden = auditor;
+    $("engine-status").hidden = auditor;
+    $("notification-status").hidden = auditor;
+    if (auditor) {
+      $("license-banner").hidden = true;
+      $("prom-banner").hidden = true;
+    }
   } catch {
     // A failed read keeps the last known permissions; polling tries again.
   }
@@ -706,6 +722,23 @@ function paramChips(parameters) {
   return Object.entries(parameters ?? {}).map(([k, v]) => `<span class="chip">${esc(k)}=${esc(typeof v === "object" ? JSON.stringify(v) : v)}</span>`).join("");
 }
 
+// Once approved, the approved snapshot is what runs, whatever a later investigation proposes.
+// An approval without a snapshot shows none: the current proposal is not what was approved.
+function actionToRun(incident) {
+  const approved = incident.status === "approved" || incident.status === "executing";
+  return approved ? incident.data?.approval?.recommendation : incident.data?.recommendation;
+}
+
+const describeAction = (rec) => `${rec.action} on ${rec.target}`;
+const describeParameters = (rec) => Object.entries(rec.parameters ?? {}).map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ") || "none";
+// The server fills the destination in from its configuration, without credentials.
+function describeDestination({destination}) {
+  if (!destination) return "unknown";
+  return destination.url ?? `deployment ${destination.deployment} in namespace ${destination.namespace} on ${destination.cluster}`;
+}
+const actionRows = (rec) => [["Action", describeAction(rec)], ["Parameters", describeParameters(rec)], ["Destination", describeDestination(rec)]];
+const describeFix = (rec) => `${describeAction(rec)} (${describeParameters(rec)}) at ${describeDestination(rec)}`;
+
 function verificationLine(verification) {
   switch (verification.state) {
     case "verifying": return `Verifying recovery: re-checking the signal for up to ${esc(verification.window_seconds)}s.`;
@@ -716,14 +749,20 @@ function verificationLine(verification) {
   }
 }
 
+const NEEDS_REVIEW = "This approval does not record which version was reviewed, so it cannot be executed. It needs a new review.";
+
 function recommendationHtml(incident) {
-  const rec = incident.data?.recommendation;
-  if (!rec) return "";
-  const approval = incident.data.approval;
+  const rec = actionToRun(incident);
+  const approval = incident.data?.approval;
+  if (!rec && !approval) return "";
   const remediation = incident.data.remediation;
   const done = FINAL_STATUSES.has(incident.status);
   const lines = [];
-  if (approval) lines.push(`Approved by <strong>${esc(approval.approver)}</strong> at ${esc(fmtStamp(approval.approved_at))}.`);
+  if (approval) {
+    const approved = approval.recommendation;
+    lines.push(`${approved ? `${esc(describeFix(approved))} approved` : "Approved"} by <strong>${esc(approval.approver)}</strong> at ${esc(fmtStamp(approval.approved_at))}.`);
+    if (incident.status === "approved" && !incident.approved_revision) lines.push(`<strong>${NEEDS_REVIEW}</strong>`);
+  }
   if (remediation) {
     const attempts = remediation.attempts ?? 1;
     lines.push(`Executed by <strong>${esc(remediation.approver)}</strong> at ${esc(fmtStamp(remediation.at))} after ${esc(attempts)} attempt${attempts === 1 ? "" : "s"}.`);
@@ -733,8 +772,9 @@ function recommendationHtml(incident) {
   }
   return `<section class="rec-card${done ? " is-done" : ""}" aria-label="Recommended remediation">
     <h3>Proposed safe remediation</h3>
-    <p><strong>${esc(rec.action)}</strong> on <strong>${esc(rec.target)}</strong>${rec.reason ? ` · ${esc(rec.reason)}` : ""}</p>
+    ${rec ? `<p><strong>${esc(rec.action)}</strong> on <strong>${esc(rec.target)}</strong>${rec.reason ? ` · ${esc(rec.reason)}` : ""}</p>
     ${Object.keys(rec.parameters ?? {}).length ? `<div class="params">${paramChips(rec.parameters)}</div>` : ""}
+    <p class="muted">Destination: ${esc(describeDestination(rec))}</p>` : ""}
     ${lines.map((line) => (line.startsWith("<pre") ? line : `<p>${line}</p>`)).join("")}
   </section>`;
 }
@@ -880,38 +920,60 @@ async function perform(key, work) {
 
 const currentIncident = (id) => (state.detail.incident?.id === id ? state.detail.incident : null);
 
+// The dialog and the request use the same snapshot, so a refresh behind the dialog cannot swap
+// in an action the person has not read; the server refuses a revision that is no longer current.
 async function approveIncident(id) {
   const incident = currentIncident(id);
   const rec = incident?.data?.recommendation;
+  if (!rec) return;
   const approver = getApprover();
   const confirmed = await confirmDialog({
     title: "Approve this remediation?",
     message: "Approving records your name against the recommended action. Nothing runs until someone executes it.",
-    rows: [["Incident", incident?.title ?? id], ["Action", rec ? `${rec.action} on ${rec.target}` : "—"], ["Approver", approver]],
+    rows: [["Incident", incident.title], ...actionRows(rec), ["Approver", approver]],
     confirmLabel: "Approve",
   });
   if (!confirmed) return;
   await perform(`approve:${id}`, async () => {
-    await post(`/api/incidents/${encodeURIComponent(id)}/approve`, {approver});
+    await post(`/api/incidents/${encodeURIComponent(id)}/approve`, {approver, recommendation_revision: incident.recommendation_revision});
     toast("Remediation approved. You can execute it now.");
   });
 }
 
+// The server never runs an approval it cannot tie to a reviewed version: it answers the
+// attempt by taking the approval back, so the incident can be reviewed again.
+async function returnToReview(incident, approver) {
+  const confirmed = await confirmDialog({
+    title: "This approval needs a new review",
+    message: `${NEEDS_REVIEW} Nothing will run.`,
+    rows: [["Incident", incident.title]],
+    confirmLabel: "Return to review",
+  });
+  if (!confirmed) return;
+  await perform(`execute:${incident.id}`, () => post(`/api/incidents/${encodeURIComponent(incident.id)}/execute`, {approver, recommendation_revision: "unverified"}));
+}
+
 async function executeIncident(id) {
   const incident = currentIncident(id);
-  const rec = incident?.data?.recommendation;
+  if (!incident) return;
   const approver = getApprover();
+  const revision = incident.approved_revision;
+  if (!revision) {
+    await returnToReview(incident, approver);
+    return;
+  }
+  const rec = actionToRun(incident);
   const confirmed = await confirmDialog({
     title: "Execute this fix?",
     message: "This calls the service admin API and changes live state. The action was approved and is limited to a known-safe operation.",
-    rows: [["Incident", incident?.title ?? id], ["Action", rec ? `${rec.action} on ${rec.target}` : "—"], ["Executed by", approver]],
+    rows: [["Incident", incident.title], ...actionRows(rec), ["Executed by", approver]],
     confirmLabel: "Execute fix",
     variant: "btn-warn",
     danger: true,
   });
   if (!confirmed) return;
   await perform(`execute:${id}`, async () => {
-    const result = await post(`/api/incidents/${encodeURIComponent(id)}/execute`, {approver});
+    const result = await post(`/api/incidents/${encodeURIComponent(id)}/execute`, {approver, recommendation_revision: revision});
     if (result.status === "dry_run") toast(`Dry run: ${result.action} on ${result.target} was validated and not sent. Nothing changed.`, "warn");
     else if (result.status === "already_executed") toast(`${result.action} on ${result.target} already ran for this approval; it was not repeated.`);
     else toast(`Executed ${result.action} on ${result.target}. Aegis will verify recovery.`);
@@ -943,22 +1005,26 @@ async function investigateIncident(id) {
 }
 
 async function batchApprove() {
-  const pending = (state.incidents ?? []).filter((i) => i.status === "recommendation_pending").length;
-  if (!pending) {
+  // Exactly what the dialog lists is approved: incidents that arrive later are not in the request.
+  const pending = (state.incidents ?? []).filter((i) => i.status === "recommendation_pending" && i.data?.recommendation);
+  const approver = getApprover();
+  if (!pending.length) {
     toast("No incidents are waiting for approval.", "warn");
     return;
   }
   const confirmed = await confirmDialog({
-    title: `Approve ${pending} pending incident${pending === 1 ? "" : "s"}?`,
-    message: "Every incident with a valid pending recommendation is approved in one step. Execution stays a separate action.",
-    rows: [["Approver", getApprover()]],
-    confirmLabel: `Approve ${pending}`,
+    title: `Approve ${pending.length} pending incident${pending.length === 1 ? "" : "s"}?`,
+    message: "Only the actions listed here are approved. Execution stays a separate action.",
+    rows: [["Approver", approver], ...pending.map((i) => [i.title, `${describeFix(i.data.recommendation)} · ${i.id}`])],
+    confirmLabel: `Approve ${pending.length}`,
   });
   if (!confirmed) return;
   await perform("batch", async () => {
-    const result = await post("/api/incidents/batch/approve", {approver: getApprover()});
-    const skipped = pending - result.count;
-    toast(`Approved ${result.count} incident${result.count === 1 ? "" : "s"}${skipped > 0 ? `; ${skipped} skipped (changed or failed validation)` : ""}.`, skipped > 0 ? "warn" : "ok");
+    const incidents = pending.map((i) => ({id: i.id, recommendation_revision: i.recommendation_revision}));
+    const {count, skipped} = await post("/api/incidents/batch/approve", {approver, incidents});
+    const shown = skipped.slice(0, 3).map((entry) => `${entry.id}: ${entry.reason}`);
+    if (skipped.length > shown.length) shown.push(`and ${skipped.length - shown.length} more`);
+    toast(`Approved ${count} incident${count === 1 ? "" : "s"}${skipped.length ? `; ${skipped.length} not approved. ${shown.join(". ")}` : ""}.`, skipped.length ? "warn" : "ok");
   });
 }
 
@@ -1343,7 +1409,7 @@ async function loadRunbooks({poll}) {
 
 // ── Audit log ──────────────────────────────────────────────────────────────────
 const KNOWN_AUDIT_ACTIONS = [
-  "approve", "batch_approve", "execute", "execute_replayed", "execute_dry_run", "execute_failed",
+  "audit_export", "approve", "batch_approve", "execute", "execute_replayed", "execute_dry_run", "execute_failed",
   "execute_refused", "remediation_verified", "remediation_escalated", "chaos_inject", "investigate",
   "engine_run_once", "incident_resolve", "notification_test", "notification_pause", "notification_resume",
   "notification_resume_all", "notification_history_clear", "principal_create",
@@ -1368,11 +1434,10 @@ function auditRowHtml(entry) {
 }
 
 function auditBlockedHtml() {
-  return `<div class="state state-locked">${iconSvg("lock")}<h3>Audit log restricted</h3><p>Your role cannot read the audit trail. An approver or an admin can.</p></div>`;
+  return `<div class="state state-locked">${iconSvg("lock")}<h3>Audit log restricted</h3><p>Your role cannot read the audit trail. An auditor, approver or admin can.</p></div>`;
 }
 
 function renderAudit() {
-  // Reading the trail needs audit:read, which only approvers and admins hold.
   $("audit-filters").hidden = !can("audit:read");
   if (!can("audit:read")) {
     setText("audit-count", "—");
@@ -1783,6 +1848,10 @@ function parseRoute() {
 function applyRoute(initial) {
   const previous = state.route;
   const next = parseRoute();
+  if (state.session?.role === "auditor" && !auditorViews.has(next.name)) {
+    location.replace("#/incidents");
+    return;
+  }
   state.route = next;
   if (next.name !== "incidents" || next.id !== state.detail.id) state.detail = {id: next.name === "incidents" ? next.id : null, incident: null};
   for (const name of Object.keys(ROUTES)) $(`view-${name}`).hidden = name !== next.name;
@@ -1909,7 +1978,17 @@ function refresh({poll = false} = {}) {
   const name = state.route.name;
   inFlight = (async () => {
     try {
-      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog(), loadSession(), loadLicense()]);
+      await loadSession();
+      if (state.session?.role === "auditor") {
+        if (!auditorViews.has(name)) {
+          location.replace("#/incidents");
+          return;
+        }
+        // Settings retains only the local credential and sign-out controls.
+        if (name !== "settings") await VIEWS[name].load?.({poll});
+      } else {
+        await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog(), loadLicense()]);
+      }
       setConnection(true);
     } catch (error) {
       state.errors[name] = error;
@@ -1937,6 +2016,14 @@ const ACTIONS = {
   "batch-approve": () => batchApprove(),
   export: ({format}) => exportIncidents(format),
   download: ({url}) => download(url),
+  "audit-export": ({format}) => {
+    const params = new URLSearchParams({format});
+    for (const key of ["since", "until"]) {
+      const value = $(`audit-${key}`).value;
+      if (value) params.set(key, value);
+    }
+    return download(`/api/audit/export?${params}`);
+  },
   "run-once": () => runEngineOnce(),
   "setup-copy": () => copySetupCatalog(),
   "test-notification": ({destination}) => testNotification(destination),

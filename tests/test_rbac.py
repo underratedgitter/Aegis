@@ -1,10 +1,12 @@
 """Named principals, their roles, and the permissions enforced on the API."""
 
 import pytest
+from approvals import reviewed
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app, store
+from aegis.models import recommendation_revision
 from aegis.rbac import ROLE_PERMISSIONS, Permission, Role
 
 RECOMMENDATION = {
@@ -12,6 +14,7 @@ RECOMMENDATION = {
     "target": "checkout",
     "parameters": {"fault": "latency"},
 }
+REVISION = recommendation_revision(reviewed(RECOMMENDATION))
 ADMIN = {"Authorization": "Bearer admin-key"}
 
 
@@ -108,7 +111,7 @@ def test_approver_token_is_recorded_as_the_approver(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-approve/approve",
-        json={"approver": "someone-else"},
+        json={"approver": "someone-else", "recommendation_revision": REVISION},
         headers=_auth(token),
     )
 
@@ -131,7 +134,7 @@ def test_shared_key_keeps_the_typed_approver(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-shared/approve",
-        json={"approver": "tester"},
+        json={"approver": "tester", "recommendation_revision": REVISION},
         headers=ADMIN,
     )
 
@@ -296,7 +299,7 @@ def test_shared_key_approval_is_marked_unverified(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-unverified/approve",
-        json={"approver": "ada"},
+        json={"approver": "ada", "recommendation_revision": REVISION},
         headers=ADMIN,
     )
 
@@ -318,7 +321,7 @@ def test_token_approval_is_marked_verified(client):
 
     response = client.post(
         "/api/incidents/inc-rbac-verified/approve",
-        json={"approver": "someone-else"},
+        json={"approver": "someone-else", "recommendation_revision": REVISION},
         headers=_auth(token),
     )
 
@@ -339,7 +342,7 @@ def test_shared_key_resolution_and_execution_are_marked_unverified(client):
         headers=ADMIN,
     )
     refused = client.post(
-        "/api/incidents/inc-rbac-res/execute", json={"approver": "ada"}, headers=ADMIN
+        "/api/incidents/inc-rbac-res/execute", json={"approver": "ada", "recommendation_revision": REVISION}, headers=ADMIN
     )
 
     assert response.status_code == 200
@@ -357,7 +360,7 @@ def test_an_admin_erases_a_principals_audit_identity_and_the_erasure_is_audited(
     _pending("inc-erase-1")
     approved = client.post(
         "/api/incidents/inc-erase-1/approve",
-        json={"approver": "ada"},
+        json={"approver": "ada", "recommendation_revision": REVISION},
         headers=_auth(token),
     )
     assert approved.status_code == 200, approved.text
@@ -384,3 +387,42 @@ def test_erasing_audit_identity_is_admin_only_and_needs_a_known_principal(client
     assert client.post(url, headers=_auth(approver_token)).status_code == 403
     assert client.post(url).status_code == 401
     assert client.post("/api/principals/99999/audit-identity/erase", headers=ADMIN).status_code == 404
+
+
+def test_auditor_access_on_every_route(client):
+    token, _ = _create(client, "compliance", "auditor")
+    headers = _auth(token)
+    _pending("audit-route")
+    allowed = {
+        "/api/me", "/api/incidents", "/api/incidents/export",
+        "/api/incidents/{incident_id}", "/api/incidents/{incident_id}/postmortem",
+        "/api/audit", "/api/audit/export",
+    }
+    # These are public, session lifecycle, or independently authenticated endpoints.
+    separate = {
+        "/", "/healthz", "/readyz", "/metrics", "/openapi.json", "/docs",
+        "/docs/oauth2-redirect", "/redoc", "/auth/login", "/auth/callback", "/auth/logout",
+    }
+    seen = set()
+    for route in app.routes:
+        if route.path in separate or route.path == "/static":
+            continue
+        for method in route.methods:
+            url = route.path.format(incident_id="audit-route", destination="slack", principal_id=1)
+            response = client.request(method, url, headers=headers)
+            if method == "GET" and route.path in allowed:
+                seen.add(route.path)
+                expected = 409 if url.endswith("/postmortem") else 200
+            else:
+                expected = 403
+            assert response.status_code == expected, (method, url, response.text[:120])
+    assert seen == allowed
+    assert set(client.get("/api/me", headers=headers).json()["permissions"]) == {"incidents:read", "audit:read"}
+    event = client.get("/api/audit?action=audit_export", headers=headers).json()["entries"][0]
+    assert event["principal"] == "compliance" and event["request_id"]
+
+
+@pytest.mark.parametrize("role", ["viewer", "responder"])
+def test_audit_export_needs_audit_read(client, role):
+    token, _ = _create(client, "restricted", role)
+    assert client.get("/api/audit/export", headers=_auth(token)).status_code == 403

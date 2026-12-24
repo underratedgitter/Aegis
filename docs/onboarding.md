@@ -69,7 +69,8 @@ Everyone else gets a named principal, so the audit trail names a person:
 
 | Role | Give it to |
 |------|-----------|
-| `viewer` | Anyone who only needs to look |
+| `auditor` | Reviewers who need incidents and the audit log only |
+| `viewer` | Anyone who only needs operational dashboards |
 | `responder` | Whoever is on call and investigates or resolves incidents |
 | `approver` | Whoever may approve and execute fixes, and read the audit log |
 | `admin` | The people who manage principals and settings |

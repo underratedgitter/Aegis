@@ -1,13 +1,16 @@
 """The audit log is durable: it lives in SQLite, survives restarts, and is paged and filtered in SQL."""
 
 import pytest
+from approvals import reviewed
 from fastapi.testclient import TestClient
 
 from aegis import control_plane
 from aegis.control_plane import app, store
+from aegis.models import recommendation_revision
 from aegis.storage import Store
 
 RECOMMENDATION = {"action": "clear_fault", "target": "inventory", "parameters": {"fault": "dependency"}}
+REVISION = recommendation_revision(reviewed(RECOMMENDATION))
 
 
 @pytest.fixture
@@ -83,7 +86,7 @@ class TestAuditApi:
 
         response = client.post(
             "/api/incidents/inc-audit-1/approve",
-            json={"approver": "ops"},
+            json={"approver": "ops", "recommendation_revision": REVISION},
             headers={"X-Request-Id": "req-abc"},
         )
 
