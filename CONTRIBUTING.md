@@ -12,6 +12,19 @@ pip install -e '.[dev]'
 pytest -q
 ```
 
+**Intel Macs:** PyPI has no Intel macOS wheel for `cryptography` 49.0.0 or newer
+(pulled in by `pyjwt[crypto]`), so pip compiles it and fails if it finds no
+OpenSSL 3. With [Rust](https://rustup.rs) and the Xcode command line tools
+installed, this builds OpenSSL along with it, which takes a few minutes:
+
+```bash
+MATURIN_PEP517_ARGS='--features openssl-sys/vendored' pip install -e '.[dev]'
+```
+
+Don't pin an older `cryptography` to avoid the build: 48.0.1, the last version with
+an Intel wheel, has known vulnerabilities. To only run Aegis, use Docker
+(`make start`).
+
 Docker Desktop (or another Docker Engine with Compose) is only needed for the
 full stack and the end-to-end fault-injection proof.
 
