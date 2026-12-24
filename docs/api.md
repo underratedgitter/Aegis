@@ -2,7 +2,7 @@
 
 ## Useful API calls
 
-Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_API_KEY` is configured, because incidents, logs and metrics are customer data. The token is the shared `AEGIS_API_KEY` (an admin credential) or a named principal's token; the UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open (`/metrics` can be protected with `AEGIS_METRICS_TOKEN`). The control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
+Every `/api` endpoint, reads included, requires a bearer token or OIDC session whenever `AEGIS_API_KEY` is configured, because incidents, logs and metrics are customer data. The token is the shared `AEGIS_API_KEY` (an admin credential) or a named principal's token; the UI shell, `/healthz`, `/readyz`, `/metrics` and the API docs stay open (`/metrics` can be protected with `AEGIS_METRICS_TOKEN`). The control room asks for the key once and keeps it for the browser tab; the examples below assume the key is exported as in [Run Aegis](getting-started.md#run-aegis). Interactive API docs are served at <http://localhost:8000/docs> (with ReDoc at <http://localhost:8000/redoc>).
 
 ### Principals and roles
 
@@ -10,12 +10,13 @@ Every `/api` endpoint, reads included, requires a bearer token whenever `AEGIS_A
 
 | Role | Allowed |
 |------|---------|
+| `auditor` | Read and export incidents (including postmortems) and the audit log only. |
 | `viewer` | Read incidents, logs, metrics, catalog, engine status and notification health. |
 | `responder` | Viewer plus investigate and resolve incidents, force an engine cycle, and send Alertmanager webhooks. |
 | `approver` | Responder plus approve and execute remediations, and read the audit log. |
 | `admin` | Everything, including principals, chaos injection and notification settings. |
 
-`GET /api/me` returns the caller's name, role, source (`shared_key`, `token`, or `open` in demo mode) and permission list. The control room uses it to hide actions your role cannot perform, such as Approve or Execute; the permission checks themselves stay on the server, so a hidden button is a convenience, not the guarantee.
+`GET /api/me` returns the caller's name, role, source (`shared_key`, `token`, `oidc`, or `open` in demo mode) and permission list. The control room uses it to hide actions your role cannot perform, such as Approve or Execute; the permission checks themselves stay on the server, so a hidden button is a convenience, not the guarantee.
 
 ```bash
 # Who am I, and what may I do?
@@ -92,7 +93,8 @@ Other control-plane routes:
 - `POST /api/incidents/batch/approve` (requires key): Approve the listed incidents and no others: `{"approver": "...", "incidents": [{"id": "...", "recommendation_revision": "..."}]}` with 1 to 500 entries, each incident once. Every entry is checked as if approved on its own. The response has `approved` (ids), `count`, and `skipped` (`id` and `reason`) for entries that changed, are no longer pending, have no automated fix or are refused by the allowlist.
 - `POST /api/chaos` (requires key): Inject bounded faults into demo services (`service`, `fault`, `duration_seconds`, `intensity`).
 - `GET /api/license`: Whether this installation is on its trial, licensed or past either (`state`, `message`, `ends_at`, `days_left`, `customer`, `plan`, `license_id`); see [Licensing](licensing.md). It never returns the key.
-- `GET /api/audit` (requires key): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
+- `GET /api/audit/export?format=csv&since=2026-01-01&until=2026-01-31` requires `audit:read` (auditor, approver or admin). Both dates are optional and inclusive in UTC. The default JSON response contains `entries`, `count` and `exported_at`. Both formats stream newest first and include only ID, time, action, incident ID, approver, principal and actor verification. Known credential patterns are masked. CSV prefixes formula-like cells with an apostrophe. The server records `audit_export` before sending data and returns 503 if it cannot record the request. The download excludes that event and later IDs. Concurrent pruning may remove rows during a download.
+- `GET /api/audit` (requires `audit:read`): Audit trail entries, newest first, paged and filtered in SQL (`?limit=50&offset=0&action=&incident_id=&approver=`; `total` counts every match).
 - `GET /api/engine/status`: Engine heartbeat (last success, last error, consecutive failures, cycle counts, and `role`: `single`, or `leader`/`standby` when replicas share a PostgreSQL database) and the state of the Prometheus, Loki and LLM circuit breakers.
 - `GET /api/notifications/status`: Per-destination delivery counts, paused/active state, last success/failure times, the next scheduled quiet-window change (`pause_next_change`, with the earliest in `next_pause_change`), queue depth and worker state. It never returns endpoint URLs or credentials.
 - `GET /api/notifications/history`: The newest delivery outcomes (`?limit=20`, max 100; optional `destination=webhook|slack|pagerduty|opsgenie|teams|email`, `result=delivered|failed|dropped`, and `since`/`until` dates in `YYYY-MM-DD` form) for the Settings log. Payloads and endpoint details are not stored.

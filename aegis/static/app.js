@@ -235,9 +235,25 @@ function can(permission) {
   return !permissions || permissions.includes(permission);
 }
 
+const auditorViews = new Set(["incidents", "audit", "settings"]);
+
 async function loadSession() {
   try {
     state.session = await getJson("/api/me");
+    const auditor = state.session.role === "auditor";
+    for (const link of document.querySelectorAll(".nav a")) {
+      if (!auditorViews.has(link.dataset.route)) link.hidden = auditor;
+    }
+    for (const panel of document.querySelectorAll('#view-settings .panel:not([aria-labelledby="set-key-h"])')) {
+      panel.hidden = auditor;
+    }
+    $("approver").closest("label").hidden = auditor;
+    $("engine-status").hidden = auditor;
+    $("notification-status").hidden = auditor;
+    if (auditor) {
+      $("license-banner").hidden = true;
+      $("prom-banner").hidden = true;
+    }
   } catch {
     // A failed read keeps the last known permissions; polling tries again.
   }
@@ -1393,7 +1409,7 @@ async function loadRunbooks({poll}) {
 
 // ── Audit log ──────────────────────────────────────────────────────────────────
 const KNOWN_AUDIT_ACTIONS = [
-  "approve", "batch_approve", "execute", "execute_replayed", "execute_dry_run", "execute_failed",
+  "audit_export", "approve", "batch_approve", "execute", "execute_replayed", "execute_dry_run", "execute_failed",
   "execute_refused", "remediation_verified", "remediation_escalated", "chaos_inject", "investigate",
   "engine_run_once", "incident_resolve", "notification_test", "notification_pause", "notification_resume",
   "notification_resume_all", "notification_history_clear", "principal_create",
@@ -1418,11 +1434,10 @@ function auditRowHtml(entry) {
 }
 
 function auditBlockedHtml() {
-  return `<div class="state state-locked">${iconSvg("lock")}<h3>Audit log restricted</h3><p>Your role cannot read the audit trail. An approver or an admin can.</p></div>`;
+  return `<div class="state state-locked">${iconSvg("lock")}<h3>Audit log restricted</h3><p>Your role cannot read the audit trail. An auditor, approver or admin can.</p></div>`;
 }
 
 function renderAudit() {
-  // Reading the trail needs audit:read, which only approvers and admins hold.
   $("audit-filters").hidden = !can("audit:read");
   if (!can("audit:read")) {
     setText("audit-count", "—");
@@ -1830,6 +1845,10 @@ function parseRoute() {
 function applyRoute(initial) {
   const previous = state.route;
   const next = parseRoute();
+  if (state.session?.role === "auditor" && !auditorViews.has(next.name)) {
+    location.replace("#/incidents");
+    return;
+  }
   state.route = next;
   if (next.name !== "incidents" || next.id !== state.detail.id) state.detail = {id: next.name === "incidents" ? next.id : null, incident: null};
   for (const name of Object.keys(ROUTES)) $(`view-${name}`).hidden = name !== next.name;
@@ -1956,7 +1975,17 @@ function refresh({poll = false} = {}) {
   const name = state.route.name;
   inFlight = (async () => {
     try {
-      await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog(), loadSession(), loadLicense()]);
+      await loadSession();
+      if (state.session?.role === "auditor") {
+        if (!auditorViews.has(name)) {
+          location.replace("#/incidents");
+          return;
+        }
+        // Settings retains only the local credential and sign-out controls.
+        if (name !== "settings") await VIEWS[name].load?.({poll});
+      } else {
+        await Promise.all([VIEWS[name].load?.({poll}), loadEngineStatus(), loadNotificationStatus(), loadCatalog(), loadLicense()]);
+      }
       setConnection(true);
     } catch (error) {
       state.errors[name] = error;
@@ -1984,6 +2013,14 @@ const ACTIONS = {
   "batch-approve": () => batchApprove(),
   export: ({format}) => exportIncidents(format),
   download: ({url}) => download(url),
+  "audit-export": ({format}) => {
+    const params = new URLSearchParams({format});
+    for (const key of ["since", "until"]) {
+      const value = $(`audit-${key}`).value;
+      if (value) params.set(key, value);
+    }
+    return download(`/api/audit/export?${params}`);
+  },
   "run-once": () => runEngineOnce(),
   "setup-copy": () => copySetupCatalog(),
   "test-notification": ({destination}) => testNotification(destination),

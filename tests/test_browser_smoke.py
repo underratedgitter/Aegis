@@ -684,3 +684,42 @@ def test_approvals_and_execution_cover_what_the_dialog_shows(tmp_path):
                 browser.close()
     finally:
         _stop(process)
+
+
+def test_auditor_lands_on_incidents_and_can_download_the_audit_log(tmp_path):
+    chrome = chrome_or_skip()
+    process, base_url = _start_control_plane(tmp_path, "browser-admin-key")
+    try:
+        wait_for_health(base_url, process)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+            try:
+                admin = browser.new_page()
+                admin.add_init_script("sessionStorage.setItem('aegis-api-key', 'browser-admin-key')")
+                admin.goto(f"{base_url}/#/settings")
+                admin.locator("#principal-name").fill("reviewer")
+                admin.locator("#principal-role").select_option("auditor", timeout=5000)
+                admin.get_by_role("button", name="Create principal").click()
+                token = admin.locator("code.principal-token").inner_text()
+                page = browser.new_page()
+                page.add_init_script(f"sessionStorage.setItem('aegis-api-key', {json.dumps(token)})")
+                denied = []
+                page.on("response", lambda r: denied.append(r.url) if r.status == 403 else None)
+                page.goto(f"{base_url}/#/overview")
+                expect(page.locator("#view-incidents")).to_be_visible()
+                expect(page.locator("#batch-approve")).to_be_hidden()
+                expect(page.locator('[data-route="telemetry"]')).to_be_hidden()
+                page.locator('[data-route="audit"]').click()
+                expect(page.locator("#audit table")).to_be_visible()
+                with page.expect_download() as download:
+                    page.get_by_role("button", name="Export audit CSV").click()
+                assert download.value.suggested_filename == "aegis-audit.csv"
+                page.locator("#key-chip").click()
+                expect(page.locator("#session-role")).to_contain_text("reviewer (auditor)")
+                expect(page.locator("#run-once")).to_be_hidden()
+                expect(page.locator("#principal-form")).to_be_hidden()
+                assert not denied
+            finally:
+                browser.close()
+    finally:
+        _stop(process)

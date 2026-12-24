@@ -29,11 +29,19 @@ for a release before publishing details.
 Aegis is designed to be reachable by a local operator. It is not hardened for
 direct exposure to the public internet. Before running it anywhere shared:
 
-- **Set `AEGIS_API_KEY`.** With it, every `/api` route needs the key, including
-  the reads of incidents, logs, metrics and exports. Without it, every route (chaos,
-  approve, execute, resolve, notification controls, audit) is open to anyone
-  who can reach the port. Startup logs a `SECURITY WARNING` when it is unset.
-- **Keep `AEGIS_BIND_ADDR=127.0.0.1`** unless a reverse proxy sits in front.
+- **Set `AEGIS_API_KEY` and protect it as an admin credential.** Use named
+  bearer tokens or [OIDC sessions](docs/sso.md) for daily access. Without
+  the key, API role checks are off. The control CLI refuses this mode on a
+  non-loopback host unless `AEGIS_ALLOW_UNAUTHENTICATED=1` is set.
+- **Give reviewers the [auditor role](docs/api.md#principals-and-roles).**
+  It permits incident and audit reads and downloads across all services.
+  Incident evidence and the full audit view can contain sensitive data.
+  Keep credentials out of names, notes and telemetry. Protect downloaded
+  files like the database.
+- **Restrict access to public routes.** The UI shell, API documentation
+  and health probes do not require sign-in. Protect control-plane
+  `/metrics` separately with `AEGIS_METRICS_TOKEN`.
+- **Keep Compose's `AEGIS_BIND_ADDR=127.0.0.1`** unless a reverse proxy sits in front.
   That proxy should terminate TLS, enforce its own authentication and apply
   per-client rate limits. Set `AEGIS_FORWARDED_ALLOW_IPS` to the proxy's
   addresses: without it, Aegis's failed-key lockout and rate limits are keyed
@@ -61,7 +69,16 @@ LLM investigator, signature-verification flaws in notifications, injection
 through telemetry or incident fields rendered by the control room, and
 container escapes.
 
-The following are documented design limits rather than vulnerabilities:
-single-key authentication with no user accounts or RBAC; simulated faults and
-simulated scaling only; no built-in TLS (terminate it at a proxy); and the
-in-memory, per-process nature of the failed-key and request-rate counters.
+## Design limits
+
+- Roles apply globally. An approver can both approve and execute a reviewed
+  recommendation. A shared admin key cannot verify a typed operator name.
+  Aegis supports real service admin calls and optional Kubernetes changes.
+- SQLite and PostgreSQL audit rows are mutable. Retention can delete them
+  and identity erasure can remove client addresses. There is no tamper
+  detection. An action can succeed even if recording it fails. Audit
+  downloads require a recorded export request before streaming begins.
+  That entry does not prove the transfer finished.
+- OIDC sessions, failed-key counters and rate limits live in each process.
+  Group changes take effect at the next sign-in. Enforce MFA at the IdP.
+  Terminate TLS at a trusted proxy.

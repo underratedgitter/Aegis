@@ -144,7 +144,7 @@ Removing `aegis.db-wal` and `aegis.db-shm` matters: a write-ahead log left over 
 
 Give every operator their own principal instead of sharing `AEGIS_API_KEY`: the audit trail then names a person rather than a typed approver, and one credential can be revoked without disturbing anyone else. The shared key stays the bootstrap **admin** credential: keep it in your secret store, use it to create, rotate and disable principals, and for break-glass access when nobody can sign in. With `AEGIS_API_KEY` unset the control plane is an open demo (and refuses principal management with 503), so production always sets it.
 
-Pick the smallest role that does the job (matrix in [Principals and roles](api.md#principals-and-roles)): `viewer` for people who only look, `responder` for whoever investigates and resolves, `approver` for whoever may approve and execute fixes, `admin` for principals, chaos and notification settings. Remember that a `viewer` cannot read the audit log either, because reading it needs `audit:read`.
+Pick the smallest role that does the job (matrix in [Principals and roles](api.md#principals-and-roles)): `auditor` for incident and audit review, `viewer` for operational dashboards, `responder` for whoever investigates and resolves, `approver` for whoever may approve and execute fixes, `admin` for principals, chaos and notification settings. Remember that a `viewer` cannot read the audit log either, because reading it needs `audit:read`.
 
 ```bash
 # Mint a principal; the token is printed once and cannot be recovered.

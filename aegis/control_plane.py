@@ -8,13 +8,14 @@ import csv
 import io
 import json
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any
@@ -95,6 +96,7 @@ from aegis.postmortem import render_postmortem
 from aegis.rbac import (
     MAX_TOKEN_LENGTH,
     ROLE_PERMISSIONS,
+    TOKEN_PREFIX,
     VERIFIED_SOURCES,
     Permission,
     Principal,
@@ -102,6 +104,7 @@ from aegis.rbac import (
     hash_token,
     new_token,
 )
+from aegis.redact import redact_text
 from aegis.remediation import (
     RemediationError,
     RemediationExecutor,
@@ -219,6 +222,13 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
     The action it records has already happened, so a database error is logged loudly
     rather than turned into a failed response.
     """
+    try:
+        _write_audit(action, detail)
+    except DATABASE_ERRORS:
+        logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
+
+
+def _write_audit(action: str, detail: dict[str, Any]) -> int:
     client_ip, request_id = _audit_origin.get()
     principal = _audit_principal.get()
     if principal is not None and "principal" not in detail:
@@ -228,10 +238,8 @@ def _audit(action: str, detail: dict[str, Any]) -> None:
         detail = {**detail, "sub": subject}
     if "approver" in detail and "actor_verified" not in detail:
         detail = {**detail, "actor_verified": _audit_source.get() in VERIFIED_SOURCES}
-    try:
-        store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
-    except DATABASE_ERRORS:
-        logger.exception("audit entry %s could not be written: %s", log_safe(action), log_safe(detail))
+    return store.add_audit(action, detail, client_ip=client_ip, request_id=request_id)
+
 
 
 remediation = RemediationExecutor(
@@ -499,6 +507,7 @@ def _actor(http_request: Request, requested: str) -> tuple[str, bool]:
 
 
 # Reads expose incident history, logs and metrics, so they need at least the viewer role.
+INCIDENTS = [Depends(verify_api_key), Depends(require(Permission.INCIDENTS_READ))]
 READ = [Depends(verify_api_key), Depends(require(Permission.READ))]
 DESTINATION_PATTERN = "^(" + "|".join(DESTINATIONS) + ")$"
 AUDIT = [Depends(verify_api_key), Depends(require(Permission.AUDIT_READ))]
@@ -939,7 +948,7 @@ def _build_overview() -> OverviewResponse:
 
 CSV_CHUNK_BYTES = 64 * 1024
 
-@app.get("/api/incidents", dependencies=READ)
+@app.get("/api/incidents", dependencies=INCIDENTS)
 def list_incidents(page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200), status: str | None = Query(None, max_length=64), severity: str | None = Query(None, max_length=64), search: str | None = Query(None, max_length=200)) -> dict[str, Any]:
     """One page of incident summaries (no evidence history); GET /api/incidents/{id} has the rest."""
     incidents, total = store.query_incidents(
@@ -948,7 +957,7 @@ def list_incidents(page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=2
     return {"incidents": _summaries(incidents), "pagination": {"page": page, "limit": limit, "total": total, "pages": (total + limit - 1) // limit}}
 
 
-@app.get("/api/incidents/export", dependencies=READ)
+@app.get("/api/incidents/export", dependencies=INCIDENTS)
 def export_incidents(
     export_format: str = Query("json", alias="format", pattern="^(json|csv)$"),
 ) -> Any:
@@ -1040,7 +1049,7 @@ def batch_approve(request: BatchApprovalRequest, http_request: Request) -> dict[
     return {"approved": approved, "count": len(approved), "skipped": skipped}
 
 
-@app.get("/api/incidents/{incident_id}", dependencies=READ)
+@app.get("/api/incidents/{incident_id}", dependencies=INCIDENTS)
 def get_incident(
     incident_id: str,
     events_limit: int = Query(DEFAULT_EVENT_LIMIT, ge=1, le=1000),
@@ -1050,7 +1059,7 @@ def get_incident(
     return _incident_with_events(incident_id, events_limit, events_before)
 
 
-@app.get("/api/incidents/{incident_id}/postmortem", dependencies=READ)
+@app.get("/api/incidents/{incident_id}/postmortem", dependencies=INCIDENTS)
 def postmortem(incident_id: str) -> Response:
     """Download a Markdown postmortem for a resolved or closed incident."""
     incident = store.get_incident(incident_id)
@@ -1198,6 +1207,63 @@ def audit_log(
         limit=limit, offset=offset, action=action, incident_id=incident_id, approver=approver
     )
     return {"entries": entries, "total": total, "limit": limit, "offset": offset}
+
+
+@app.get("/api/audit/export", dependencies=[Depends(_bind_audit_origin), *AUDIT])
+def export_audit(
+    export_format: str = Query("json", alias="format", pattern="^(json|csv)$"),
+    since: date | None = None,
+    until: date | None = None,
+) -> StreamingResponse:
+    """Download audit metadata for inclusive UTC dates, newest first."""
+    if since and until and since > until:
+        raise HTTPException(status_code=422, detail="since must not be later than until")
+    start = since.isoformat() if since else None
+    end = until.isoformat() if until else None
+    try:
+        before = _write_audit("audit_export", {"format": export_format, "since": start, "until": end})
+    except DATABASE_ERRORS as exc:
+        raise HTTPException(status_code=503, detail="Could not record audit export") from exc
+    return StreamingResponse(
+        _audit_download(store.iter_audit(before, start, end), export_format),
+        media_type="text/csv" if export_format == "csv" else "application/json",
+        headers={"Content-Disposition": f'attachment; filename="aegis-audit.{export_format}"', "Cache-Control": "no-store"},
+    )
+
+
+def _audit_cell(value: str | int | None, csv_mode: bool) -> str | int | None:
+    if not isinstance(value, str):
+        return value
+    value = redact_text(re.sub(rf"{TOKEN_PREFIX}[A-Za-z0-9_-]{{43}}", "[redacted:token]", value))
+    if csv_mode and re.match(r"^[\s\ufeff]*[=+@\-\t\r\n]", value):
+        return "'" + value
+    return value
+
+
+def _audit_download(rows: Iterator[dict[str, str | int | None]], fmt: str) -> Iterator[str]:
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer, fieldnames=("id", "at", "action", "incident_id", "approver", "principal", "actor_verified")
+    )
+    if fmt == "csv":
+        writer.writeheader()
+    else:
+        buffer.write('{"entries": [')
+    count = 0
+    for row in rows:
+        entry = {key: _audit_cell(value, fmt == "csv") for key, value in row.items()}
+        if fmt == "csv":
+            writer.writerow(entry)
+        else:
+            buffer.write(("," if count else "") + json.dumps(entry))
+        count += 1
+        if buffer.tell() >= CSV_CHUNK_BYTES:
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate()
+    if fmt == "json":
+        buffer.write(f'], "exported_at": {json.dumps(utc_now())}, "count": {count}}}')
+    yield buffer.getvalue()
 
 
 # ─── Identity ─────────────────────────────────────────────────────────────────

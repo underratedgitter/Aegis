@@ -1477,15 +1477,15 @@ class Store:
         *,
         client_ip: str | None = None,
         request_id: str | None = None,
-    ) -> None:
+    ) -> int:
         """Durably record who did what; `detail` is kept whole, and its incident and approver are indexed."""
         detail = detail or {}
         incident_id = detail.get("incident_id")
         approver = detail.get("approver")
         with self.lock:
-            self.db.execute(
+            inserted = self.db.execute(
                 "INSERT INTO audit_log(at,action,incident_id,approver,client_ip,request_id,detail_json)"
-                " VALUES(?,?,?,?,?,?,?)",
+                " VALUES(?,?,?,?,?,?,?) RETURNING id",
                 (
                     utc_now(),
                     action,
@@ -1495,8 +1495,47 @@ class Store:
                     request_id,
                     json.dumps(detail, default=str),
                 ),
-            )
+            ).fetchone()
             self.db.commit()
+            return int(inserted["id"])
+
+    def iter_audit(
+        self, before: int, since: str | None, until: str | None
+    ) -> Iterator[dict[str, str | int | None]]:
+        """Page backwards from the export event, releasing the lock between batches."""
+        clauses = ["id < ?"]
+        bounds = []
+        if since:
+            clauses.append("at >= ?")
+            bounds.append(since)
+        if until:
+            # Timestamps are UTC ISO strings. Include the entire last calendar day.
+            clauses.append("at < ?")
+            bounds.append(until + "T24")
+        where = " AND ".join(clauses)
+        while True:
+            with self.lock:
+                rows = self.db.execute(
+                    f"SELECT id, at, action, incident_id, approver, detail_json FROM audit_log "
+                    f"WHERE {where} ORDER BY id DESC LIMIT 200",
+                    (before, *bounds),
+                ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                detail = json.loads(row["detail_json"])
+                principal = detail.get("principal")
+                verified = detail.get("actor_verified")
+                yield {
+                    "id": row["id"],
+                    "at": row["at"],
+                    "action": row["action"],
+                    "incident_id": row["incident_id"],
+                    "approver": row["approver"],
+                    "principal": principal if isinstance(principal, str) else None,
+                    "actor_verified": verified if isinstance(verified, bool) else None,
+                }
+            before = rows[-1]["id"]
 
     def audit_entries(
         self,

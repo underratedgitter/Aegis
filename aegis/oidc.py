@@ -108,13 +108,16 @@ class _Provider:
 
 
 def role_for_groups(groups: object, mapping: dict[str, Role], default: Role | None = None) -> Role | None:
-    """The most privileged role any of the groups maps to; `default` (None: no access) when none does."""
+    """Auditor takes precedence, then the highest mapped role; `default` (None: no access) when none does."""
     if isinstance(groups, str):
         groups = [groups]
     if not isinstance(groups, list):
         return default
     order = list(Role)
     granted = [mapping[group] for group in groups if isinstance(group, str) and group in mapping]
+    # A reviewer may also belong to an operations group. Never combine those grants.
+    if Role.AUDITOR in granted:
+        return Role.AUDITOR
     return max(granted, key=order.index, default=default)
 
 

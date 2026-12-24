@@ -1060,3 +1060,15 @@ class TestOffByDefault:
         paths = plain.get("/openapi.json").json()["paths"]
 
         assert not [path for path in paths if path.startswith("/auth")]
+
+
+def test_auditor_group_stays_read_only_even_with_other_groups(client, idp, monkeypatch):
+    settings = _settings(oidc_role_mapping_raw=MAPPING + ",reviewers=auditor")
+    monkeypatch.setattr(
+        control_plane, "oidc_client",
+        OidcClient(settings, http=httpx.Client(transport=httpx.MockTransport(idp.handler))),
+    )
+    _sign_in(client, idp, groups=["aegis-admins", "reviewers"])
+    assert client.get("/api/me").json()["role"] == "auditor"
+    assert client.get("/api/audit/export").status_code == 200
+    assert client.post("/api/engine/run-once", headers=_csrf(client)).status_code == 403

@@ -19,8 +19,9 @@ MAX_TOKEN_LENGTH = 256
 
 
 class Role(StrEnum):
-    """What a credential may do, from least to most privileged."""
+    """What a credential may do, with auditor reserved for read-only review."""
 
+    AUDITOR = "auditor"
     VIEWER = "viewer"
     RESPONDER = "responder"
     APPROVER = "approver"
@@ -30,6 +31,7 @@ class Role(StrEnum):
 class Permission(StrEnum):
     """One API capability. Roles are sets of these, and anything not granted is denied."""
 
+    INCIDENTS_READ = "incidents:read"
     READ = "read"
     INVESTIGATE = "investigate"
     RESOLVE = "resolve"
@@ -54,6 +56,7 @@ _RESPONDER_PERMISSIONS = frozenset(
 )
 
 ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
+    Role.AUDITOR: frozenset({Permission.INCIDENTS_READ, Permission.AUDIT_READ}),
     Role.VIEWER: frozenset({Permission.READ}),
     Role.RESPONDER: _RESPONDER_PERMISSIONS,
     Role.APPROVER: _RESPONDER_PERMISSIONS
@@ -78,7 +81,8 @@ class Principal:
 
     def can(self, permission: Permission) -> bool:
         """Whether this principal's role grants ``permission``."""
-        return permission in ROLE_PERMISSIONS[self.role]
+        grants = ROLE_PERMISSIONS[self.role]
+        return permission in grants or (permission == Permission.INCIDENTS_READ and Permission.READ in grants)
 
 
 def new_token() -> str:
