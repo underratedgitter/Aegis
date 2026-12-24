@@ -35,6 +35,9 @@ os.environ.pop("AEGIS_DATABASE_URL", None)
 os.environ.pop("AEGIS_SERVICE_KEY", None)
 # Nor trust a developer's proxy setting.
 os.environ.pop("AEGIS_FORWARDED_ALLOW_IPS", None)
+# Nor talk to a developer's AI gateway.
+os.environ.pop("OPENAI_BASE_URL", None)
+os.environ.pop("AEGIS_OPENAI_CA_FILE", None)
 
 
 @pytest.fixture(autouse=True)

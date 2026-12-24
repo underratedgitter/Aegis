@@ -164,6 +164,22 @@ def test_the_control_plane_gets_a_writable_log_and_tmp_volume():
     assert {"logs", "tmp"} <= mounts
 
 
+def test_the_commented_ai_gateway_settings_and_mount_work_once_uncommented():
+    def uncommented(name: str) -> list[dict]:
+        text = (MANIFEST_DIR / name).read_text()
+        pattern = r"(?m)^( *)# (OPENAI_BASE_URL:|AEGIS_OPENAI_CA_FILE:|- name: openai-ca|  (?: *)(?:mountPath|readOnly|configMap|name): ?)"
+        return [document for document in yaml.safe_load_all(re.sub(pattern, r"\1\2", text)) if document]
+
+    config = uncommented("configmap.yaml")[0]["data"]
+    pod = next(d for d in uncommented("control-plane.yaml") if d["kind"] == "Deployment")["spec"]["template"]["spec"]
+    mount = pod["containers"][0]["volumeMounts"][-1]
+
+    assert mount == {"name": "openai-ca", "mountPath": "/etc/aegis/openai-ca", "readOnly": True}
+    assert pod["volumes"][-1] == {"name": "openai-ca", "configMap": {"name": "aegis-openai-ca"}}
+    assert config["AEGIS_OPENAI_CA_FILE"] == f"{mount['mountPath']}/ca.crt"
+    assert Settings(openai_base_url=config["OPENAI_BASE_URL"]).openai_address == "https://ai-gateway.example.com/v1"
+
+
 def _secret_refs(deployment: dict) -> set[str]:
     sources = _containers(deployment)[0]["envFrom"]
     return {source["secretRef"]["name"] for source in sources if "secretRef" in source}

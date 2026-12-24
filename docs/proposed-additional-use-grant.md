@@ -1,13 +1,14 @@
 # Proposed Additional Use Grant (draft for review)
 
 **Status: draft. Not in force.** `LICENSE` is unchanged and still says `Additional Use Grant: None`, so
-production use currently needs a commercial license. This page proposes wording for the licensor to
-review. It is not legal advice: have a lawyer read it before it goes into `LICENSE`.
+all production use currently needs a commercial license, including during the 30-day trial the control
+room shows. This page proposes wording for the licensor to review. It is not legal advice: have a
+lawyer read it before it goes into `LICENSE`.
 
 ## Intent
 
-- Small teams run Aegis in production for free, for their own operations.
-- Above that size, or when reselling Aegis, a commercial license is needed.
+- Any organization may run Aegis in production for 30 days, once, to decide whether to buy it.
+- After that, production use needs a commercial license.
 - Non-production use (evaluation, development, testing) stays free, as BUSL-1.1 already allows.
 
 ## Proposed text
@@ -16,50 +17,47 @@ Replace the `Additional Use Grant:` line in the `LICENSE` parameters with:
 
 ```text
 Additional Use Grant: You may make production use of the Licensed Work for the
-                      internal operations of your organization, provided that
-                      (a) you and your Affiliates together have no more than
-                      [25] employees and individual contractors, and
-                      (b) you do not offer the Licensed Work, or a service whose
-                      value derives substantially from it, to third parties as
-                      a hosted, managed or embedded product.
+                      internal operations of your organization for one period
+                      of [30] consecutive days, provided that you do not offer
+                      the Licensed Work, or a service whose value derives
+                      substantially from it, to third parties as a hosted,
+                      managed or embedded product.
+
+                      The period starts on the date you or any of your
+                      Affiliates first make production use of any version of
+                      the Licensed Work. It does not restart with a new
+                      version, installation or database.
 
                       "Affiliates" means any entity that controls, is
                       controlled by, or is under common control with you.
-                      Headcount is measured on the date you first deploy a
-                      version of the Licensed Work and again on each
-                      anniversary of that date.
 
-                      Use outside this grant needs a commercial license from
-                      the Licensor. Exceeding the limit in (a) ends the grant
-                      for your organization after a [90]-day cure period,
-                      during which you may keep running the Licensed Work
-                      while you obtain a commercial license or stop
-                      production use.
+                      Any other production use needs a commercial license
+                      from the Licensor.
 ```
 
-The bracketed numbers are placeholders for the licensor to decide.
+The bracketed number is a placeholder for the licensor to decide. Keep it equal to `TRIAL_DAYS` in
+`aegis/license.py`.
 
 ## Decisions for the licensor
 
-1. **Size measure and limit.** Headcount is simple to check and hard to game, but a one-person
-   company with a large cloud bill is "small" under it. Alternatives: annual revenue, or the
-   number of monitored services or nodes. Headcount is proposed.
-2. **Hosted and managed use.** Clause (b) blocks resale as a service (the main commercial
-   risk). Decide whether consultants who run Aegis for a client's own systems are covered:
-   as drafted, they are not, and the client's headcount counts.
-3. **Cure period.** 90 days avoids a surprise cut-off for a team that grows past the limit.
-   Shorten or remove it if you prefer a hard limit.
-4. **Versions already published.** BUSL-1.1 applies per version. A grant added now covers
-   only versions published with it. Versions published under `Additional Use Grant: None` keep
-   that wording until each converts to Apache-2.0 on its Change Date.
-5. **Commercial license.** The terms, price and contact path are not drafted here. The README
-   and `LICENSE` point to the project's GitHub page for now.
-6. **Contributions.** If outside contributions are accepted, check that the contribution terms
-   let the licensor relicense them.
+1. **Two clocks.** The grant counts from first production use. The control room counts from the first
+   start on a database, which may be an evaluation, and starts again on a new database. The
+   `LICENSE` text decides what is allowed; the counter is only a reminder.
+2. **Hosted and managed use.** The grant excludes offering Aegis to third parties. Decide whether
+   consultants may run a trial on a client's own systems: as drafted, the client must run it.
+3. **Versions already published.** BUSL-1.1 applies per version. A grant added now covers only
+   versions published with it. Versions published under `Additional Use Grant: None` keep that
+   wording until each converts to Apache-2.0 on its Change Date.
+4. **Commercial license.** The agreement a customer signs is not drafted here. It should cover the
+   term, fees, support, warranty, liability and what happens at expiry, since the software itself
+   keeps running.
+5. **Contributions.** If outside contributions are accepted, check that the contribution terms let
+   the licensor relicense them.
 
 ## How to adopt it
 
-1. Settle the open numbers and have the text reviewed.
-2. Edit the `Additional Use Grant:` line in `LICENSE` (the licensor's change, not an automated one).
-3. Update the "Production use" bullet in the README License section, which describes the old terms.
+1. Settle the open number and have the text reviewed.
+2. Edit the `Additional Use Grant:` line in `LICENSE` (the licensor's change, not an automated one)
+   and the matching assertion in `tests/test_release.py`.
+3. Add the production trial to the README License section, `docs/licensing.md` and the product page.
 4. Record it in the changelog and tag a release. The grant applies from that release on.

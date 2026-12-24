@@ -179,8 +179,8 @@ The engine is built to keep running when its dependencies do not.
 - **Blind engine is degraded.** While any signal is unreadable the engine reports `degraded` (reason lists the signals) even though its loop is healthy, and `/api/engine/status` exposes every signal's state under `signals`.
 - **One failure does not stop the loop.** Each rule is evaluated independently; engine errors are logged (with traceback) and the next cycle runs after `AEGIS_POLL_SECONDS` (minimum 1 s). A crashed investigation records an `agent_error` event and returns the incident to `open`. Incidents left in `investigating` by a restart are investigated again at startup.
 - **Bounded concurrency.** Each cycle reads its signals in parallel on at most 8 threads (results are evaluated in catalog order, so incidents do not depend on which read returns first), and at most 4 investigations run at once; the rest queue. Investigations still queued at shutdown are dropped and resume on the next start, because their incidents are still `investigating`.
-- **Redacted before it leaves.** Everything sent to the model (the incident summary and every tool result) passes through `aegis/redact.py` first: email addresses, IPv4 and IPv6 addresses, bearer and `Authorization` credentials, JWTs, common API key formats, `password=`/`token=`/`api_key=` style values and 32+ character hex strings become `[redacted:<kind>]`. It is a pattern filter, not a guarantee: a secret with no recognisable shape gets through, and internal addresses the model might have used are hidden too. There is no switch to turn it off, and no deterministic-only "LLM off" indicator yet: leaving `OPENAI_API_KEY` unset (and `AEGIS_AI_PROVIDER` off `ollama`) keeps every investigation local, and the same filter applies whichever provider answers. The stored incident evidence and logs are not redacted.
-- **AI providers.** `AEGIS_AI_PROVIDER` picks who answers the tool-calling investigation. `auto` (default) and `openai` use OpenAI only while `OPENAI_API_KEY` is set; `ollama` uses the server at `AEGIS_OLLAMA_URL` with `AEGIS_OLLAMA_MODEL` (OpenAI-compatible `/v1/chat/completions`, no credentials sent, and the model must support tool calling) and is never chosen implicitly; `none` always runs the deterministic investigator. The provider only returns text and tool requests: tool allowlist, redaction, budgets, circuit breaker, validation against the remediation allowlist and human approval are in the investigator and identical for every provider. The Ollama server is trusted with the same redacted prompts OpenAI would see, so point it at a host you control; it is not retried, and an unreachable server falls back to the local investigator like any other failure.
+- **Redacted before it leaves.** Everything sent to the model (the incident summary and every tool result) passes through `aegis/redact.py` first: email addresses, IPv4 and IPv6 addresses, bearer and `Authorization` credentials, JWTs, common API key formats, `password=`/`token=`/`api_key=` style values and 32+ character hex strings become `[redacted:<kind>]`. It is a pattern filter, not a guarantee: a secret with no recognisable shape gets through, and internal addresses the model might have used are hidden too. There is no switch to turn it off. Settings → AI requests, `GET /api/ai` and the startup log say where requests go: leaving `OPENAI_API_KEY` unset (and `AEGIS_AI_PROVIDER` off `ollama`) keeps every investigation local, and the same filter applies whichever provider answers. The stored incident evidence and logs are not redacted.
+- **AI providers.** `AEGIS_AI_PROVIDER` picks who answers the tool-calling investigation. `auto` (default) and `openai` use OpenAI, or the gateway in `OPENAI_BASE_URL`, only while `OPENAI_API_KEY` is set; `ollama` uses the server at `AEGIS_OLLAMA_URL` with `AEGIS_OLLAMA_MODEL` (OpenAI-compatible `/v1/chat/completions`, no credentials sent, and the model must support tool calling) and is never chosen implicitly; `none` always runs the deterministic investigator. The provider only returns text and tool requests: tool allowlist, redaction, budgets, circuit breaker, validation against the remediation allowlist and human approval are in the investigator and identical for every provider. The Ollama server is trusted with the same redacted prompts OpenAI would see, so point it at a host you control; it is not retried, and an unreachable server falls back to the local investigator like any other failure.
 - **Bounded LLM investigator.** With a provider configured, each request times out after 20 s (one SDK retry for OpenAI), the whole investigation has a 60 s budget, at most 6 tool rounds with 8 tool calls each, tool results are cut to 8,000 characters and the whole prompt to 60,000. Any breach, malformed answer, or recommendation outside the remediation allowlist falls back to the local investigator, and the reason is stored as `fallback_reason`. Tool errors are returned to the model rather than aborting. Logs, metrics and runbooks are treated as untrusted input: the system prompt says so, the metrics tool takes only the names of Aegis's own queries (no PromQL), the logs tool returns just `ts`, `level`, `service`, `message`, `status`, `duration_ms`, `fault` and `dependency` (values cut to 200 characters; request ids and routes are left out), `read_runbook` accepts only the runbooks that exist, and `find_similar_incidents` takes only a limit and returns finished incidents: those with the same root cause first, then related ones. Client-supplied `X-Request-Id` values are kept only if they are 1-64 characters of letters, digits, `.`, `_` or `-`. `fallback_reason` holds the error class (and HTTP status), not library error text.
 - **Incident memory.** An investigation and the incident page list finished incidents with the same root cause, newest first. Free places go to incidents with another root cause that read alike, ranked by the words their summaries (signal, hypothesis, fix, outcome) share with this incident (BM25, no model; at least two words in common, among the newest 500). They are labelled with their root cause and are context only: the deterministic investigator's recommendation does not depend on them.
 - **No stuck incidents.** An `open` incident resolves after `AEGIS_RESOLUTION_CYCLES` quiet cycles. A `recommendation_pending` incident whose signal has also been quiet that long resolves too, with a `recommendation_expired` event, because nobody needs to approve a fix for a problem that is gone; an approval that lands first wins. `investigating`, `approved` and `executing` incidents never auto-resolve: an approved action is an operator's committed decision and an executing one is mid-flight, so they stay until executed or closed with `POST /api/incidents/{id}/resolve`. An unreadable signal never expires or resolves anything.
@@ -190,6 +190,55 @@ The engine is built to keep running when its dependencies do not.
 - **Notifications never block.** Delivery runs on one bounded background queue (100 events) and thread per destination, so a hung receiver cannot delay the others; it retries transport errors, HTTP 5xx and 429 with exponential backoff, and drops events with a warning if a receiver stops reading. The engine and request path only enqueue.
 
 These limits are constants in `aegis/telemetry.py`, `aegis/agent.py`, `aegis/remediation.py` and `aegis/notifications.py`.
+
+## Use a company AI gateway
+
+By default Aegis sends AI requests to the public OpenAI service, and only while `OPENAI_API_KEY` is set. If your
+company allows AI calls only through its own gateway or private cloud endpoint, give Aegis that address. The
+gateway must offer the OpenAI **Chat Completions** interface with tool calling (`POST <address>/chat/completions`,
+key sent as `Authorization: Bearer`); the Responses interface alone is not enough, nor is an address that needs a
+query such as `?api-version=`.
+
+Example: Example Corp runs a gateway at `ai-gateway.example.com`, with a certificate from its own authority, and
+calls its approved model `corp-gpt`. In `.env`:
+
+```dotenv
+OPENAI_API_KEY=the-key-your-gateway-team-issued
+OPENAI_MODEL=corp-gpt
+OPENAI_BASE_URL=https://ai-gateway.example.com/v1
+AEGIS_OPENAI_CA_FILE=/etc/aegis/openai-ca/ca.crt
+```
+
+Mount the certificate file with a `docker-compose.override.yml`:
+
+```yaml
+services:
+  control:
+    volumes:
+      - ./example-corp-ca.crt:/etc/aegis/openai-ca/ca.crt:ro
+```
+
+After a restart, the log and Settings → AI requests say `AI requests go to your company's gateway at
+ai-gateway.example.com.` On Kubernetes, put the key in `aegis-secrets` and the certificate in a ConfigMap:
+
+```bash
+kubectl -n aegis create configmap aegis-openai-ca --from-file=ca.crt=example-corp-ca.crt
+# Helm: this sets both settings and mounts the certificate.
+helm upgrade aegis deploy/helm/aegis --namespace aegis --reset-then-reuse-values \
+  --set openai.baseUrl=https://ai-gateway.example.com/v1 --set openai.caConfigMap=aegis-openai-ca \
+  --set config.OPENAI_MODEL=corp-gpt
+# Kustomize: uncomment the two settings in deploy/k8s/base/configmap.yaml and the openai-ca mount and
+# volume in deploy/k8s/base/control-plane.yaml, and set OPENAI_MODEL in the ConfigMap.
+```
+
+- **Address.** Include the path the gateway expects, usually `/v1`. It must be https (http only for `localhost`,
+  `127.0.0.1` or `::1`) and hold no user name, password, query or fragment; startup fails otherwise.
+- **Certificate.** Leave `AEGIS_OPENAI_CA_FILE` empty for a publicly trusted certificate. When it is set, only the
+  authorities in that file are trusted, and only for these requests. Certificate checks cannot be switched off.
+- **Key.** It goes to the configured address only. Redirects are never followed, and the key is removed from error text.
+- **Proxy.** `HTTPS_PROXY` and `NO_PROXY` are honoured as before, except that requests to this computer never use a proxy.
+- **Failure.** If the gateway fails, times out or answers in another format, the built-in rules investigate, and the
+  incident page shows the reason.
 
 ## Releases
 

@@ -130,6 +130,10 @@ spec:
               mountPath: /var/log/aegis
             - name: tmp
               mountPath: /tmp
+            # For AEGIS_OPENAI_CA_FILE (configmap.yaml): uncomment here and under volumes.
+            # - name: openai-ca
+            #   mountPath: /etc/aegis/openai-ca
+            #   readOnly: true
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -138,3 +142,6 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        # - name: openai-ca
+        #   configMap:
+        #     name: aegis-openai-ca
