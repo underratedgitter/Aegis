@@ -1,10 +1,13 @@
 """Incident listing, export, overview and the engine read the whole table, not a truncated slice."""
 
+import csv
+import io
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
+from aegis import control_plane
 from aegis.control_plane import app, store
 from aegis.incidents import IncidentEngine
 from aegis.settings import Settings
@@ -211,6 +214,47 @@ class TestApi:
         investigated = store.investigated_count()
         assert after["agent_assisted_rate"] == round(investigated / total, 2)
         assert len(after["incidents"]) == 12
+
+
+class TestCsvExportFormulas:
+    @pytest.fixture
+    def api(self, store, monkeypatch):
+        monkeypatch.setattr(control_plane, "store", store)
+        monkeypatch.setattr(control_plane.engine, "store", store)
+        monkeypatch.setattr(control_plane.engine, "_spawn_investigation", lambda incident_id: None)
+        monkeypatch.setattr(control_plane, "API_KEY", "test-admin")
+        return TestClient(app, headers={"Authorization": "Bearer test-admin"})
+
+    @staticmethod
+    def exported(api):
+        response = api.get("/api/incidents/export?format=csv")
+        assert response.status_code == 200
+        return list(csv.DictReader(io.StringIO(response.text, newline="")))
+
+    def test_alert_summaries_are_quoted_in_csv_and_raw_in_json(self, api):
+        formulas = ['=HYPERLINK("http://example.invalid","x")', "+1+1", "-1+1", "@SUM(A1)", "\ufeff=1+1"]
+        ordinary = ["Error rate above 5%", "p95 = 2s - checkout@eu"]
+        alerts = [
+            {"labels": {"alertname": f"Formula{n}"}, "annotations": {"summary": title}}
+            for n, title in enumerate(formulas + ordinary)
+        ]
+        assert api.post("/api/v1/alertmanager", json={"alerts": alerts}).json()["opened"] == len(alerts)
+
+        assert [row["title"] for row in self.exported(api)] == ["'" + t for t in formulas] + ordinary
+        incidents = api.get("/api/incidents/export?format=json").json()["incidents"]
+        assert [incident["title"] for incident in incidents] == formulas + ordinary
+
+    def test_leading_whitespace_and_every_text_column_are_quoted(self, api, store):
+        # The Alertmanager route strips summaries, so these are stored directly.
+        titles = [" =1+1", " \t@x", "\t1", "\r1", "\n1"]
+        for n, title in enumerate(titles):
+            store.upsert_incident(f"inc-{n}", title, "high", f"=root-{n}", {})
+
+        rows = self.exported(api)
+
+        assert [row["title"] for row in rows] == ["'" + t for t in titles]
+        assert [row["root_cause_key"] for row in rows] == [f"'=root-{n}" for n in range(len(titles))]
+        assert [row["id"] for row in rows] == [f"inc-{n}" for n in range(len(titles))]
 
 
 class TestEngineSeesEveryActiveIncident:
