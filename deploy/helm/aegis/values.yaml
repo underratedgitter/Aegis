@@ -7,7 +7,8 @@
 
 image:
   repository: ghcr.io/underratedgitter/aegis
-  # Defaults to the chart's appVersion.
+  # Defaults to the chart's appVersion. The published 2.3.0 image does not suit this chart: until
+  # the next release, build your own (docs/kubernetes.md, "Build the image").
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -23,9 +24,9 @@ secrets:
   # AEGIS_OIDC_CLIENT_SECRET, ...). Only the control plane reads it.
   existingSecret: aegis-secrets
   # Holds AEGIS_SERVICE_KEY, the credential sent to services' admin APIs. It must differ from
-  # AEGIS_API_KEY, and services must never be given the admin key. Create this Secret only if
-  # catalog.content gives a service an admin_url: the pod then waits for it. Otherwise it is
-  # loaded when it exists and ignored when it does not.
+  # AEGIS_API_KEY, and services must never be given the admin key. With a catalog of your own the
+  # pod waits for this Secret, unless catalog.hasAdminUrl is false: it is then loaded when it
+  # exists and ignored when it does not.
   existingServiceSecret: aegis-service-secrets
   # Further Secret names to load into the control plane's environment.
   extra: []
@@ -75,6 +76,11 @@ kubernetesRemediation:
 # which expects the demo services this chart does not deploy.
 catalog:
   content: ""
+  # Whether a service in your catalog has an admin_url, so that Aegis needs AEGIS_SERVICE_KEY. The
+  # chart does not read the catalog to find out. Unset, it assumes so for catalog.content and for
+  # config.AEGIS_CATALOG_PATH. Set false if no service has one, or the pod waits for a Secret you do
+  # not need. Set true if a service has one and AEGIS_CATALOG_PATH comes from a Secret.
+  hasAdminUrl: null
 
 persistence:
   size: 1Gi
@@ -147,19 +153,21 @@ networkPolicy:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: ingress-nginx
-  # Empty leaves outgoing connections open. List NetworkPolicy egress rules to allow only those;
-  # DNS (port 53) is added for you. Name everything Aegis calls: Prometheus, Loki, services'
-  # admin_url, notification receivers, the AI provider, the single sign-on issuer, PostgreSQL and,
-  # with kubernetesRemediation, the API server. Ports are the pods' ports, not the Services'.
-  # egress:
-  #   - to:
-  #       - namespaceSelector:
-  #           matchLabels:
-  #             kubernetes.io/metadata.name: monitoring
-  #     ports:
-  #       - {protocol: TCP, port: 9090}
-  #       - {protocol: TCP, port: 3100}
-  egress: []
+  # Outgoing connections stay open until this is enabled; then only DNS (port 53, added for you) and
+  # the rules, NetworkPolicy egress rules, are allowed. Name everything Aegis calls: Prometheus,
+  # Loki, services' admin_url, notification receivers, the AI provider, the single sign-on issuer,
+  # PostgreSQL and, with kubernetesRemediation, the API server. Ports are the pods' ports, not the
+  # Services'.
+  egress:
+    enabled: false
+    # - to:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: monitoring
+    #   ports:
+    #     - {protocol: TCP, port: 9090}
+    #     - {protocol: TCP, port: 3100}
+    rules: []
 
 resources:
   requests:

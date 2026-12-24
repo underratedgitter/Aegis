@@ -1,7 +1,11 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $egress := .Values.networkPolicy.egress | default dict }}
+{{- if and $egress.enabled (not $egress.rules) }}
+{{- fail "networkPolicy.egress.rules is empty: list what Aegis may connect to, or set networkPolicy.egress.enabled=false" }}
+{{- end }}
 # Limits what can reach the control plane to its HTTP port, from the peers listed in
 # networkPolicy.ingressFrom (any source when the list is empty). Egress is not restricted unless
-# networkPolicy.egress lists rules; DNS is then allowed as well, or no host name would resolve.
+# networkPolicy.egress is enabled; DNS is then allowed as well, or no host name would resolve.
 # Needs a CNI that enforces NetworkPolicy.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -15,7 +19,7 @@ spec:
       {{- include "aegis.selector" (dict "ctx" . "component" "control") | nindent 6 }}
   policyTypes:
     - Ingress
-    {{- if .Values.networkPolicy.egress }}
+    {{- if $egress.enabled }}
     - Egress
     {{- end }}
   ingress:
@@ -26,7 +30,7 @@ spec:
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-  {{- with .Values.networkPolicy.egress }}
+  {{- if $egress.enabled }}
   egress:
     # To any address: cluster DNS may be a pod, a node-local cache or a server outside the cluster.
     - ports:
@@ -34,6 +38,6 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- toYaml . | nindent 4 }}
+    {{- toYaml $egress.rules | nindent 4 }}
   {{- end }}
 {{- end }}

@@ -18,6 +18,8 @@ import pytest
 import yaml
 from pod_security import pod_specs, restricted_violations
 
+from aegis.catalog import load_catalog
+
 ROOT = Path(__file__).resolve().parent.parent
 CHART = ROOT / "deploy/helm/aegis"
 TEMPLATES = CHART / "templates"
@@ -34,7 +36,8 @@ EVERYTHING_ON = (
     "--set", "prometheusRule.enabled=true",
     "--set", "serviceMonitor.enabled=true",
     "--set", "networkPolicy.enabled=true",
-    "--set-json", 'networkPolicy.egress=[{"ports":[{"protocol":"TCP","port":443}]}]',
+    "--set", "networkPolicy.egress.enabled=true",
+    "--set-json", 'networkPolicy.egress.rules=[{"ports":[{"protocol":"TCP","port":443}]}]',
     "--set", "kubernetesRemediation.enabled=true",
     "--set", "kubernetesRemediation.namespaces={shop}",
     "--set", "secrets.existingMetricsSecret=aegis-metrics",
@@ -90,7 +93,8 @@ class TestChartFiles:
         assert VALUES["prometheusRule"]["enabled"] is False
         assert VALUES["serviceMonitor"]["enabled"] is False
         assert VALUES["networkPolicy"]["enabled"] is False
-        assert VALUES["networkPolicy"]["egress"] == []
+        assert VALUES["networkPolicy"]["egress"] == {"enabled": False, "rules": []}
+        assert VALUES["catalog"]["hasAdminUrl"] is None
         assert VALUES["persistence"]["fixOwnership"] is False
         assert VALUES["secrets"]["existingMetricsSecret"] == ""
         assert VALUES["prometheusRule"]["job"] == ""
@@ -155,9 +159,23 @@ class TestChartFiles:
         assert re.findall(r"- alert: (\w+)", chart) == re.findall(r"- alert: (\w+)", shipped)
 
 
-def _template(*arguments: str, release: str = "aegis") -> list[dict]:
+def _refused(*arguments: str) -> str:
+    """The error of a `helm template` that must fail."""
     result = subprocess.run(
-        [str(HELM), "template", release, str(CHART), *arguments],
+        [str(HELM), "template", "aegis", str(CHART), *arguments], capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    return result.stderr
+
+
+def _names(error: str, value: str) -> bool:
+    """Whether Helm's schema error names a value; Helm 3 and 4 write its path differently."""
+    return value in error or f"/{value.replace('.', '/')}" in error
+
+
+def _template(*arguments: str, release: str = "aegis", chart: Path = CHART) -> list[dict]:
+    result = subprocess.run(
+        [str(HELM), "template", release, str(chart), *arguments],
         capture_output=True,
         text=True,
         check=False,
@@ -492,7 +510,11 @@ class TestRendering:
 
         rule = {"to": [{"ipBlock": {"cidr": "10.0.0.0/8"}}], "ports": [{"protocol": "TCP", "port": 9090}]}
         limited = _one(
-            _template("--set", "networkPolicy.enabled=true", "--set-json", f"networkPolicy.egress={json.dumps([rule])}"),
+            _template(
+                "--set", "networkPolicy.enabled=true",
+                "--set", "networkPolicy.egress.enabled=true",
+                "--set-json", f"networkPolicy.egress.rules={json.dumps([rule])}",
+            ),
             "NetworkPolicy",
         )["spec"]
 
@@ -502,6 +524,58 @@ class TestRendering:
             rule,
         ]
         assert limited["ingress"] == policy["ingress"]
+
+    def test_outgoing_rules_that_are_switched_off_change_nothing(self):
+        on = ("--set", "networkPolicy.enabled=true")
+        rules = ("--set-json", 'networkPolicy.egress.rules=[{"ports":[{"protocol":"TCP","port":443}]}]')
+
+        assert _template(*on, "--set", "networkPolicy.egress.enabled=false") == _template(*on)
+        assert _template(*on, "--set", "networkPolicy.egress.enabled=false", *rules) == _template(*on)
+
+    def test_limiting_everything_by_an_empty_list_is_refused(self):
+        error = _refused("--set", "networkPolicy.enabled=true", "--set", "networkPolicy.egress.enabled=true")
+
+        assert "networkPolicy.egress.rules is empty" in error
+
+
+@needs_helm
+class TestWrongTypes:
+    """A wrong type is refused by name; the text "false" is a true value to a template."""
+
+    @pytest.mark.parametrize(
+        "switch",
+        [
+            "persistence.fixOwnership",
+            "backup.enabled",
+            "ingress.enabled",
+            "prometheusRule.enabled",
+            "serviceMonitor.enabled",
+            "networkPolicy.enabled",
+            "networkPolicy.egress.enabled",
+            "kubernetesRemediation.enabled",
+            "catalog.hasAdminUrl",
+        ],
+    )
+    def test_text_is_not_a_switch(self, switch):
+        assert _names(_refused("--set-string", f"{switch}=false"), switch)
+
+    @pytest.mark.parametrize("value", ["[]", '[{"ports":[{"port":443}]}]', "false"])
+    def test_an_egress_list_that_older_charts_ignored_does_not_isolate_the_pod(self, value):
+        error = _refused("--set", "networkPolicy.enabled=true", "--set-json", f"networkPolicy.egress={value}")
+
+        assert _names(error, "networkPolicy.egress")
+
+    @pytest.mark.parametrize("name", ["networkPolicy.ingressFrom", "networkPolicy.egress.rules"])
+    def test_rules_are_a_list_of_mappings(self, name):
+        for value in ('{"to": []}', '["monitoring"]'):
+            assert _names(_refused("--set-json", f"{name}={value}"), name)
+
+    def test_text_never_starts_a_root_container_even_without_the_schema(self, tmp_path):
+        chart = tmp_path / "aegis"
+        shutil.copytree(CHART, chart, ignore=shutil.ignore_patterns("values.schema.json"))
+        documents = _template("--set-string", "persistence.fixOwnership=false", chart=chart)
+
+        assert restricted_violations(documents) == []
 
 
 @needs_helm
@@ -539,9 +613,19 @@ class TestRestrictedClusters:
         assert _one(documents, "NetworkPolicy")["spec"]["policyTypes"] == ["Ingress"]
 
 
-def _service_secret(catalog: str) -> dict:
-    documents = _template("--set-json", f"catalog.content={json.dumps(catalog)}")
-    sources = _pod(_one(documents, "Deployment"))["containers"][0]["envFrom"]
+PAYMENTS = (ROOT / "examples/payments-catalog.toml").read_text()
+# Neither can be told from the text alone: a label that looks like the key, and the key in disguise.
+LOOKS_LIKE_ONE = PAYMENTS.replace("{job=\"payments\"}'\n\n[[services]]", "{job=\"payments\",admin_url=\"x\"}'\n\n[[services]]")
+DISGUISED = PAYMENTS.replace('name = "payments"\n', 'name = "payments"\n"admin\\u005furl" = "http://payments"\n', 1)
+PLAIN = PAYMENTS.replace('name = "payments"\n', 'name = "payments"\nadmin_url = "http://payments"\n', 1)
+
+
+def _content(catalog: str) -> tuple[str, str]:
+    return ("--set-json", f"catalog.content={json.dumps(catalog)}")
+
+
+def _service_secret(*arguments: str) -> dict:
+    sources = _pod(_one(_template(*arguments), "Deployment"))["containers"][0]["envFrom"]
     [reference] = [s["secretRef"] for s in sources if s.get("secretRef", {}).get("name") == "aegis-service-secrets"]
     return reference
 
@@ -564,34 +648,40 @@ def _notes(tmp_path: Path, *arguments: str) -> str:
     return yaml.safe_load(result.stdout)["notes"]
 
 
+def test_the_example_catalogs_say_what_the_tests_below_assume(tmp_path):
+    def targets(catalog: str) -> set[str]:
+        path = tmp_path / "catalog.toml"
+        path.write_text(catalog)
+        return set(load_catalog(str(path)).remediation_targets)
+
+    assert LOOKS_LIKE_ONE != PAYMENTS
+    assert targets(PAYMENTS) == targets(LOOKS_LIKE_ONE) == set()
+    assert targets(DISGUISED) == targets(PLAIN) == {"payments"}
+
+
 @needs_helm
 class TestServiceSecret:
-    @pytest.mark.parametrize(
-        "catalog",
-        [
-            "",
-            '[[services]]\nname = "api"\n',
-            '[[services]]\nname = "api"\n# admin_url = "http://api"\n',
-            '[[services]]\nname = "api"  # no admin_url = yet\n',
-            '[[services]]\nname = "api"\ndescription = "has no admin_url"\n',
-        ],
-        ids=["bundled", "no admin_url", "commented out", "trailing comment", "in text"],
-    )
-    def test_a_catalog_without_an_admin_url_does_not_need_the_secret(self, catalog):
-        assert _service_secret(catalog)["optional"] is True
+    def test_the_bundled_catalog_does_not_need_the_secret(self):
+        assert _service_secret()["optional"] is True
 
     @pytest.mark.parametrize(
-        "catalog",
-        [
-            '[[services]]\nname = "api"\nadmin_url = "http://api"\n',
-            '[[services]]\r\nname = "api"\r\n  admin_url="http://api"\r\n',
-            '[[services]]\n"admin_url" = "http://api"\n',
-            'services = [{name = "api", admin_url = "http://api"}]\n',
-        ],
-        ids=["plain", "windows line ends", "quoted key", "inline table"],
+        "catalog", [PAYMENTS, LOOKS_LIKE_ONE, DISGUISED, PLAIN], ids=["none", "looks like one", "disguised", "plain"]
     )
-    def test_a_catalog_with_an_admin_url_makes_the_pod_wait_for_it(self, catalog):
-        assert _service_secret(catalog)["optional"] is False
+    def test_a_catalog_of_your_own_waits_for_the_secret_unless_you_say_otherwise(self, catalog):
+        # The chart does not guess from the text: waiting is visible, a fix that fails later is not.
+        assert _service_secret(*_content(catalog))["optional"] is False
+        assert _service_secret(*_content(catalog), "--set", "catalog.hasAdminUrl=false")["optional"] is True
+        assert _service_secret(*_content(catalog), "--set", "catalog.hasAdminUrl=true")["optional"] is False
+
+    def test_a_catalog_mounted_elsewhere_counts_as_your_own(self):
+        mounted = ("--set", "config.AEGIS_CATALOG_PATH=/config/catalog.toml")
+
+        assert _service_secret(*mounted)["optional"] is False
+        assert _service_secret(*mounted, "--set", "catalog.hasAdminUrl=false")["optional"] is True
+
+    def test_a_catalog_the_chart_cannot_see_is_declared(self):
+        # AEGIS_CATALOG_PATH from a Secret, for example.
+        assert _service_secret("--set", "catalog.hasAdminUrl=true")["optional"] is False
 
     def test_the_admin_secret_is_always_required(self):
         sources = _pod(_one(_template(), "Deployment"))["containers"][0]["envFrom"]
@@ -603,7 +693,9 @@ class TestServiceSecret:
         catalog = ("--set-json", 'catalog.content="[[services]]\\nadmin_url = \\"http://api\\""')
 
         assert "AEGIS_SERVICE_KEY" not in _notes(tmp_path / "default")
+        assert "AEGIS_SERVICE_KEY" not in _notes(tmp_path / "without", *catalog, "--set", "catalog.hasAdminUrl=false")
         needed = _notes(tmp_path / "needed", *catalog)
+        assert "catalog.hasAdminUrl=false" in needed
         assert "kubectl -n ops create secret generic aegis-service-secrets" in needed
         assert "--from-literal=AEGIS_SERVICE_KEY=" in needed
         unnamed = _notes(tmp_path / "unnamed", *catalog, "--set", "secrets.existingServiceSecret=")

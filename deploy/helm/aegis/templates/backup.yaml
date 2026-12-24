@@ -68,7 +68,7 @@ spec:
                   labelSelector:
                     matchLabels:
                       {{- include "aegis.selector" (dict "ctx" . "component" "control") | nindent 22 }}
-          {{- if .Values.persistence.fixOwnership }}
+          {{- if include "aegis.fixOwnership" . }}
           initContainers:
             # As in templates/deployment.yaml: only for storage that does not apply fsGroup.
             - name: fix-backup-ownership

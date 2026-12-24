@@ -29,12 +29,21 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{/*
-"true" when catalog.content gives a service an admin_url: only then does Aegis send AEGIS_SERVICE_KEY.
-A commented-out line does not count. Nor does the bundled demo catalog (empty content): this chart
-does not deploy the demo services.
+"true" when the pod must wait for AEGIS_SERVICE_KEY: catalog.hasAdminUrl, or, when that is unset,
+whether the catalog is your own. The bundled demo catalog does not count: this chart does not deploy
+the demo services.
 */}}
-{{- define "aegis.catalogUsesServiceKey" -}}
-{{- if regexMatch "(?m)^([^#\\n]*[{,.])?\\s*[\"']?admin_url[\"']?\\s*=" (.Values.catalog.content | default "") -}}
+{{- define "aegis.needsServiceKey" -}}
+{{- $declared := .Values.catalog.hasAdminUrl -}}
+{{- $own := or .Values.catalog.content (.Values.config | default dict).AEGIS_CATALOG_PATH -}}
+{{- if ternary $declared $own (kindIs "bool" $declared) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* "true" only for a real yes: to a template, the text "false" is true. */}}
+{{- define "aegis.fixOwnership" -}}
+{{- if eq (toString .Values.persistence.fixOwnership) "true" -}}
 true
 {{- end -}}
 {{- end -}}

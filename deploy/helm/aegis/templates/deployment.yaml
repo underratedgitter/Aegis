@@ -51,7 +51,7 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      {{- if .Values.persistence.fixOwnership }}
+      {{- if include "aegis.fixOwnership" . }}
       initContainers:
         # Runs as root with CHOWN, which the "restricted" Pod Security Standard refuses: only for
         # storage that does not apply fsGroup (values.yaml, persistence.fixOwnership).
@@ -99,11 +99,11 @@ spec:
                 name: {{ . }}
             {{- end }}
             # AEGIS_SERVICE_KEY, sent to the services' admin APIs; must differ from AEGIS_API_KEY.
-            # Required only when the catalog gives a service an admin_url; otherwise it may be missing.
+            # Required unless the catalog is the bundled one or catalog.hasAdminUrl is false.
             {{- with .Values.secrets.existingServiceSecret }}
             - secretRef:
                 name: {{ . }}
-                optional: {{ not (include "aegis.catalogUsesServiceKey" $) }}
+                optional: {{ not (include "aegis.needsServiceKey" $) }}
             {{- end }}
             {{- range .Values.secrets.extra }}
             - secretRef:

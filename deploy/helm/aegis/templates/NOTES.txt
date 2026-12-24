@@ -1,7 +1,8 @@
 Aegis is starting: kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "aegis.fullname" . }}
-{{- if include "aegis.catalogUsesServiceKey" . }}
+{{- if include "aegis.needsServiceKey" . }}
 
-The catalog gives a service an admin_url, so Aegis needs AEGIS_SERVICE_KEY, the key it sends to that service.
+For a catalog with an admin_url Aegis needs AEGIS_SERVICE_KEY, the key it sends to that service. If no service in
+your catalog has one, set catalog.hasAdminUrl=false and ignore the rest of this paragraph.
 {{- if .Values.secrets.existingServiceSecret }}
 The pod waits (CreateContainerConfigError) until the Secret "{{ .Values.secrets.existingServiceSecret }}" exists. To create it:
 
@@ -14,7 +15,7 @@ secrets.existingServiceSecret is empty: put AEGIS_SERVICE_KEY in a Secret and na
 key it refuses to run fixes on that service.
 {{- end }}
 {{- end }}
-{{- if .Values.persistence.fixOwnership }}
+{{- if include "aegis.fixOwnership" . }}
 
 persistence.fixOwnership is on: init containers run as root to change the owner of the volumes. A namespace that
 enforces the "restricted" Pod Security Standard refuses these pods.
