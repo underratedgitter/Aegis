@@ -133,6 +133,9 @@ dry run until you trust them.
 
 ## Local development
 
+On an Intel Mac, read the note under
+[Development setup](../CONTRIBUTING.md#development-setup) first.
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
