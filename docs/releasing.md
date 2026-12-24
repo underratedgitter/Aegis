@@ -18,6 +18,9 @@ request with the required checks green.
    - `docs/getting-started.md`: the wheel filename in "Run from the wheel"
    - `deploy/k8s/base/kustomization.yaml`: `newTag`
    - `.github/workflows/k8s-smoke.yml`: the image tag used by the kind jobs
+   The first release after 2.3.0 also removes the warning about the 2.3.0 image:
+   "Build the image" in `docs/kubernetes.md` with the links to it, and the
+   comment on `image.tag` in `deploy/helm/aegis/values.yaml`.
 4. Move the `[Unreleased]` entries in `CHANGELOG.md` into a new
    `## [x.y.z] - YYYY-MM-DD` section, leave `[Unreleased]` empty, and update the
    comparison links at the bottom of the file.
