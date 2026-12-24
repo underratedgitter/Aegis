@@ -1,11 +1,12 @@
 import ipaddress
 import os
+import sqlite3
 import sys
 from typing import Any
 
 import uvicorn
 
-from aegis.database import unwritable_path
+from aegis.database import check_sqlite, storage_problem
 from aegis.settings import Settings, SettingsError
 
 # Time to drain open connections on SIGTERM; with the engine join (15s) it must stay
@@ -79,8 +80,12 @@ def main() -> None:
     host = os.getenv("AEGIS_HOST", "0.0.0.0")
     if problem := exposure_problem(host, settings):
         raise SystemExit(problem)
-    if not settings.database_url and (problem := unwritable_path(settings.db_path)):
-        raise SystemExit(f"Refusing to start: {problem}")
+    if not settings.database_url:
+        try:
+            check_sqlite(settings.db_path)
+        except (OSError, sqlite3.Error) as exc:
+            reason = storage_problem(exc, settings.db_path) or f"cannot use {settings.db_path}: {exc}"
+            raise SystemExit(f"Refusing to start: {reason}") from exc
     if warning := service_key_warning(settings):
         print(warning, file=sys.stderr)
     uvicorn.run(

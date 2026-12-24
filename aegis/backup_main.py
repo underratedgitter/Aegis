@@ -5,7 +5,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from aegis.database import unwritable_path
+from aegis.database import storage_problem
 from aegis.settings import Settings
 from aegis.storage import backup_database
 
@@ -29,7 +29,7 @@ def main(argv: list[str]) -> int:
         print(backup_database(source, dest))
     except (OSError, sqlite3.Error) as exc:
         print(f"backup failed: {exc}", file=sys.stderr)
-        if problem := unwritable_path(source) or unwritable_path(dest):
+        if problem := storage_problem(exc, dest) or storage_problem(exc, source):
             print(problem, file=sys.stderr)
         return 1
     return 0

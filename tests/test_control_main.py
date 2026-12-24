@@ -1,14 +1,19 @@
 """The control plane trusts X-Forwarded-For only from the proxies AEGIS_FORWARDED_ALLOW_IPS names."""
 
 import os
+import shutil
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
-from aegis import control_main, control_plane
+from aegis import control_main, control_plane, database
 from aegis.auth import AuthFailureLimiter
 from aegis.settings import Settings, SettingsError
+from aegis.storage import Store
 
 PROXY = ("10.0.0.9", 40000)
 
@@ -167,6 +172,17 @@ class TestRefusesToServeAnOpenAPIBeyondLoopback:
         assert self.runs == []
 
 
+def _failing(code: int, message: str):
+    """A Store that SQLite refuses to open, with the error it raises for `code`."""
+
+    def refuse(path: str):
+        error = sqlite3.OperationalError(message)
+        error.sqlite_errorcode = code
+        raise error
+
+    return refuse
+
+
 not_root = pytest.mark.skipif(os.getuid() == 0, reason="root can write everywhere")
 
 
@@ -184,8 +200,9 @@ class TestStorageItCannotWrite:
         self.data.chmod(0o755)
 
     @not_root
-    def test_an_unwritable_volume_is_refused_with_the_way_out(self):
+    def test_an_unwritable_volume_is_refused_with_the_way_out(self, monkeypatch):
         self.data.chmod(0o555)
+        monkeypatch.setattr(os, "getuid", lambda: 10001)  # so the volume belongs to someone else
 
         with pytest.raises(SystemExit) as refused:
             control_main.main()
@@ -199,11 +216,107 @@ class TestStorageItCannotWrite:
 
     @not_root
     @pytest.mark.parametrize("name", ["aegis.db", "aegis.db-wal", "aegis.db-shm"])
-    def test_an_unwritable_database_file_is_named(self, name):
-        (self.data / name).touch(0o444)
+    def test_an_unwritable_database_file_is_named(self, name, tmp_path):
+        # As a crash leaves it: writes still in the -wal file. SQLite replaces an empty one itself.
+        store = Store(str(tmp_path / "aegis.db"))
+        store.add_audit("written", {})
+        for path in tmp_path.glob("aegis.db*"):
+            shutil.copy(path, self.data)
+        (self.data / name).chmod(0o444)
 
         with pytest.raises(SystemExit, match=f"{name} is not writable"):
             control_main.main()
+
+    @not_root
+    def test_a_volume_it_owns_needs_another_mode_not_another_owner(self):
+        self.data.chmod(0o555)
+
+        message = self._refusal()
+
+        assert f"chmod u+rwx {self.data}" in message
+        assert "fixOwnership" not in message
+
+    @not_root
+    def test_someone_elses_read_only_file_needs_both(self, monkeypatch):
+        Store(str(self.data / "aegis.db")).close()
+        (self.data / "aegis.db").chmod(0o444)
+        monkeypatch.setattr(os, "getuid", lambda: 10001)
+
+        message = self._refusal()
+
+        assert "persistence.fixOwnership=true" in message
+        assert f"chmod u+rw {self.data / 'aegis.db'}" in message
+
+    @not_root
+    def test_a_database_it_cannot_read_is_refused(self):
+        Store(str(self.data / "aegis.db")).close()
+        (self.data / "aegis.db").chmod(0o200)
+
+        message = self._refusal()
+
+        assert f"{self.data / 'aegis.db'} is not readable by uid" in message
+        assert "chmod u+rw" in message
+
+    @not_root
+    def test_a_store_that_sqlite_can_write_starts_in_a_read_only_directory(self):
+        # SQLite creates nothing here: the -wal and -shm files it needs are already there.
+        path = str(self.data / "aegis.db")
+        Store(path).close()
+        for suffix in ("-wal", "-shm"):
+            Path(path + suffix).touch(0o600)
+        self.data.chmod(0o555)
+
+        control_main.main()
+
+        assert len(self.runs) == 1
+        Store(path).add_audit("still.writable", {})
+
+    def test_a_full_volume_is_not_blamed_on_its_owner(self, monkeypatch):
+        monkeypatch.setattr(database, "Store", _failing(sqlite3.SQLITE_FULL, "database or disk is full"))
+
+        message = self._refusal()
+
+        assert f"the volume at {self.data} is full" in message
+        assert "owner" not in message.lower()
+
+    def test_read_only_media_is_not_blamed_on_its_owner(self, monkeypatch):
+        monkeypatch.setattr(database, "Store", _failing(sqlite3.SQLITE_READONLY, "attempt to write a readonly database"))
+        monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY, f_bavail=1))
+
+        message = self._refusal()
+
+        assert f"{self.data} is on a read-only file system" in message
+        assert "owner" not in message.lower()
+
+    def test_a_file_that_is_not_a_database_is_named(self):
+        (self.data / "aegis.db").write_bytes(b"not a database, but long enough to look at" * 40)
+
+        message = self._refusal()
+
+        assert f"{self.data / 'aegis.db'} is damaged or not a SQLite database" in message
+        assert "backup" in message
+
+    def test_any_other_sqlite_error_is_shown_as_it_is(self, monkeypatch):
+        monkeypatch.setattr(database, "Store", _failing(sqlite3.SQLITE_BUSY, "database is locked"))
+
+        assert "database is locked" in self._refusal()
+
+    def test_the_check_changes_nothing_in_an_existing_store(self):
+        path = str(self.data / "aegis.db")
+        store = Store(path)
+        store.add_audit("before", {})
+        before = "\n".join(store.db.iterdump()), store.db.execute("PRAGMA user_version").fetchone()[0]
+
+        control_main.main()
+
+        assert ("\n".join(store.db.iterdump()), store.db.execute("PRAGMA user_version").fetchone()[0]) == before
+
+    def _refusal(self) -> str:
+        with pytest.raises(SystemExit) as refused:
+            control_main.main()
+        assert self.runs == []
+        assert str(refused.value).startswith("Refusing to start: ")
+        return str(refused.value)
 
     @not_root
     def test_postgresql_does_not_need_the_volume(self, monkeypatch):

@@ -90,7 +90,8 @@ def test_extra_arguments_print_usage_and_exit_2(capsys):
 
 
 @pytest.mark.skipif(os.getuid() == 0, reason="root can write everywhere")
-def test_an_unwritable_backup_volume_is_reported_with_the_way_out(database, tmp_path, capsys):
+def test_an_unwritable_backup_volume_is_reported_with_the_way_out(database, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(os, "getuid", lambda: 10001)  # so the volume belongs to someone else
     backups = tmp_path / "backups"
     backups.mkdir(mode=0o555)
 
