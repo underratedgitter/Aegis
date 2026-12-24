@@ -6,6 +6,7 @@ from typing import Any
 
 import uvicorn
 
+from aegis.ai_providers import check_ca_file
 from aegis.database import check_sqlite, storage_problem
 from aegis.settings import Settings, SettingsError
 
@@ -75,6 +76,7 @@ def service_key_warning(settings: Settings) -> str | None:
 def main() -> None:
     try:
         settings = Settings()
+        check_ca_file(settings)
     except SettingsError as exc:
         raise SystemExit(str(exc)) from exc
     host = os.getenv("AEGIS_HOST", "0.0.0.0")

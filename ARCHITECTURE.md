@@ -95,6 +95,7 @@ flowchart TB
 | `POST` | `/api/chaos` | Inject chaos fault | Yes (503 while no key is set) |
 | `GET` | `/api/catalog` | Services, SLO and mode (demo or catalog) the control room adapts to | Yes |
 | `GET` | `/api/license` | Trial or license state of this installation (never the key; nothing is enforced from it) | Yes |
+| `GET` | `/api/ai` | Where AI requests go (host name only, never the key) | Yes |
 | `GET` | `/api/setup/status` | Setup page: Prometheus and Loki reachability, scrape jobs, catalog mode, key and destinations | Yes |
 | `POST` | `/api/setup/catalog` | Setup page: render a starter catalog as text for the chosen services (writes nothing) | Yes |
 | `GET` | `/api/metrics` | Metric snapshot | Yes |
