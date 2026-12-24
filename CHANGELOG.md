@@ -31,6 +31,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (with `AEGIS_OLLAMA_URL`, `AEGIS_OLLAMA_MODEL`) uses a local Ollama server and is never chosen
   implicitly, `none` forces the deterministic investigator. Redaction, tool allowlist, budgets,
   circuit breaker and remediation validation apply to every provider.
+- Company AI gateway: `OPENAI_BASE_URL` sends AI requests to an OpenAI-format gateway instead of the
+  public OpenAI service, and `AEGIS_OPENAI_CA_FILE` trusts a private certificate authority for those
+  requests only. The address is checked at startup (https, or http on this computer), redirects are
+  never followed, and the key is removed from error text. Settings, `GET /api/ai` and the startup log
+  say where AI requests go. An `OPENAI_BASE_URL` that the OpenAI library already picked up from the
+  environment is now held to the same rules, so an http address on another host stops startup.
 - PostgreSQL storage beside SQLite, chosen by `AEGIS_DATABASE_URL` (SQLite stays the default),
   with versioned migrations and `python -m aegis.migrate_main` to copy an SQLite database across.
   The `postgres` extra installs the driver; the image includes it.

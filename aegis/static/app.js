@@ -1618,6 +1618,7 @@ function renderSettings() {
   setHtml("set-principals", mayManagePrincipals
     ? principalsHtml(state.principals)
     : `<p class="muted">Your role cannot manage principals. Ask an admin.</p>`);
+  setHtml("set-ai", state.ai ? `<p>${esc(state.ai.message)}</p>` : pendingHtml("settings", 1));
   setHtml("set-license", state.license ? licenseHtml(state.license) : pendingHtml("settings", 1));
   if (!state.ready) {
     setHtml("set-health", pendingHtml("settings", 4));
@@ -1630,14 +1631,16 @@ function renderSettings() {
 async function loadSettings() {
   await loadPrincipals();
   const pendingTests = Object.keys(state.notificationTestQueued).length > 0;
-  const [ready, live, history, testHistory] = await Promise.all([
+  const [ready, live, ai, history, testHistory] = await Promise.all([
     fetchReady(),
     fetchLive(),
+    getJson("/api/ai"),
     getJson(`/api/notifications/history?${historyQuery()}`),
     ...(pendingTests ? [getJson("/api/notifications/history?limit=100")] : []),
   ]);
   state.ready = ready;
   state.live = live;
+  state.ai = ai;
   state.notificationHistory = history;
   if (testHistory) state.notificationTestHistory = testHistory;
   for (const [destination, queuedAt] of Object.entries(state.notificationTestQueued)) {

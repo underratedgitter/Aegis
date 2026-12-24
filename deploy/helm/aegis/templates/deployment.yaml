@@ -145,6 +145,11 @@ spec:
               mountPath: /etc/aegis/catalog
               readOnly: true
             {{- end }}
+            {{- if .Values.openai.caConfigMap }}
+            - name: openai-ca
+              mountPath: /etc/aegis/openai-ca
+              readOnly: true
+            {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -165,4 +170,9 @@ spec:
         - name: catalog
           configMap:
             name: {{ include "aegis.fullname" . }}-catalog
+        {{- end }}
+        {{- if .Values.openai.caConfigMap }}
+        - name: openai-ca
+          configMap:
+            name: {{ .Values.openai.caConfigMap }}
         {{- end }}
