@@ -84,6 +84,32 @@ def test_every_kind_of_container_is_checked(key):
     assert "Pod/p: extra: capabilities do not drop ALL" in restricted_violations([_pod_document(pod)])
 
 
+APPARMOR = "container.apparmor.security.beta.kubernetes.io/app"
+
+
+@pytest.mark.parametrize("kind", ["Pod", "Deployment", "CronJob"])
+def test_the_older_apparmor_annotation_is_checked_wherever_the_pod_is(kind):
+    def violations(profile: str) -> list[str]:
+        template = {"metadata": {"annotations": {APPARMOR: profile}}, "spec": GOOD}
+        documents = {
+            "Pod": {**template, "metadata": {**template["metadata"], "name": "p"}},
+            "Deployment": {"metadata": {"name": "p"}, "spec": {"template": template}},
+            "CronJob": {"metadata": {"name": "p"}, "spec": {"jobTemplate": {"spec": {"template": template}}}},
+        }
+        return restricted_violations([{"kind": kind, **documents[kind]}])
+
+    assert violations("unconfined") == [f"{kind}/p: annotation {APPARMOR}: unconfined"]
+    assert violations("runtime/default") == violations("localhost/aegis") == violations("") == []
+
+
+def test_the_sysctls_of_the_targeted_version_are_allowed():
+    pod = copy.deepcopy(GOOD)
+    names = ("net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem", "net.ipv4.tcp_notsent_lowat")
+    pod["securityContext"]["sysctls"] = [{"name": name, "value": "1"} for name in names]
+
+    assert restricted_violations([_pod_document(pod)]) == []
+
+
 def test_pods_are_found_inside_any_kind_of_workload():
     bare = {"containers": [{"name": "app"}]}
     cronjob = {"spec": {"jobTemplate": {"spec": {"template": {"spec": bare}}}}}

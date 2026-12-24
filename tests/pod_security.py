@@ -1,6 +1,7 @@
 """The "restricted" Pod Security Standard as a check on manifests, for Linux pods.
 
-https://kubernetes.io/docs/concepts/security/pod-security-standards/. A cluster applies it to pods;
+https://kubernetes.io/docs/concepts/security/pod-security-standards/, as Kubernetes 1.37 enforces it
+(older versions allow fewer sysctls). A cluster applies it to pods;
 this finds the pod inside any document (Deployment, CronJob, a Helm hook or test Pod, ...), so a
 workload of a kind nobody thought of is checked too.
 """
@@ -15,7 +16,7 @@ VOLUME_TYPES = {
     "downwardAPI",
     "emptyDir",
     "ephemeral",
-    "image",
+    "image",  # missing from the page above, but the admission code allows it
     "persistentVolumeClaim",
     "projected",
     "secret",
@@ -30,21 +31,37 @@ SAFE_SYSCTLS = {
     "net.ipv4.tcp_keepalive_intvl",
     "net.ipv4.tcp_keepalive_probes",
     "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_notsent_lowat",
+    "net.ipv4.tcp_rmem",
+    "net.ipv4.tcp_slow_start_after_idle",
     "net.ipv4.tcp_syncookies",
+    "net.ipv4.tcp_wmem",
 }
 SELINUX_TYPES = {None, "", "container_t", "container_init_t", "container_kvm_t", "container_engine_t"}
 
 
-def pod_specs(node: Any) -> Iterator[dict[str, Any]]:
-    """Every pod spec in a document: any mapping that has a list of containers."""
+APPARMOR_ANNOTATION = "container.apparmor.security.beta.kubernetes.io/"
+
+
+def _pods(node: Any, metadata: dict[str, Any]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    """Every pod in a document as (metadata, spec): any mapping that has a list of containers.
+
+    `metadata` is what stands next to `node`; the pod's own is next to its spec.
+    """
     if isinstance(node, dict):
         if isinstance(node.get("containers"), list):
-            yield node
+            yield metadata, node
         for value in node.values():
-            yield from pod_specs(value)
+            yield from _pods(value, node.get("metadata") or {})
     elif isinstance(node, list):
         for value in node:
-            yield from pod_specs(value)
+            yield from _pods(value, metadata)
+
+
+def pod_specs(node: Any) -> Iterator[dict[str, Any]]:
+    """Every pod spec in a document."""
+    for _, spec in _pods(node, {}):
+        yield spec
 
 
 def _context_problems(context: dict[str, Any]) -> Iterator[str]:
@@ -94,7 +111,11 @@ def _container_problems(container: dict[str, Any], pod_context: dict[str, Any]) 
             yield f"{probe} names a host"
 
 
-def _pod_problems(pod: dict[str, Any]) -> Iterator[str]:
+def _pod_problems(metadata: dict[str, Any], pod: dict[str, Any]) -> Iterator[str]:
+    for name, profile in (metadata.get("annotations") or {}).items():
+        allowed = profile in ("", "runtime/default") or profile.startswith("localhost/")
+        if name.startswith(APPARMOR_ANNOTATION) and not allowed:
+            yield f"annotation {name}: {profile}"
     for field in ("hostNetwork", "hostPID", "hostIPC"):
         if pod.get(field):
             yield field
@@ -118,6 +139,6 @@ def restricted_violations(documents: list[dict[str, Any]]) -> list[str]:
     return [
         f"{document['kind']}/{document['metadata']['name']}: {problem}"
         for document in documents
-        for pod in pod_specs(document)
-        for problem in _pod_problems(pod)
+        for metadata, pod in _pods(document, {})
+        for problem in _pod_problems(metadata, pod)
     ]
