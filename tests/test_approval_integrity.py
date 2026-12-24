@@ -242,7 +242,8 @@ class TestBatchApproval:
         assert body["approved"] == [good["id"]]
         assert body["count"] == 1
         reasons = {entry["id"]: entry["reason"] for entry in body["skipped"]}
-        assert "review it again" in reasons.pop(changed["id"])
+        moved_reason = reasons.pop(changed["id"])
+        assert "review it again" in moved_reason
         assert reasons == {
             done["id"]: "Incident has no pending recommendation",
             missing["id"]: "Incident not found",
