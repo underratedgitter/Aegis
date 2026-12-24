@@ -12,5 +12,5 @@ The project overview, architecture and license are in the [main README](../READM
 - [Licensing](licensing.md): the trial, installing a license key, what happens when it ends, and how the vendor issues keys.
 - [Release checklist](releasing.md): the version bump, pull request, tag and post-release verification used to cut a release.
 - [Remediation](remediation.md): the layered safety checks around executing a fix and the design decisions behind them.
-- [Proposed additional use grant](proposed-additional-use-grant.md): a draft grant of free production use for small teams, for the licensor to review. Not in force.
+- [Proposed additional use grant](proposed-additional-use-grant.md): a draft grant of a 30-day production trial, for the licensor to review. Not in force.
 - [Notifications](notifications.md): signed webhooks, Slack, PagerDuty, Opsgenie, Teams and email adapters, quiet windows and the webhook receiver demo.
