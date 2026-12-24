@@ -137,12 +137,12 @@ flowchart LR
         R --> X[Bounded executor]
         E & G & R & X --> DB[(SQLite or PostgreSQL)]
     end
-    X -->|admin API| S
+    X -->|admin API or Kubernetes API| S
     R -.-> U[Control room and API]
     E -.-> N[Webhook, Slack, PagerDuty, Opsgenie, Teams, Email]
 ```
 
-The executor only talks to explicit service admin endpoints from the catalog and never holds cluster credentials. Module-level detail and the full API table are in [ARCHITECTURE.md](ARCHITECTURE.md).
+The executor only calls the service admin endpoints and Kubernetes Deployments named in the catalog. [Kubernetes remediation](docs/remediation.md#kubernetes-remediation) is off by default; until you enable it, Aegis holds no cluster credentials. Module-level detail and the full API table are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Documentation
 
@@ -157,18 +157,19 @@ The executor only talks to explicit service admin endpoints from the catalog and
 | [Single sign-on](docs/sso.md) | OIDC sign-in with Okta, Entra ID or Keycloak, group-to-role mapping |
 | [Remediation](docs/remediation.md) | How a fix is approved, run, verified and audited |
 | [Notifications](docs/notifications.md) | Signed webhooks, Slack, PagerDuty, Opsgenie, Teams, email, quiet hours |
+| [Licensing](docs/licensing.md) | The trial, installing a license key, renewal |
 | [Security policy](SECURITY.md) | Safe deployment and reporting a vulnerability |
 
 ## Status
 
-Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run only against services that implement the Aegis admin API, and the demo uses simulated faults and scaling. Named principals with four roles arrived in 2.3.0, and optional OIDC single sign-on ([docs/sso.md](docs/sso.md)) maps IdP groups onto them, but there is no user account model, and the SQLite store and one control-plane process suit a self-hosted team rather than a multi-tenant service. Changes are listed in the [changelog](CHANGELOG.md).
+Aegis is in **beta** and ready for pilots. It is incident response for the signals you already have, not a replacement for your alerting, on-call or change-management controls. It detects, investigates and advises on your services today. Automated fixes run against services that implement the Aegis admin API and, if you enable it, Kubernetes Deployments; the demo uses simulated faults and scaling. Named principals have one of four roles, and optional OIDC single sign-on ([docs/sso.md](docs/sso.md)) maps IdP groups onto them, but there is no user account model. Aegis is built for one organization to host itself, not as a multi-tenant service. Changes are listed in the [changelog](CHANGELOG.md).
 
 ## License
 
 Aegis is source-available under the [Business Source License 1.1](LICENSE).
 
 - **Free** to read, modify and use for evaluation, development, testing and pilots outside production.
-- **Production use** needs a commercial license. To get one, [open an issue](https://github.com/underratedgitter/Aegis/issues) or contact the maintainer.
+- **Production use** needs a commercial license, sold yearly by invoice. To ask for a quote, [open a license request](https://github.com/underratedgitter/Aegis/issues/new?title=Commercial%20license). Issues are public, so leave out anything confidential. [Licensing](docs/licensing.md) covers installing the key and what happens when it ends.
 - **Each version becomes open source** (Apache License 2.0) four years after it is published.
 
 Versions 2.1.0 and earlier were released under the MIT License and stay under it.

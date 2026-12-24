@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A product page for buyers (`docs/index.html`), plain static files that GitHub Pages can serve from
+  `docs/`. The README now says how to ask for a commercial license.
 - License keys: `AEGIS_LICENSE_KEY` holds a signed key that is checked offline, and an installation
   without one shows a 30-day trial counted from its first start on this release. Settings and
   `GET /api/license` show the state, and a banner appears near the end and after it. Nothing is
