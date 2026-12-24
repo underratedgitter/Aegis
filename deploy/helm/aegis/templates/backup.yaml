@@ -68,8 +68,9 @@ spec:
                   labelSelector:
                     matchLabels:
                       {{- include "aegis.selector" (dict "ctx" . "component" "control") | nindent 22 }}
+          {{- if include "aegis.fixOwnership" . }}
           initContainers:
-            # hostPath-based provisioners (local-path, kind) do not apply fsGroup.
+            # As in templates/deployment.yaml: only for storage that does not apply fsGroup.
             - name: fix-backup-ownership
               image: {{ include "aegis.image" . }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -85,10 +86,12 @@ spec:
               volumeMounts:
                 - name: backups
                   mountPath: /backups
+          {{- end }}
           containers:
             - name: backup
               image: {{ include "aegis.image" . }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
+              terminationMessagePolicy: FallbackToLogsOnError
               command:
                 - sh
                 - -ec

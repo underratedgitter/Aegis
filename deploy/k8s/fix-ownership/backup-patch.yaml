@@ -1,0 +1,25 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          initContainers:
+            - name: fix-backup-ownership
+              image: ghcr.io/underratedgitter/aegis
+              imagePullPolicy: IfNotPresent
+              command: ["chown", "-R", "10001:10001", "/backups"]
+              securityContext:
+                runAsNonRoot: false
+                runAsUser: 0
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                  add: [CHOWN]
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups

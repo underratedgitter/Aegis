@@ -1,4 +1,5 @@
-# Aegis control plane. Mirrors deploy/k8s/base (without the demo services); see docs/operations.md.
+# Aegis control plane. Mirrors deploy/k8s/base (without the demo services); see docs/operations.md
+# and docs/kubernetes.md.
 #
 # There is deliberately no replica count. The incident engine and the SQLite writer live in one
 # process, so two replicas would both evaluate and write. The Deployment is fixed at one replica
@@ -6,7 +7,8 @@
 
 image:
   repository: ghcr.io/underratedgitter/aegis
-  # Defaults to the chart's appVersion.
+  # Defaults to the chart's appVersion. The published 2.3.0 image does not suit this chart: until
+  # the next release, build your own (docs/kubernetes.md, "Build the image").
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -22,7 +24,9 @@ secrets:
   # AEGIS_OIDC_CLIENT_SECRET, ...). Only the control plane reads it.
   existingSecret: aegis-secrets
   # Holds AEGIS_SERVICE_KEY, the credential sent to services' admin APIs. It must differ from
-  # AEGIS_API_KEY, and services must never be given the admin key.
+  # AEGIS_API_KEY, and services must never be given the admin key. With a catalog of your own the
+  # pod waits for this Secret, unless catalog.hasAdminUrl is false: it is then loaded when it
+  # exists and ignored when it does not.
   existingServiceSecret: aegis-service-secrets
   # Further Secret names to load into the control plane's environment.
   extra: []
@@ -81,11 +85,22 @@ kubernetesRemediation:
 # which expects the demo services this chart does not deploy.
 catalog:
   content: ""
+  # Whether a service in your catalog has an admin_url, so that Aegis needs AEGIS_SERVICE_KEY. The
+  # chart does not read the catalog to find out. Unset, it assumes so for catalog.content and for
+  # config.AEGIS_CATALOG_PATH. Set false if no service has one, or the pod waits for a Secret you do
+  # not need. Set true if a service has one and AEGIS_CATALOG_PATH comes from a Secret.
+  hasAdminUrl: null
 
 persistence:
   size: 1Gi
   # Empty uses the cluster's default StorageClass.
   storageClassName: ""
+  # The volumes are made writable through the pod's fsGroup. Some storage ignores fsGroup (NFS,
+  # hostPath, CSI drivers with fsGroupPolicy: None) and can hand over a volume only root can write;
+  # Aegis then stops with "not writable by uid 10001". Set this to true there: init containers run
+  # chown on the data and the backup volume, as root with the CHOWN capability. Namespaces that
+  # enforce the "restricted" Pod Security Standard refuse such pods. docs/kubernetes.md.
+  fixOwnership: false
 
 service:
   type: ClusterIP
@@ -137,7 +152,7 @@ serviceMonitor:
 
 # Limits ingress to the control plane's port, from the peers below. Off by default: it needs a
 # CNI that enforces NetworkPolicy, and the peers must match where your Prometheus, Alertmanager
-# and ingress controller run. Egress is left open. An empty list allows any source on the port.
+# and ingress controller run. An empty ingressFrom allows any source on the port.
 networkPolicy:
   enabled: false
   ingressFrom:
@@ -147,6 +162,21 @@ networkPolicy:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: ingress-nginx
+  # Outgoing connections stay open until this is enabled; then only DNS (port 53, added for you) and
+  # the rules, NetworkPolicy egress rules, are allowed. Name everything Aegis calls: Prometheus,
+  # Loki, services' admin_url, notification receivers, the AI provider, the single sign-on issuer,
+  # PostgreSQL and, with kubernetesRemediation, the API server. Ports are the pods' ports, not the
+  # Services'.
+  egress:
+    enabled: false
+    # - to:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: monitoring
+    #   ports:
+    #     - {protocol: TCP, port: 9090}
+    #     - {protocol: TCP, port: 3100}
+    rules: []
 
 resources:
   requests:

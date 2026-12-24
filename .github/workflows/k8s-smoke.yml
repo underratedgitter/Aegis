@@ -52,6 +52,11 @@ jobs:
         # kind ships no provisioner, so the SQLite claim would stay Pending without one.
         run: |
           kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.30/deploy/local-path-storage.yaml
+          # local-path ignores fsGroup and can leave volumes root-owned; provision them for
+          # uid/gid 10001 on the storage side (docs/kubernetes.md) so the pods stay "restricted".
+          kubectl -n local-path-storage patch configmap local-path-config --type merge \
+            -p '{"data":{"setup":"#!/bin/sh\nset -eu\nmkdir -m 0770 -p \"$VOL_DIR\"\nchown 10001:10001 \"$VOL_DIR\"\n"}}'
+          kubectl -n local-path-storage rollout restart deployment/local-path-provisioner
           kubectl wait --for=condition=available deployment/local-path-provisioner \
             -n local-path-storage --timeout=120s
           kubectl patch storageclass local-path \
@@ -65,6 +70,8 @@ jobs:
           echo "::add-mask::$service_key"
           echo "AEGIS_API_KEY=$key" >> "$GITHUB_ENV"
           kubectl create namespace "${{ matrix.namespace }}"
+          # A pod that breaks the "restricted" standard is refused here, as on a strict cluster.
+          kubectl label namespace "${{ matrix.namespace }}" pod-security.kubernetes.io/enforce=restricted
           kubectl -n "${{ matrix.namespace }}" create secret generic aegis-secrets \
             --from-literal=AEGIS_API_KEY="$key"
           kubectl -n "${{ matrix.namespace }}" create secret generic aegis-service-secrets \

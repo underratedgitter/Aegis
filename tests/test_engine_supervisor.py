@@ -1,5 +1,7 @@
 """The engine loop survives failing and hung cycles, backs off, and reports its own health."""
 
+import logging
+import sqlite3
 import threading
 import time
 
@@ -420,3 +422,48 @@ class TestWedgeDetection:
         engine.stop(timeout=1)
 
         assert engine.wedged() is None
+
+
+class TestStorageThatFailsLater:
+    """The check at start cannot promise that the volume still works an hour later."""
+
+    @pytest.fixture
+    def failing(self, make_engine, delays, monkeypatch):
+        engine = make_engine(poll_seconds=5, detection_cycles=1)
+        monkeypatch.setattr(engine.telemetry, "prometheus_query", lambda query: {"value": 1.0})
+        monkeypatch.setattr(engine, "_spawn_investigation", lambda incident_id: None)
+        fault: list[Exception] = []
+        upsert = engine.store.upsert_incident
+
+        def upsert_unless_failing(*args, **kwargs):
+            if fault:
+                raise fault[0]
+            return upsert(*args, **kwargs)
+
+        monkeypatch.setattr(engine.store, "upsert_incident", upsert_unless_failing)
+        return engine, fault
+
+    def test_an_incident_that_cannot_be_stored_fails_the_cycle_until_it_can(self, failing, caplog):
+        engine, fault = failing
+        full = sqlite3.OperationalError("database or disk is full")
+        full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        fault.append(full)
+        with caplog.at_level(logging.ERROR, logger="aegis.supervisor"):
+            engine.start()
+            wait_until(lambda: engine.status().consecutive_failures >= 2)
+
+        assert engine.status().state == "degraded"
+        assert engine.status().last_error == "OperationalError"  # the API does not name paths
+        assert "is full. Free some space on it" in caplog.text
+
+        fault.clear()
+        wait_until(lambda: engine.status().state == "ok")
+        assert engine.store.list_incidents()
+
+    def test_other_failures_of_one_rule_stay_contained(self, failing):
+        engine, fault = failing
+        fault.append(RuntimeError("one bad rule"))
+        engine.start()
+
+        wait_until(lambda: engine.status().cycles_total >= 2)
+        assert engine.status().failures_total == 0

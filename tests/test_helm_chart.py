@@ -16,6 +16,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from pod_security import pod_specs, restricted_violations
+
+from aegis.catalog import load_catalog
 
 ROOT = Path(__file__).resolve().parent.parent
 CHART = ROOT / "deploy/helm/aegis"
@@ -26,6 +29,20 @@ CHART_YAML = yaml.safe_load((CHART / "Chart.yaml").read_text())
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
 HELM = shutil.which("helm")
 needs_helm = pytest.mark.skipif(HELM is None, reason="helm is not installed")
+FIX_OWNERSHIP = ("--set", "persistence.fixOwnership=true")
+# Everything optional, except fixOwnership: the one switch that needs root.
+EVERYTHING_ON = (
+    "--set", "ingress.enabled=true",
+    "--set", "prometheusRule.enabled=true",
+    "--set", "serviceMonitor.enabled=true",
+    "--set", "networkPolicy.enabled=true",
+    "--set", "networkPolicy.egress.enabled=true",
+    "--set-json", 'networkPolicy.egress.rules=[{"ports":[{"protocol":"TCP","port":443}]}]',
+    "--set", "kubernetesRemediation.enabled=true",
+    "--set", "kubernetesRemediation.namespaces={shop}",
+    "--set", "secrets.existingMetricsSecret=aegis-metrics",
+    "--set-string", 'catalog.content=[[services]]\nadmin_url = "http://api"',
+)  # fmt: skip
 
 
 def test_ci_does_not_skip_the_rendering_checks():
@@ -57,6 +74,7 @@ class TestChartFiles:
 
     def test_the_chart_ships_the_same_pieces_as_the_kustomize_base(self):
         assert {path.name for path in TEMPLATES.iterdir()} == {
+            "NOTES.txt",
             "_helpers.tpl",
             "backup.yaml",
             "configmap.yaml",
@@ -75,6 +93,9 @@ class TestChartFiles:
         assert VALUES["prometheusRule"]["enabled"] is False
         assert VALUES["serviceMonitor"]["enabled"] is False
         assert VALUES["networkPolicy"]["enabled"] is False
+        assert VALUES["networkPolicy"]["egress"] == {"enabled": False, "rules": []}
+        assert VALUES["catalog"]["hasAdminUrl"] is None
+        assert VALUES["persistence"]["fixOwnership"] is False
         assert VALUES["secrets"]["existingMetricsSecret"] == ""
         assert VALUES["prometheusRule"]["job"] == ""
         assert VALUES["kubernetesRemediation"] == {"enabled": False, "namespaces": [], "minReplicas": 1, "maxReplicas": 3}
@@ -138,9 +159,23 @@ class TestChartFiles:
         assert re.findall(r"- alert: (\w+)", chart) == re.findall(r"- alert: (\w+)", shipped)
 
 
-def _template(*arguments: str, release: str = "aegis") -> list[dict]:
+def _refused(*arguments: str) -> str:
+    """The error of a `helm template` that must fail."""
     result = subprocess.run(
-        [str(HELM), "template", release, str(CHART), *arguments],
+        [str(HELM), "template", "aegis", str(CHART), *arguments], capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    return result.stderr
+
+
+def _names(error: str, value: str) -> bool:
+    """Whether Helm's schema error names a value; Helm 3 and 4 write its path differently."""
+    return value in error or f"/{value.replace('.', '/')}" in error
+
+
+def _template(*arguments: str, release: str = "aegis", chart: Path = CHART) -> list[dict]:
+    result = subprocess.run(
+        [str(HELM), "template", release, str(chart), *arguments],
         capture_output=True,
         text=True,
         check=False,
@@ -197,10 +232,10 @@ class TestRendering:
 
         for field in ("securityContext", "terminationGracePeriodSeconds", "automountServiceAccountToken"):
             assert rendered[field] == base[field]
-        assert rendered["initContainers"][0]["command"] == base["initContainers"][0]["command"]
-        assert rendered["initContainers"][0]["securityContext"] == base["initContainers"][0]["securityContext"]
+        assert "initContainers" not in rendered
+        assert "initContainers" not in base
         [container], [expected] = rendered["containers"], base["containers"]
-        for field in ("securityContext", "readinessProbe", "livenessProbe", "resources", "ports", "env"):
+        for field in ("securityContext", "readinessProbe", "livenessProbe", "resources", "ports", "env", "terminationMessagePolicy"):
             assert container[field] == expected[field], field
         assert container["volumeMounts"] == expected["volumeMounts"]
         assert [v["name"] for v in rendered["volumes"]] == [v["name"] for v in base["volumes"]]
@@ -256,6 +291,23 @@ class TestRendering:
         assert pod["containers"][0]["command"] == expected["containers"][0]["command"]
         assert pod["containers"][0]["securityContext"] == expected["containers"][0]["securityContext"]
         assert pod["containers"][0]["env"] == expected["containers"][0]["env"]
+        assert "initContainers" not in pod
+        assert "initContainers" not in expected
+
+    def test_the_ownership_containers_match_the_kustomize_component(self):
+        documents = _template(*FIX_OWNERSHIP)
+        component = K8S / "fix-ownership"
+        control = yaml.safe_load((component / "control-plane-patch.yaml").read_text())
+        backup = yaml.safe_load((component / "backup-patch.yaml").read_text())
+
+        for rendered, patch in (
+            (_pod(_one(documents, "Deployment")), _pod(control)),
+            (_job_pod(_one(documents, "CronJob")), _job_pod(backup)),
+        ):
+            [init], [expected] = rendered["initContainers"], patch["initContainers"]
+            for field in ("name", "command", "securityContext", "volumeMounts"):
+                assert init[field] == expected[field], field
+            assert init["image"] == rendered["containers"][0]["image"]
 
     def test_the_backup_can_be_turned_off_and_tuned(self):
         off = _template("--set", "backup.enabled=false")
@@ -469,3 +521,200 @@ class TestRendering:
 
         [rule] = _one(documents, "NetworkPolicy")["spec"]["ingress"]
         assert "from" not in rule
+
+    def test_outgoing_rules_are_off_by_default_and_never_cut_off_dns(self):
+        policy = _one(_template("--set", "networkPolicy.enabled=true"), "NetworkPolicy")["spec"]
+        assert "egress" not in policy
+
+        rule = {"to": [{"ipBlock": {"cidr": "10.0.0.0/8"}}], "ports": [{"protocol": "TCP", "port": 9090}]}
+        limited = _one(
+            _template(
+                "--set", "networkPolicy.enabled=true",
+                "--set", "networkPolicy.egress.enabled=true",
+                "--set-json", f"networkPolicy.egress.rules={json.dumps([rule])}",
+            ),
+            "NetworkPolicy",
+        )["spec"]
+
+        assert limited["policyTypes"] == ["Ingress", "Egress"]
+        assert limited["egress"] == [
+            {"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+            rule,
+        ]
+        assert limited["ingress"] == policy["ingress"]
+
+    def test_outgoing_rules_that_are_switched_off_change_nothing(self):
+        on = ("--set", "networkPolicy.enabled=true")
+        rules = ("--set-json", 'networkPolicy.egress.rules=[{"ports":[{"protocol":"TCP","port":443}]}]')
+
+        assert _template(*on, "--set", "networkPolicy.egress.enabled=false") == _template(*on)
+        assert _template(*on, "--set", "networkPolicy.egress.enabled=false", *rules) == _template(*on)
+
+    def test_limiting_everything_by_an_empty_list_is_refused(self):
+        error = _refused("--set", "networkPolicy.enabled=true", "--set", "networkPolicy.egress.enabled=true")
+
+        assert "networkPolicy.egress.rules is empty" in error
+
+
+@needs_helm
+class TestWrongTypes:
+    """A wrong type is refused by name; the text "false" is a true value to a template."""
+
+    @pytest.mark.parametrize(
+        "switch",
+        [
+            "persistence.fixOwnership",
+            "backup.enabled",
+            "ingress.enabled",
+            "prometheusRule.enabled",
+            "serviceMonitor.enabled",
+            "networkPolicy.enabled",
+            "networkPolicy.egress.enabled",
+            "kubernetesRemediation.enabled",
+            "catalog.hasAdminUrl",
+        ],
+    )
+    def test_text_is_not_a_switch(self, switch):
+        assert _names(_refused("--set-string", f"{switch}=false"), switch)
+
+    @pytest.mark.parametrize("value", ["[]", '[{"ports":[{"port":443}]}]', "false"])
+    def test_an_egress_list_that_older_charts_ignored_does_not_isolate_the_pod(self, value):
+        error = _refused("--set", "networkPolicy.enabled=true", "--set-json", f"networkPolicy.egress={value}")
+
+        assert _names(error, "networkPolicy.egress")
+
+    @pytest.mark.parametrize("name", ["networkPolicy.ingressFrom", "networkPolicy.egress.rules"])
+    def test_rules_are_a_list_of_mappings(self, name):
+        for value in ('{"to": []}', '["monitoring"]'):
+            assert _names(_refused("--set-json", f"{name}={value}"), name)
+
+    def test_text_never_starts_a_root_container_even_without_the_schema(self, tmp_path):
+        chart = tmp_path / "aegis"
+        shutil.copytree(CHART, chart, ignore=shutil.ignore_patterns("values.schema.json"))
+        documents = _template("--set-string", "persistence.fixOwnership=false", chart=chart)
+
+        assert restricted_violations(documents) == []
+
+
+@needs_helm
+class TestRestrictedClusters:
+    """Every pod must be accepted by a namespace that enforces the "restricted" Pod Security Standard."""
+
+    @pytest.mark.parametrize("arguments", [(), EVERYTHING_ON], ids=["defaults", "everything on"])
+    def test_every_pod_is_restricted(self, arguments):
+        # `helm template` renders hooks and the pods `helm test` runs as well.
+        documents = _template(*arguments)
+
+        assert len([pod for document in documents for pod in pod_specs(document)]) >= 2
+        assert restricted_violations(documents) == []
+
+    def test_the_data_stays_writable_through_the_volume_group(self):
+        documents = _template()
+
+        for pod in (_pod(_one(documents, "Deployment")), _job_pod(_one(documents, "CronJob"))):
+            assert pod["securityContext"]["fsGroup"] == pod["securityContext"]["runAsGroup"] == 10001
+
+    def test_only_the_ownership_containers_break_the_rules_and_only_when_asked_for(self):
+        violations = restricted_violations(_template(*FIX_OWNERSHIP))
+
+        assert {violation.split(": ")[1] for violation in violations} == {"fix-data-ownership", "fix-backup-ownership"}
+
+    def test_values_from_an_older_release_still_render(self):
+        # `helm upgrade --reuse-values` keeps the old values, which lack the new keys.
+        documents = _template(
+            "--set", "persistence.fixOwnership=null",
+            "--set", "networkPolicy.enabled=true",
+            "--set", "networkPolicy.egress=null",
+        )  # fmt: skip
+
+        assert restricted_violations(documents) == []
+        assert _one(documents, "NetworkPolicy")["spec"]["policyTypes"] == ["Ingress"]
+
+
+PAYMENTS = (ROOT / "examples/payments-catalog.toml").read_text()
+# Neither can be told from the text alone: a label that looks like the key, and the key in disguise.
+LOOKS_LIKE_ONE = PAYMENTS.replace("{job=\"payments\"}'\n\n[[services]]", "{job=\"payments\",admin_url=\"x\"}'\n\n[[services]]")
+DISGUISED = PAYMENTS.replace('name = "payments"\n', 'name = "payments"\n"admin\\u005furl" = "http://payments"\n', 1)
+PLAIN = PAYMENTS.replace('name = "payments"\n', 'name = "payments"\nadmin_url = "http://payments"\n', 1)
+
+
+def _content(catalog: str) -> tuple[str, str]:
+    return ("--set-json", f"catalog.content={json.dumps(catalog)}")
+
+
+def _service_secret(*arguments: str) -> dict:
+    sources = _pod(_one(_template(*arguments), "Deployment"))["containers"][0]["envFrom"]
+    [reference] = [s["secretRef"] for s in sources if s.get("secretRef", {}).get("name") == "aegis-service-secrets"]
+    return reference
+
+
+def _notes(tmp_path: Path, *arguments: str) -> str:
+    """NOTES.txt as `helm install` prints it; `helm template` leaves it out, so render it as a manifest."""
+    chart = tmp_path / "aegis"
+    shutil.copytree(CHART, chart)
+    (chart / "templates/NOTES.txt").rename(chart / "templates/_notes.tpl")
+    notes = (chart / "templates/_notes.tpl").read_text()
+    (chart / "templates/_notes.tpl").write_text('{{- define "notes" -}}\n' + notes + "{{- end -}}\n")
+    (chart / "templates/notes.yaml").write_text('notes: {{ include "notes" . | toJson }}\n')
+    result = subprocess.run(
+        [str(HELM), "template", "aegis", str(chart), "-n", "ops", "-s", "templates/notes.yaml", *arguments],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return yaml.safe_load(result.stdout)["notes"]
+
+
+def test_the_example_catalogs_say_what_the_tests_below_assume(tmp_path):
+    def targets(catalog: str) -> set[str]:
+        path = tmp_path / "catalog.toml"
+        path.write_text(catalog)
+        return set(load_catalog(str(path)).remediation_targets)
+
+    assert LOOKS_LIKE_ONE != PAYMENTS
+    assert targets(PAYMENTS) == targets(LOOKS_LIKE_ONE) == set()
+    assert targets(DISGUISED) == targets(PLAIN) == {"payments"}
+
+
+@needs_helm
+class TestServiceSecret:
+    def test_the_bundled_catalog_does_not_need_the_secret(self):
+        assert _service_secret()["optional"] is True
+
+    @pytest.mark.parametrize(
+        "catalog", [PAYMENTS, LOOKS_LIKE_ONE, DISGUISED, PLAIN], ids=["none", "looks like one", "disguised", "plain"]
+    )
+    def test_a_catalog_of_your_own_waits_for_the_secret_unless_you_say_otherwise(self, catalog):
+        # The chart does not guess from the text: waiting is visible, a fix that fails later is not.
+        assert _service_secret(*_content(catalog))["optional"] is False
+        assert _service_secret(*_content(catalog), "--set", "catalog.hasAdminUrl=false")["optional"] is True
+        assert _service_secret(*_content(catalog), "--set", "catalog.hasAdminUrl=true")["optional"] is False
+
+    def test_a_catalog_mounted_elsewhere_counts_as_your_own(self):
+        mounted = ("--set", "config.AEGIS_CATALOG_PATH=/config/catalog.toml")
+
+        assert _service_secret(*mounted)["optional"] is False
+        assert _service_secret(*mounted, "--set", "catalog.hasAdminUrl=false")["optional"] is True
+
+    def test_a_catalog_the_chart_cannot_see_is_declared(self):
+        # AEGIS_CATALOG_PATH from a Secret, for example.
+        assert _service_secret("--set", "catalog.hasAdminUrl=true")["optional"] is False
+
+    def test_the_admin_secret_is_always_required(self):
+        sources = _pod(_one(_template(), "Deployment"))["containers"][0]["envFrom"]
+        [reference] = [s["secretRef"] for s in sources if s.get("secretRef", {}).get("name") == "aegis-secrets"]
+
+        assert "optional" not in reference
+
+    def test_the_install_notes_say_how_to_create_the_secret_only_when_it_is_needed(self, tmp_path):
+        catalog = ("--set-json", 'catalog.content="[[services]]\\nadmin_url = \\"http://api\\""')
+
+        assert "AEGIS_SERVICE_KEY" not in _notes(tmp_path / "default")
+        assert "AEGIS_SERVICE_KEY" not in _notes(tmp_path / "without", *catalog, "--set", "catalog.hasAdminUrl=false")
+        needed = _notes(tmp_path / "needed", *catalog)
+        assert "catalog.hasAdminUrl=false" in needed
+        assert "kubectl -n ops create secret generic aegis-service-secrets" in needed
+        assert "--from-literal=AEGIS_SERVICE_KEY=" in needed
+        unnamed = _notes(tmp_path / "unnamed", *catalog, "--set", "secrets.existingServiceSecret=")
+        assert "secrets.existingServiceSecret is empty" in unnamed

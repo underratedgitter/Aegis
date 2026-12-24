@@ -154,6 +154,7 @@ The executor only calls the service admin endpoints and Kubernetes Deployments n
 | [Configuration](docs/configuration.md) | Every environment variable, HTTP hardening, startup checks |
 | [API reference](docs/api.md) | Control-plane and demo-service calls |
 | [Operations](docs/operations.md) | Containers, backups, reliability, releases, Kubernetes, Helm chart |
+| [Strict Kubernetes clusters](docs/kubernetes.md) | "Restricted" pod security, first Helm install, volume ownership, upgrades, outgoing network rules |
 | [Single sign-on](docs/sso.md) | OIDC sign-in with Okta, Entra ID or Keycloak, group-to-role mapping |
 | [Remediation](docs/remediation.md) | How a fix is approved, run, verified and audited |
 | [Notifications](docs/notifications.md) | Signed webhooks, Slack, PagerDuty, Opsgenie, Teams, email, quiet hours |

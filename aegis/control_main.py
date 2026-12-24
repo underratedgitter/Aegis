@@ -1,10 +1,13 @@
 import ipaddress
 import os
+import sqlite3
+import sys
 from typing import Any
 
 import uvicorn
 
 from aegis.ai_providers import check_ca_file
+from aegis.database import check_sqlite, storage_problem
 from aegis.settings import Settings, SettingsError
 
 # Time to drain open connections on SIGTERM; with the engine join (15s) it must stay
@@ -53,6 +56,23 @@ def exposure_problem(host: str, settings: Settings) -> str | None:
     )
 
 
+def service_key_warning(settings: Settings) -> str | None:
+    """
+    What the operator's own catalog needs AEGIS_SERVICE_KEY for, when it is not set.
+
+    Watching works without the key, so this never stops startup. The bundled demo catalog is
+    left out: its services are optional.
+    """
+    targets = settings.catalog.remediation_targets
+    if not settings.catalog_path or not targets or settings.service_key.strip():
+        return None
+    return (
+        "Warning: AEGIS_SERVICE_KEY is not set, but the service catalog has an admin_url for "
+        f"{', '.join(sorted(targets))}. Aegis refuses to run clear_fault and scale_simulation "
+        "there until it has the key those services expect (docs/catalog.md)."
+    )
+
+
 def main() -> None:
     try:
         settings = Settings()
@@ -62,6 +82,14 @@ def main() -> None:
     host = os.getenv("AEGIS_HOST", "0.0.0.0")
     if problem := exposure_problem(host, settings):
         raise SystemExit(problem)
+    if not settings.database_url:
+        try:
+            check_sqlite(settings.db_path)
+        except (OSError, sqlite3.Error) as exc:
+            reason = storage_problem(exc, settings.db_path) or f"cannot use {settings.db_path}: {exc}"
+            raise SystemExit(f"Refusing to start: {reason}") from exc
+    if warning := service_key_warning(settings):
+        print(warning, file=sys.stderr)
     uvicorn.run(
         "aegis.control_plane:app",
         host=host,

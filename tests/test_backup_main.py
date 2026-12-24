@@ -1,5 +1,6 @@
 """The backup command: python -m aegis.backup_main [DEST]."""
 
+import os
 import sqlite3
 
 import pytest
@@ -86,3 +87,25 @@ def test_extra_arguments_print_usage_and_exit_2(capsys):
     captured = capsys.readouterr()
     assert "usage: python -m aegis.backup_main [DEST]" in captured.err
     assert captured.out == ""
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root can write everywhere")
+def test_an_unwritable_backup_volume_is_reported_with_the_way_out(database, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(os, "getuid", lambda: 10001)  # so the volume belongs to someone else
+    backups = tmp_path / "backups"
+    backups.mkdir(mode=0o555)
+
+    assert main([str(backups / "copy.db")]) == 1
+
+    error = capsys.readouterr().err
+    assert "backup failed: " in error
+    assert f"{backups} is not writable by uid {os.getuid()}" in error
+    assert "persistence.fixOwnership=true" in error
+
+
+def test_other_failures_do_not_blame_the_volume(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AEGIS_DB_PATH", str(tmp_path / "nowhere.db"))
+
+    assert main([str(tmp_path / "copy.db")]) == 1
+
+    assert "not writable" not in capsys.readouterr().err

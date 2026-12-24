@@ -27,3 +27,23 @@ app.kubernetes.io/name: aegis
 app.kubernetes.io/instance: {{ .ctx.Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
+
+{{/*
+"true" when the pod must wait for AEGIS_SERVICE_KEY: catalog.hasAdminUrl, or, when that is unset,
+whether the catalog is your own. The bundled demo catalog does not count: this chart does not deploy
+the demo services.
+*/}}
+{{- define "aegis.needsServiceKey" -}}
+{{- $declared := .Values.catalog.hasAdminUrl -}}
+{{- $own := or .Values.catalog.content (.Values.config | default dict).AEGIS_CATALOG_PATH -}}
+{{- if ternary $declared $own (kindIs "bool" $declared) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* "true" only for a real yes: to a template, the text "false" is true. */}}
+{{- define "aegis.fixOwnership" -}}
+{{- if eq (toString .Values.persistence.fixOwnership) "true" -}}
+true
+{{- end -}}
+{{- end -}}

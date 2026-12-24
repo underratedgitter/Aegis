@@ -131,7 +131,10 @@ jobs:
           # Everything optional switched on, so each template is rendered and linted.
           opts=(--set serviceMonitor.enabled=true --set prometheusRule.enabled=true
                 --set networkPolicy.enabled=true --set ingress.enabled=true
-                --set secrets.existingMetricsSecret=aegis-metrics)
+                --set secrets.existingMetricsSecret=aegis-metrics
+                --set persistence.fixOwnership=true
+                --set networkPolicy.egress.enabled=true
+                --set-json 'networkPolicy.egress.rules=[{"ports":[{"protocol":"TCP","port":443}]}]')
           helm lint --strict deploy/helm/aegis "${opts[@]}"
           helm template aegis deploy/helm/aegis "${opts[@]}" > /dev/null
 

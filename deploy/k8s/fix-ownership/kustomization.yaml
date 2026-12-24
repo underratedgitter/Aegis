@@ -1,0 +1,33 @@
+# Opt-in, for storage that ignores fsGroup (NFS, hostPath, CSI drivers with fsGroupPolicy: None) and
+# hands over volumes only root can write: init containers run chown on the data and the backup claim,
+# as root with the CHOWN capability. The base works without them, and a namespace that enforces the
+# "restricted" Pod Security Standard refuses the pods they are in. docs/kubernetes.md says who needs it.
+#
+# Add it to the kustomization you apply, for example in deploy/k8s/overlays/production:
+#
+#   components:
+#     - ../../fix-ownership
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - path: control-plane-patch.yaml
+  - path: backup-patch.yaml
+
+# The image the control plane itself runs, so there is no second tag to keep up to date.
+replacements:
+  - source:
+      kind: Deployment
+      name: control
+      fieldPath: spec.template.spec.containers.[name=control].image
+    targets:
+      - select:
+          kind: Deployment
+          name: control
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=fix-data-ownership].image
+      - select:
+          kind: CronJob
+          name: backup
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.initContainers.[name=fix-backup-ownership].image

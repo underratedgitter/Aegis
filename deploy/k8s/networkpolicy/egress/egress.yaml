@@ -1,0 +1,42 @@
+# Limits what the control plane can connect to: DNS, the other Aegis pods (the demo services' admin
+# API), and Prometheus and Loki in the "monitoring" namespace. Everything else is cut off, so add
+# what you use: other services' admin_url, notification receivers, the AI provider, the single
+# sign-on issuer, PostgreSQL, and the API server with deploy/k8s/remediation. Ports are the pods'
+# ports, not the Services'. Needs a CNI that enforces NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aegis-egress
+  labels:
+    app.kubernetes.io/name: aegis
+    app.kubernetes.io/part-of: aegis
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aegis
+      app.kubernetes.io/component: control
+  policyTypes:
+    - Egress
+  egress:
+    # To any address: cluster DNS may be a pod, a node-local cache or a server outside the cluster.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 8000
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aegis
+    - ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 3100
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
