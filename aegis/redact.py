@@ -1,11 +1,17 @@
-"""Scrub text of personal data and credentials before it leaves for an LLM.
+"""Scrub text of personal data and credentials.
 
 Logs, incident fields and runbooks can carry email addresses, client addresses and tokens.
 Whatever Aegis sends to a model provider goes through `redact_text` first. It works on the
 serialised text, so it needs no knowledge of where a value came from, and its replacements
 contain no quotes or backslashes, so JSON that went in is still JSON when it comes out.
-It is deliberately a blunt, pattern-based filter: it will miss a secret with no recognisable
-shape, which is why the model is also never given more than the named tools return.
+
+Alert labels and annotations are scrubbed earlier, before they are stored, with
+`redact_label` and `redact_secrets`. Those keep IP addresses, which operators need to tell
+targets apart, except under a label that names a client's address.
+
+This is deliberately a blunt, pattern-based filter: it will miss a secret with no
+recognisable shape, which is why the model is also never given more than the named tools
+return.
 """
 
 from __future__ import annotations
@@ -13,8 +19,10 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from aegis.errors import redact_urls
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection, Mapping
 
 _HEX = "[0-9A-Fa-f]{1,4}"
 _VALUE = r"[A-Za-z0-9._~+/=-]"
@@ -29,8 +37,10 @@ def _ipv6(match: re.Match[str]) -> str:
     return _replace("ip") if re.search("[0-9A-Fa-f]", match.group(0)) else match.group(0)
 
 
+_Rules = tuple[tuple[re.Pattern[str], "str | Callable[[re.Match[str]], str]"], ...]
+
 # Order matters: a credential header is removed whole before the narrower patterns look at it.
-_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
+_SECRET_RULES: _Rules = (
     (
         re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)(?:(?:bearer|basic|token)\s+)?[^\s\"',;]+"),
         r"\1" + _replace("credential"),
@@ -49,8 +59,10 @@ _RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...]
         ),
         r"\1" + _replace("secret"),
     ),
-    (re.compile(r"\b[0-9A-Fa-f]{32,}\b"), _replace("hex")),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b"), _replace("email")),
+)
+_HEX_RULES: _Rules = ((re.compile(r"\b[0-9A-Fa-f]{32,}\b"), _replace("hex")),)
+_IP_RULES: _Rules = (
     (
         re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d)"),
         _replace("ip"),
@@ -63,8 +75,53 @@ _RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...]
 )
 
 
-def redact_text(text: str) -> str:
-    """Replace emails, IP addresses, tokens and credential headers with `[redacted:<kind>]`."""
-    for pattern, replacement in _RULES:
+# Label names, lowercased with punctuation removed, whose value is secret whatever it looks
+# like. A bare "secret" is the name of a Kubernetes Secret, not its content.
+_SECRET_LABEL = re.compile(
+    r"(?:password|passwd|passphrase|pwd|token|apikey|accesskey|secretkey|privatekey|credentials?"
+    r"|authorization|cookie|sessionid|connectionstring|dsn|email|.secret)$"
+)
+_CLIENT_ADDRESS_LABEL = re.compile(r"(?:(?:client|remote|user|peer|source|src)(?:ip|addr|address)|forwardedfor)$")
+# Labels whose long hex values identify a container, image or commit.
+_IDENTIFIER_LABEL = re.compile(r"(?:id|uid|sha|digest|revision|commit|image|hash)$")
+
+
+def _apply(text: str, rules: _Rules) -> str:
+    for pattern, replacement in rules:
         text = pattern.sub(replacement, text)
     return text
+
+
+def redact_text(text: str) -> str:
+    """Replace emails, IP addresses, tokens and credential headers with `[redacted:<kind>]`."""
+    return _apply(text, _SECRET_RULES + _HEX_RULES + _IP_RULES)
+
+
+def redact_secrets(text: str, known: Collection[str] = (), *, keep_hex: bool = False) -> str:
+    """Like `redact_text`, keeping IP addresses. `known` values are removed wherever they appear."""
+    for value in sorted(known, key=len, reverse=True):
+        text = text.replace(value, _replace("secret"))
+    return _apply(redact_urls(text), _SECRET_RULES if keep_hex else _SECRET_RULES + _HEX_RULES)
+
+
+def _normalised(key: str) -> str:
+    return re.sub("[^a-z0-9]", "", key.lower())
+
+
+def redact_label(key: str, value: str) -> str:
+    """One label's value as it may be stored: judged by its name first, then by its shape."""
+    name = _normalised(key)
+    if value and _SECRET_LABEL.search(name):
+        return _replace("secret")
+    if value and _CLIENT_ADDRESS_LABEL.search(name):
+        return _replace("ip")
+    return redact_secrets(value, keep_hex=bool(_IDENTIFIER_LABEL.search(name)))
+
+
+def secret_values(labels: Mapping[str, str]) -> set[str]:
+    """The values of secret labels that are long enough to look for in free text."""
+    return {
+        value
+        for key, value in labels.items()
+        if len(value) >= 4 and not value.startswith("[redacted:") and _SECRET_LABEL.search(_normalised(key))
+    }

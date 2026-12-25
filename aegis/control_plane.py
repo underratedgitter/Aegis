@@ -38,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 from aegis import __version__
 from aegis.agent import LLM_BREAKER_COOLDOWN_SECONDS, LLM_BREAKER_FAILURES, AgentInvestigator
 from aegis.ai_providers import ai_destination, check_ca_file
+from aegis.alertmanager import scrub_incident
 from aegis.auth import AuthFailureLimiter, bearer_header, presented_token, token_matches
 from aegis.breaker import CircuitBreaker
 from aegis.database import open_store
@@ -167,6 +168,7 @@ def _recover_after_failover() -> None:
     """Finish what the previous leader left behind. A single process does all of this at startup."""
     verifications_before = _older_than_any_run(settings.remediation_verify_seconds)
     store.withdraw_unverifiable_approvals()
+    store.rewrite_alert_incidents(scrub_incident)
     remediation.resume_verifications(stale_before=verifications_before)
 
 
@@ -577,6 +579,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     if not store.shared:
         store.recover_interrupted_executions()
         store.withdraw_unverifiable_approvals()
+        store.rewrite_alert_incidents(scrub_incident)
         remediation.resume_verifications()
     engine.start()
     try:

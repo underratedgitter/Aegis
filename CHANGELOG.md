@@ -235,6 +235,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Secrets, emails and client addresses in alert labels and annotations are redacted before they
+  are stored. Incidents from earlier releases are redacted at startup; older backups are not.
 - An Alertmanager incident no longer resolves while other instances of the alert (other pods or
   targets) are still firing. Instances are tracked per incident, and redelivered or out-of-order
   notifications are handled. See `docs/api.md#alert-instances`.

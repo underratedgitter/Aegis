@@ -145,6 +145,17 @@ One incident covers every instance of an alert on a service, such as several pod
 - An incident tracks at most 100 instances. Beyond that, or for an incident opened by an earlier release whose evidence history had already filled, Aegis cannot tell whether everything resolved: it leaves the incident for someone to resolve by hand and says so in the timeline.
 - Aegis knows only the alerts it receives. Leave the receiver's `max_alerts` unset, and raise `AEGIS_MAX_BODY_BYTES` if your groups are large: a truncated or refused notification can leave firing instances unknown.
 
+#### Sensitive labels and annotations
+
+Alerts are redacted before anything is stored, so the API, control room, notifications and exports only ever see the redacted text:
+
+- A label is replaced by `[redacted:secret]` when its name ends in `password`, `passwd`, `passphrase`, `pwd`, `token`, `api_key`, `access_key`, `secret_key`, `private_key`, `credential(s)`, `authorization`, `cookie`, `session_id`, `connection_string`, `dsn`, `email` or `<something>_secret`, and by `[redacted:ip]` when it names a client's address (`client_ip`, `remote_addr`, `source_ip`, ...). The same values are removed from the alert's annotations.
+- In any label or annotation, recognisable tokens, emails, URL credentials and `password=...` pairs are replaced. Other IP addresses are kept, since they tell targets apart.
+- Instances are still told apart by the fingerprint, or a digest of the original labels. An alert name or service that needs redacting carries a short digest of the original in `root_cause_key`.
+- At startup, incidents stored by an earlier release are redacted the same way. Backups taken before the upgrade, and free space in the database file, may still hold the originals.
+
+This is pattern matching: a secret with no recognisable shape under an ordinary label name is stored as sent. Do not put secrets in alert labels.
+
 #### Alert investigations
 
 Name the affected service in the alert's `service` label (or `job`) exactly as the catalog does; that is what connects an alert to your telemetry. For such an incident Aegis, without an LLM even when one is configured:

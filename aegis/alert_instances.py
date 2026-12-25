@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
 
+from aegis.redact import redact_label
+
 # Bounds the size of one incident; beyond it Aegis stops resolving the incident by itself.
 MAX_INSTANCES = 100
 MAX_LABELS = 8
@@ -78,7 +80,9 @@ def identify(fingerprint: str, labels: dict[str, str], starts_at: str) -> AlertI
         k for k in labels if k not in LEADING_LABELS + SHARED_LABELS
     )
     return AlertInstance(
-        key, _utc(starts_at), {k[:LABEL_CHARS]: labels[k][:LABEL_CHARS] for k in shown[:MAX_LABELS]}
+        key,
+        _utc(starts_at),
+        {k[:LABEL_CHARS]: redact_label(k, labels[k][: LABEL_CHARS * 6])[:LABEL_CHARS] for k in shown[:MAX_LABELS]},
     )
 
 

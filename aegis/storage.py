@@ -18,7 +18,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from aegis.alert_instances import Tracking
 from aegis.memory import rank
-from aegis.models import ExecutionState, Severity, approved_revision, recommendation_revision
+from aegis.models import (
+    ALERTMANAGER_ROOT_PREFIX,
+    ExecutionState,
+    Severity,
+    approved_revision,
+    recommendation_revision,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Sequence
@@ -786,6 +792,57 @@ class Store:
                     )
                 self._write_change(current, change)
             return self.get_incident(current["id"]), outcome
+
+    def rewrite_alert_incidents(
+        self,
+        rewrite: Callable[
+            [dict[str, Any], list[dict[str, Any]], int],
+            tuple[dict[str, Any], list[dict[str, Any]]] | None,
+        ],
+    ) -> int:
+        """Apply `rewrite` to every stored Alertmanager incident and its events, one at a time.
+
+        `rewrite` returns the incident and the events to write back, or None to leave them.
+
+        Returns:
+            The number of incidents rewritten.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id FROM incidents WHERE root_cause_key LIKE ?", (ALERTMANAGER_ROOT_PREFIX + "%",)
+            ).fetchall()
+        rewritten = 0
+        for row in rows:
+            with self.lock, self._exclusive("incidents"):
+                current = self._locked_incident(row["id"])
+                if current is None:
+                    continue
+                events = [
+                    {
+                        "id": event["id"],
+                        "kind": event["kind"],
+                        "message": event["message"],
+                        "data": json.loads(event["data_json"] or "{}"),
+                    }
+                    for event in self.db.execute(
+                        "SELECT id, kind, message, data_json FROM events WHERE incident_id = ?", (row["id"],)
+                    ).fetchall()
+                ]
+                result = rewrite(current, events, self.max_evidence)
+                if result is None:
+                    continue
+                incident, changed = result
+                self.db.execute(
+                    "UPDATE incidents SET title = ?, root_cause_key = ?, data_json = ? WHERE id = ?",
+                    (incident["title"], incident["root_cause_key"], json.dumps(incident["data"]), row["id"]),
+                )
+                for event in changed:
+                    self.db.execute(
+                        "UPDATE events SET message = ?, data_json = ? WHERE id = ?",
+                        (event["message"], json.dumps(event["data"]), event["id"]),
+                    )
+                rewritten += 1
+        return rewritten
 
     def _latest_by_root(self, root_cause_key: str) -> dict[str, Any] | None:
         """Inside `_exclusive`: the root cause's active incident, else its most recent one."""
