@@ -3,7 +3,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from aegis import control_plane
+from aegis import alert_instances, control_plane
 from aegis.control_plane import app, store
 from aegis.rbac import ROLE_PERMISSIONS, Permission, Role
 
@@ -106,6 +106,173 @@ def test_a_resolved_alert_resolves_its_incident(client):
     (incident,) = alertmanager_incidents()
     assert incident["status"] == "resolved" and incident["resolved_at"]
     assert "alertmanager" in " ".join(e["message"].lower() for e in store.events(incident["id"]))
+
+
+def pod(name, status="firing", **extra):
+    extra.setdefault("fingerprint", f"fp-{name}")
+    return alert(status=status, labels={"pod": name}, **extra)
+
+
+def send(client, *alerts):
+    return client.post(URL, json=payload(*alerts), headers=ADMIN).json()
+
+
+def test_resolving_one_of_two_firing_instances_keeps_the_incident_open(client):
+    send(client, pod("a"), pod("b"))
+
+    counts = send(client, pod("b", "resolved"))
+
+    assert counts["resolved"] == 0 and counts["updated"] == 1
+    (incident,) = alertmanager_incidents()
+    assert incident["status"] != "resolved"
+
+
+def statuses():
+    return [i["status"] for i in alertmanager_incidents()]
+
+
+def test_the_incident_resolves_when_the_last_instance_does(client):
+    send(client, pod("a"), pod("b"))
+    send(client, pod("b", "resolved"))
+
+    counts = send(client, pod("a", "resolved"))
+
+    assert counts["resolved"] == 1 and statuses() == ["resolved"]
+
+
+def test_duplicate_deliveries_change_nothing_and_notify_once(client, monkeypatch):
+    sent = []
+    monkeypatch.setattr(control_plane.engine, "_notify", lambda event, incident, **extra: sent.append(event))
+    send(client, pod("a"))
+    send(client, pod("a"))
+
+    (incident,) = alertmanager_incidents()
+    assert len(incident["data"]["evidence"]) == 1
+    send(client, pod("a", "resolved"))
+    assert send(client, pod("a", "resolved"))["ignored"] == 1
+    assert sent == ["incident.opened", "incident.resolved"]
+    assert [e["kind"] for e in store.events(incident["id"])].count("resolved") == 1
+
+
+def test_instances_without_a_fingerprint_are_told_apart_by_their_labels(client):
+    send(client, pod("a", fingerprint=None), pod("b", fingerprint=None))
+
+    send(client, pod("a", "resolved", fingerprint=None))
+    assert statuses() != ["resolved"]
+    send(client, pod("b", "resolved", fingerprint=None))
+    assert statuses() == ["resolved"]
+
+
+def test_a_stale_resolution_does_not_close_a_newer_firing(client):
+    send(client, pod("a", startsAt="2026-01-01T02:00:00Z"))
+
+    counts = send(client, pod("a", "resolved", startsAt="2026-01-01T01:00:00.5Z"))
+
+    assert counts["ignored"] == 1 and statuses() != ["resolved"]
+
+
+def test_a_stale_firing_does_not_reopen_a_resolved_incident(client):
+    send(client, pod("a", startsAt="2026-01-01T02:00:00Z"))
+    send(client, pod("a", "resolved", startsAt="2026-01-01T02:00:00Z"))
+
+    counts = send(client, pod("a", startsAt="2026-01-01T01:00:00Z"))
+
+    assert counts["ignored"] == 1 and statuses() == ["resolved"]
+
+
+def test_a_new_episode_reopens_the_incident_and_needs_resolving_again(client):
+    send(client, pod("a"), pod("b"))
+    send(client, pod("a", "resolved"), pod("b", "resolved"))
+
+    counts = send(client, pod("a", startsAt="2026-01-01T03:00:00Z"))
+
+    assert counts["opened"] == 1 and statuses() != ["resolved"]
+    send(client, pod("a", "resolved", startsAt="2026-01-01T03:00:00Z"))
+    assert statuses() == ["resolved"]
+
+
+def test_a_resolution_that_arrives_after_a_manual_resolve_is_remembered(client):
+    send(client, pod("a"), pod("b"))
+    (incident,) = alertmanager_incidents()
+    client.post(f"/api/incidents/{incident['id']}/resolve", json={"approver": "sam"}, headers=ADMIN)
+    send(client, pod("b", "resolved"))
+
+    send(client, pod("a", startsAt="2026-01-01T03:00:00Z"))
+    send(client, pod("a", "resolved", startsAt="2026-01-01T03:00:00Z"))
+
+    assert statuses() == ["resolved"]
+
+
+def test_the_same_alert_name_on_two_services_resolves_separately(client):
+    search = {"labels": {"service": "search"}}
+    send(client, alert(), alert(**search))
+
+    send(client, alert(status="resolved", **search))
+
+    by_root = {i["root_cause_key"]: i["status"] for i in alertmanager_incidents()}
+    assert by_root["alertmanager:HighErrorRate:search"] == "resolved"
+    assert by_root["alertmanager:HighErrorRate:payments"] != "resolved"
+
+
+def as_before_tracking(incident_id):
+    """Strip the instance state, leaving an incident as an earlier release stored it."""
+    data = store.get_incident(incident_id)["data"]
+    del data["alert_instances"], data["alert_tracking_incomplete"]
+    store.update_incident(incident_id, data=data)
+
+
+def test_an_incident_from_before_tracking_waits_for_every_instance_it_saw(client):
+    send(client, pod("a"), pod("b"))
+    (incident,) = alertmanager_incidents()
+    as_before_tracking(incident["id"])
+
+    send(client, pod("b", "resolved"))
+    assert statuses() != ["resolved"]
+    send(client, pod("a", "resolved"))
+    assert statuses() == ["resolved"]
+
+
+def test_a_resolution_for_an_instance_never_seen_closes_nothing(client):
+    send(client, pod("a"))
+    (incident,) = alertmanager_incidents()
+    as_before_tracking(incident["id"])
+
+    assert send(client, pod("z", "resolved"))["ignored"] == 1
+    assert statuses() != ["resolved"]
+
+
+def test_an_incident_from_before_tracking_with_a_full_history_is_left_to_an_operator(client, monkeypatch):
+    monkeypatch.setattr(store, "max_evidence", 2)
+    send(client, pod("a"), pod("b"))
+    (incident,) = alertmanager_incidents()
+    as_before_tracking(incident["id"])
+
+    send(client, pod("a", "resolved"), pod("b", "resolved"))
+
+    assert statuses() != ["resolved"]
+    assert "by hand" in store.events(incident["id"])[-1]["message"]
+
+
+def test_instances_beyond_the_cap_are_bounded_and_block_automatic_resolution(client, monkeypatch):
+    monkeypatch.setattr(alert_instances, "MAX_INSTANCES", 2)
+    send(client, pod("a"), pod("b"), pod("c"))
+
+    send(client, pod("a", "resolved"), pod("b", "resolved"), pod("c", "resolved"))
+
+    (incident,) = alertmanager_incidents()
+    assert len(incident["data"]["alert_instances"]) == 2 and incident["status"] != "resolved"
+    assert incident["data"]["alert_tracking_incomplete"] is True
+
+
+def test_a_long_resolved_instance_makes_room_for_a_new_one(client, monkeypatch):
+    monkeypatch.setattr(alert_instances, "MAX_INSTANCES", 2)
+    send(client, pod("a"), pod("b"))
+    send(client, pod("a", "resolved"))
+
+    send(client, pod("c"))
+    send(client, pod("b", "resolved"), pod("c", "resolved"))
+
+    assert statuses() == ["resolved"]
 
 
 def test_a_resolved_alert_with_no_incident_is_ignored(client):

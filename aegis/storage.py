@@ -16,11 +16,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from aegis.alert_instances import Tracking
 from aegis.memory import rank
 from aegis.models import ExecutionState, Severity, approved_revision, recommendation_revision
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Sequence
+
+    from aegis.alert_instances import AlertInstance
 
 try:
     import psycopg
@@ -686,57 +689,201 @@ class Store:
         Returns:
             Tuple of (incident_dict, created_flag)
         """
-        with self.lock, self._exclusive("incidents"):
-            now = utc_now()
-            existing = self.find_active_by_root(root_cause_key)
-            if existing:
-                evidence_history = [*existing["data"].get("evidence", []), evidence]
-                merged = {
-                    **existing["data"],
-                    "latest_evidence": evidence,
-                    "evidence": evidence_history[-self.max_evidence :],
-                }
-                # A higher-severity rule firing on the same root (latency, then checkout
-                # down) must not leave the incident understated; severity never goes down.
-                raised = SEVERITY_RANK.get(severity, -1) > SEVERITY_RANK.get(existing["severity"], -1)
-                self.db.execute(
-                    "UPDATE incidents SET last_seen = ?, data_json = ?, severity = ?, title = ? "
-                    "WHERE id = ?",
-                    (
-                        now,
-                        json.dumps(merged),
-                        severity if raised else existing["severity"],
-                        title if raised else existing["title"],
-                        existing["id"],
-                    ),
-                )
-                if raised:
-                    self.add_event(
-                        existing["id"],
-                        "severity_raised",
-                        f"Severity raised from {existing['severity']} to {severity}: {title}",
-                        evidence,
-                        commit=False,
-                    )
-                if self._signal_event_due(existing["id"], evidence, now):
-                    self.add_event(
-                        existing["id"], "signal", f"Signal still active: {title}", evidence,
-                        commit=False,
-                    )
-                self.db.commit()
-                return self.get_incident(existing["id"]) or existing, False
+        with self.lock:
+            with self._exclusive("incidents"):
+                existing = self.find_active_by_root(root_cause_key)
+                written = self._upsert(existing, incident_id, title, severity, root_cause_key, evidence)
+            return self.get_incident(written) or {}, existing is None
 
-            data = {"latest_evidence": evidence, "evidence": [evidence]}
+    def record_alert(
+        self,
+        incident_id: str,
+        title: str,
+        severity: str,
+        root_cause_key: str,
+        evidence: dict[str, Any],
+        instance: AlertInstance,
+        *,
+        reopen_seconds: int,
+    ) -> tuple[dict[str, Any], str]:
+        """File a firing alert: mark its instance and open, reopen or refresh the incident.
+
+        All in one transaction, so a resolution arriving meanwhile sees either all or none of it.
+
+        Returns:
+            The incident, and "opened", "reopened", "updated", or "stale" for a notification
+            older than what is recorded, which changes nothing.
+        """
+        with self.lock:
+            with self._exclusive("incidents"):
+                latest = self._latest_by_root(root_cause_key)
+                tracking = Tracking.load(latest["data"], self.max_evidence) if latest else Tracking({})
+                known = tracking.instances.get(instance.key)
+                if latest and instance.is_older_than(known):
+                    return latest, "stale"
+                outcome = "updated"
+                existing = latest
+                if latest and latest["status"] in CLOSED_STATUSES:
+                    if self._reopen(latest, reopen_seconds):
+                        outcome = "reopened"
+                    else:
+                        existing, known, tracking = None, None, Tracking({})
+                if existing is None:
+                    outcome = "opened"
+                # A redelivery adds nothing to the history.
+                repeat = bool(
+                    known and known["status"] == "firing" and known["starts_at"] == instance.starts_at
+                )
+                tracking.put(instance.key, instance.record("firing", known))
+                written = self._upsert(
+                    existing, incident_id, title, severity, root_cause_key, evidence,
+                    extra=tracking.data(), repeat=repeat,
+                )
+            return self.get_incident(written) or {}, outcome
+
+    def resolve_alert(
+        self, root_cause_key: str, instance: AlertInstance, *, resolvable: Collection[str]
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Mark one alert instance resolved, and the incident once none is left firing.
+
+        A resolution for an instance that was never seen, or older than its recorded episode,
+        changes nothing.
+
+        Returns:
+            The incident, and "resolved" when it closed, "updated" when it stays active, or
+            "ignored".
+        """
+        with self.lock:
+            with self._exclusive("incidents"):
+                current = self._latest_by_root(root_cause_key)
+                if current is None:
+                    return None, "ignored"
+                tracking = Tracking.load(current["data"], self.max_evidence)
+                known = tracking.instances.get(instance.key)
+                if known is None or known["status"] == "resolved" or instance.is_older_than(known):
+                    return current, "ignored"
+                tracking.put(instance.key, instance.record("resolved", known))
+                # Recorded even on a finished incident, so a later reopening starts from the truth.
+                if current["status"] in CLOSED_STATUSES:
+                    self._write_change(current, _Change(tracking.data()))
+                    return current, "ignored"
+                firing = tracking.firing()
+                if not firing and tracking.complete and current["status"] in resolvable:
+                    outcome = "resolved"
+                    change = _Change(
+                        tracking.data(), "resolved", utc_now(),
+                        (("resolved", "Alertmanager reports the alert resolved", {}),),
+                    )
+                else:
+                    outcome = "updated"
+                    message = f"Alertmanager reports one instance resolved; {firing} still firing"
+                    if not tracking.complete:
+                        message += (
+                            ". Aegis could not track every instance, so resolve this incident by hand"
+                        )
+                    change = _Change(
+                        tracking.data(), events=(("alert_instance_resolved", message, {}),)
+                    )
+                self._write_change(current, change)
+            return self.get_incident(current["id"]), outcome
+
+    def _latest_by_root(self, root_cause_key: str) -> dict[str, Any] | None:
+        """Inside `_exclusive`: the root cause's active incident, else its most recent one."""
+        found = self.find_active_by_root(root_cause_key)
+        if found is None:
+            found = self._row(
+                self.db.execute(
+                    "SELECT * FROM incidents WHERE root_cause_key = ? ORDER BY last_seen DESC LIMIT 1",
+                    (root_cause_key,),
+                ).fetchone()
+            )
+        return self._locked_incident(found["id"]) if found else None
+
+    def _reopen(self, incident: dict[str, Any], cooldown: int) -> bool:
+        """Inside `_exclusive`: reopen an incident that resolved within `cooldown` seconds."""
+        resolved_at = incident["resolved_at"]
+        if cooldown <= 0 or incident["status"] != "resolved" or not resolved_at:
+            return False
+        if datetime.fromisoformat(resolved_at) < datetime.now(UTC) - timedelta(seconds=cooldown):
+            return False
+        self.db.execute(
+            "UPDATE incidents SET status = 'open', resolved_at = NULL WHERE id = ?", (incident["id"],)
+        )
+        self.add_event(
+            incident["id"],
+            "reopened",
+            f"Signal returned within {cooldown}s of resolution; reopened instead of opening a new incident",
+            commit=False,
+        )
+        return True
+
+    def _upsert(
+        self,
+        existing: dict[str, Any] | None,
+        incident_id: str,
+        title: str,
+        severity: str,
+        root_cause_key: str,
+        evidence: dict[str, Any],
+        *,
+        extra: dict[str, Any] | None = None,
+        repeat: bool = False,
+    ) -> str:
+        """Inside `_exclusive`: write evidence to `existing`, or insert a new incident.
+
+        Returns:
+            The ID of the incident written.
+        """
+        now = utc_now()
+        if existing:
+            history = existing["data"].get("evidence", [])
+            if not repeat:
+                history = [*history, evidence]
+            merged = {
+                **existing["data"],
+                **(extra or {}),
+                "latest_evidence": evidence,
+                "evidence": history[-self.max_evidence :],
+            }
+            # A higher-severity rule firing on the same root (latency, then checkout
+            # down) must not leave the incident understated; severity never goes down.
+            raised = SEVERITY_RANK.get(severity, -1) > SEVERITY_RANK.get(existing["severity"], -1)
             self.db.execute(
-                "INSERT INTO incidents(id,title,severity,status,root_cause_key,"
-                "first_seen,last_seen,data_json) VALUES(?,?,?,?,?,?,?,?)",
-                (incident_id, title, severity, "open", root_cause_key, now, now, json.dumps(data)),
+                "UPDATE incidents SET last_seen = ?, data_json = ?, severity = ?, title = ? "
+                "WHERE id = ?",
+                (
+                    now,
+                    json.dumps(merged),
+                    severity if raised else existing["severity"],
+                    title if raised else existing["title"],
+                    existing["id"],
+                ),
             )
-            self.add_event(
-                incident_id, "detected", f"Incident detected: {title}", evidence, commit=False
-            )
-            self.db.commit()
-            return self.get_incident(incident_id) or {}, True
+            if raised:
+                self.add_event(
+                    existing["id"],
+                    "severity_raised",
+                    f"Severity raised from {existing['severity']} to {severity}: {title}",
+                    evidence,
+                    commit=False,
+                )
+            if self._signal_event_due(existing["id"], evidence, now):
+                self.add_event(
+                    existing["id"], "signal", f"Signal still active: {title}", evidence,
+                    commit=False,
+                )
+            return str(existing["id"])
+
+        data = {"latest_evidence": evidence, "evidence": [evidence], **(extra or {})}
+        self.db.execute(
+            "INSERT INTO incidents(id,title,severity,status,root_cause_key,"
+            "first_seen,last_seen,data_json) VALUES(?,?,?,?,?,?,?,?)",
+            (incident_id, title, severity, "open", root_cause_key, now, now, json.dumps(data)),
+        )
+        self.add_event(
+            incident_id, "detected", f"Incident detected: {title}", evidence, commit=False
+        )
+        return incident_id
 
     def _signal_event_due(self, incident_id: str, evidence: dict[str, Any], now: str) -> bool:
         """Whether a still-active signal deserves a timeline event.

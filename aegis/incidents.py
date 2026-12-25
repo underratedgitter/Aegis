@@ -27,6 +27,7 @@ from aegis.telemetry import query_source
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
+    from aegis.alertmanager import MappedAlert
     from aegis.models import AlertmanagerAlert
     from aegis.notifications import WebhookNotifier
     from aegis.settings import Settings
@@ -444,24 +445,25 @@ class IncidentEngine:
             "inc-" + uuid.uuid4().hex[:10], title, severity.value, root, evidence
         )
         if created or reopened:
-            self._notify(EVENT_OPENED, incident, reopened=reopened)
-        if (
-            investigate
-            and (created or reopened)
-            and self.store.transition_status(incident["id"], "open", "investigating")
-        ):
+            self._announce(incident, reopened=reopened, investigate=investigate)
+        return incident
+
+    def _announce(self, incident: dict[str, Any], *, reopened: bool, investigate: bool) -> None:
+        """Notify about a new or reopened incident and start its investigation."""
+        self._notify(EVENT_OPENED, incident, reopened=reopened)
+        if investigate and self.store.transition_status(incident["id"], "open", "investigating"):
             self.store.add_event(
                 incident["id"], "investigation_started", "Aegis is collecting evidence"
             )
             self._spawn_investigation(incident["id"])
-        return incident
 
     def ingest_alerts(self, alerts: Sequence[AlertmanagerAlert]) -> dict[str, int]:
         """File Alertmanager alerts as incidents, and resolve the ones it says have resolved.
 
         Each distinct alertname and service is one incident, opened or refreshed like a polled
         signal (so notifications and reopening behave the same). The polling engine never reads
-        these signals, so Alertmanager's `resolved` is the only thing that closes them.
+        these signals, so Alertmanager's `resolved` is the only thing that closes them, once
+        every instance that fired has resolved.
         """
         counts = {"received": len(alerts), "opened": 0, "updated": 0, "resolved": 0, "ignored": 0}
         for alert in alerts:
@@ -469,29 +471,37 @@ class IncidentEngine:
             if mapped is None:
                 counts["ignored"] += 1
             elif alert.status == "resolved":
-                counts["resolved" if self._resolve_external(mapped.root) else "ignored"] += 1
+                counts[self._resolve_external(mapped)] += 1
             else:
-                existed = self.store.find_active_by_root(mapped.root) is not None
-                self._record(mapped.root, mapped.title, mapped.severity, mapped.evidence)
-                counts["updated" if existed else "opened"] += 1
+                counts[self._record_external(mapped)] += 1
         return counts
 
-    def _resolve_external(self, root: str) -> bool:
-        """Resolve the active incident for an alert Alertmanager reports resolved."""
-        incident = self.store.find_active_by_root(root)
-        if incident is None:
-            return False
-        resolved = self.store.merge_incident(
-            incident["id"],
-            status="resolved",
-            resolved_at=utc_now(),
-            only_if_status=AUTO_RESOLVABLE | {"investigating"},
+    def _record_external(self, mapped: MappedAlert) -> str:
+        """File one firing alert; returns the ingest count it belongs to."""
+        incident, outcome = self.store.record_alert(
+            "inc-" + uuid.uuid4().hex[:10],
+            mapped.title,
+            mapped.severity.value,
+            mapped.root,
+            mapped.evidence,
+            mapped.instance,
+            reopen_seconds=self.settings.reopen_cooldown_seconds,
         )
-        if not resolved:
-            return False
-        self.store.add_event(incident["id"], "resolved", "Alertmanager reports the alert resolved")
-        self._notify(EVENT_RESOLVED, resolved, resolution="alertmanager")
-        return True
+        if outcome == "stale":
+            return "ignored"
+        if outcome == "updated":
+            return "updated"
+        self._announce(incident, reopened=outcome == "reopened", investigate=True)
+        return "opened"
+
+    def _resolve_external(self, mapped: MappedAlert) -> str:
+        """Apply one resolved alert; returns the ingest count it belongs to."""
+        incident, outcome = self.store.resolve_alert(
+            mapped.root, mapped.instance, resolvable=AUTO_RESOLVABLE | {"investigating"}
+        )
+        if incident is not None and outcome == "resolved":
+            self._notify(EVENT_RESOLVED, incident, resolution="alertmanager")
+        return outcome
 
     def _reopen_recent(self, root: str) -> bool:
         """Reopen the incident for this root cause if it resolved within the cooldown."""

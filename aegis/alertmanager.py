@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from aegis.alert_instances import AlertInstance, identify
 from aegis.models import ALERTMANAGER_ROOT_PREFIX, Severity
 from aegis.storage import utc_now
 
@@ -45,6 +46,7 @@ class MappedAlert:
     title: str
     severity: Severity
     evidence: dict[str, Any]
+    instance: AlertInstance
 
 
 def _clip(text: str, limit: int) -> str:
@@ -84,4 +86,5 @@ def map_alert(alert: AlertmanagerAlert) -> MappedAlert | None:
         title=_clip(summary or name, TITLE_MAX_CHARS),
         severity=SEVERITIES.get(alert.labels.get("severity", "").strip().lower(), Severity.MEDIUM),
         evidence=evidence,
+        instance=identify(alert.fingerprint or "", alert.labels, alert.startsAt or ""),
     )
