@@ -223,6 +223,10 @@ input[type="checkbox"],input[type="radio"] { accent-color:var(--accent); padding
 .similar-list strong { font-size:13px; }
 .similar-list small { display:block; color:var(--muted); font-size:11px; margin-top:3px; }
 .similar-list p { margin:6px 0 0; color:var(--muted); font-size:12px; }
+.instance-list li.is-firing { border-left-color:var(--amber); }
+.instance-list small { display:inline; margin-left:6px; }
+.instance-labels { display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }
+.instance-labels .chip { overflow-wrap:anywhere; }
 .evidence details { border-left:2px solid var(--blue); background:#142031; border-radius:0 8px 8px 0; font-size:12px; }
 .evidence summary { display:grid; gap:1px; padding:7px 10px; cursor:pointer; list-style:none; }
 .evidence summary::-webkit-details-marker { display:none; }

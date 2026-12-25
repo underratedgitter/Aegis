@@ -21,6 +21,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -723,3 +724,80 @@ def test_auditor_lands_on_incidents_and_can_download_the_audit_log(tmp_path):
                 browser.close()
     finally:
         _stop(process)
+
+
+class _FiringPrometheus(BaseHTTPRequestHandler):
+    """Scrapes answer, and the other signals read high."""
+
+    def do_GET(self):
+        query = parse_qs(urlsplit(self.path).query).get("query", [""])[0]
+        value = "0" if "up{" in query else "0.42"
+        body = json.dumps(
+            {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {}, "value": [0, value]}]}}
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - signature fixed by the base class
+        pass
+
+
+def test_an_alertmanager_incident_in_a_browser(tmp_path):
+    chrome = chrome_or_skip()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    line = {"ts": datetime.now(UTC).isoformat(), "service": "checkout", "level": "error", "message": "payment gateway timed out"}
+    (logs / "checkout.jsonl").write_text(json.dumps(line) + "\n")
+    prometheus = ThreadingHTTPServer(("127.0.0.1", 0), _FiringPrometheus)
+    threading.Thread(target=prometheus.serve_forever, daemon=True).start()
+    fake = f"http://127.0.0.1:{prometheus.server_address[1]}"
+    process, base_url = _start_control_plane(tmp_path, "", {"PROMETHEUS_URL": fake})
+    try:
+        wait_for_health(base_url, process)
+        alerts = [
+            {
+                "status": status,
+                "labels": {"alertname": "CheckoutErrorsHigh", "service": "checkout", "severity": "critical", "pod": pod},
+                "annotations": {"summary": "Checkout is returning errors"},
+                "startsAt": "2026-01-01T10:00:00Z",
+                "fingerprint": pod,
+            }
+            for status, pod in [("firing", "checkout-7d9f-abcde"), ("firing", "checkout-7d9f-fghij")]
+        ]
+        httpx.post(f"{base_url}/api/v1/alertmanager", json={"version": "4", "alerts": alerts}).raise_for_status()
+        (incident,) = [
+            item
+            for item in httpx.get(f"{base_url}/api/incidents").json()["incidents"]
+            if item["root_cause_key"].startswith("alertmanager:")
+        ]
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 900})
+                page.goto(f"{base_url}/#/incidents/{incident['id']}", wait_until="domcontentloaded")
+                detail = page.locator("#detail")
+                for text in (
+                    "Affected service",
+                    "Alert instances · 2 firing, 0 resolved",
+                    "pod=checkout-7d9f-abcde",
+                    "payment gateway timed out",
+                    "What remains unknown",
+                    "Next checks",
+                    "Similar past incidents",
+                ):
+                    expect(detail).to_contain_text(text, ignore_case=True, timeout=10_000)
+                expect(detail).not_to_contain_text("Latest signal")
+                expect(detail).not_to_contain_text("Approve remediation")
+                for name, width in (("desktop", 1440), ("mobile", 390)):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    page.screenshot(path=str(tmp_path / f"alert-{name}.png"), full_page=True)
+                    assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            finally:
+                browser.close()
+    finally:
+        _stop(process)
+        prometheus.shutdown()
+        prometheus.server_close()

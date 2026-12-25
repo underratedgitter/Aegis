@@ -92,7 +92,7 @@ That is a complete catalog. Signals, liveness checks, dependency correlation, ru
 - **Postmortems for free.** Every resolved incident downloads as a Markdown postmortem with its timeline, evidence, fix and verification.
 - **Notifications.** Signed webhooks, Slack, PagerDuty, Opsgenie, Microsoft Teams and email for opened, resolved and escalated incidents, with per-destination quiet hours. Each is off until you configure it. Mobile push is not included.
 - **Roles and sign-in.** Named principals with five roles (auditor, viewer, responder, approver, admin), and optional OIDC single sign-on that maps IdP groups onto them ([Single sign-on](docs/sso.md)).
-- **Your existing alerts.** An Alertmanager webhook receiver turns the alerts you already run into tracked, notified incidents, with findings only and no automated fix ([API reference](docs/api.md#alertmanager)).
+- **Your existing alerts.** An Alertmanager webhook receiver turns the alerts you already run into tracked, notified, investigated incidents, with findings only and no automated fix ([API reference](docs/api.md#alertmanager)).
 - **History.** Incidents, events and the audit trail live in SQLite (or PostgreSQL when you set `AEGIS_DATABASE_URL`), with MTTR on the overview.
 
 ## Safety built in

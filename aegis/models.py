@@ -94,6 +94,8 @@ class Evidence(BaseModel):
     source: str
     label: str
     detail: str
+    # When the evidence was observed, if its source says.
+    at: str | None = None
 
 
 class Recommendation(BaseModel):
@@ -153,6 +155,10 @@ class Investigation(BaseModel):
     # None when no safe automated action exists (telemetry blind, checkout not answering).
     recommendation: ReviewableRecommendation | None = None
     next_checks: list[str] = Field(default_factory=list)
+    # What could not be collected or is not established.
+    unknowns: list[str] = Field(default_factory=list)
+    # The catalog service an Alertmanager incident was matched to.
+    service: str | None = None
     tools_used: list[str] = Field(default_factory=list)
     generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     fallback_reason: str | None = None

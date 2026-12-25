@@ -133,7 +133,7 @@ receivers:
             credentials: <principal token>
 ```
 
-Each distinct `alertname` plus `service` label (or `job` when there is no `service`) is one incident with the root cause `alertmanager:<alertname>[:<service>]`. A firing alert opens it or adds evidence to the open one, notifies like any incident, and reopens a recently resolved one within `AEGIS_REOPEN_COOLDOWN_SECONDS`. The `severity` label maps `critical` to critical, `error`/`high` to high, `warning`/`medium` to medium and `info`/`low` to low; anything else is medium. The title is the `summary` annotation, or the alert name. Set `send_resolved: true`; the polling engine never closes these itself, since it does not read their signal. See [Alert instances](#alert-instances). They are not correlated with the catalog's polled signals, and Aegis proposes no automated fix for them: the investigation records findings only and approval is refused. Labels and annotations are untrusted: at most 20 labels (values cut to 200 characters), a 1,000-character description and a 200-character title are kept, and bodies over `AEGIS_MAX_BODY_BYTES` (default 64 KiB) are refused. The response counts what happened (`received`, `opened`, `updated`, `resolved`, `ignored`), and each call is audited as `alertmanager_ingest`.
+Each distinct `alertname` plus `service` label (or `job` when there is no `service`) is one incident with the root cause `alertmanager:<alertname>[:<service>]`. A firing alert opens it or adds evidence to the open one, notifies like any incident, and reopens a recently resolved one within `AEGIS_REOPEN_COOLDOWN_SECONDS`. The `severity` label maps `critical` to critical, `error`/`high` to high, `warning`/`medium` to medium and `info`/`low` to low; anything else is medium. The title is the `summary` annotation, or the alert name. Set `send_resolved: true`; the polling engine never closes these itself, since it does not read their signal. See [Alert instances](#alert-instances). They are not correlated with the catalog's polled signals, and Aegis proposes no automated fix for them: the investigation records findings only and approval is refused (see [Alert investigations](#alert-investigations)). Labels and annotations are untrusted: at most 20 labels (values cut to 200 characters), a 1,000-character description and a 200-character title are kept, and bodies over `AEGIS_MAX_BODY_BYTES` (default 64 KiB) are refused. The response counts what happened (`received`, `opened`, `updated`, `resolved`, `ignored`), and each call is audited as `alertmanager_ingest`.
 
 #### Alert instances
 
@@ -144,6 +144,18 @@ One incident covers every instance of an alert on a service, such as several pod
 - A resolution for an instance Aegis never saw firing closes nothing.
 - An incident tracks at most 100 instances. Beyond that, or for an incident opened by an earlier release whose evidence history had already filled, Aegis cannot tell whether everything resolved: it leaves the incident for someone to resolve by hand and says so in the timeline.
 - Aegis knows only the alerts it receives. Leave the receiver's `max_alerts` unset, and raise `AEGIS_MAX_BODY_BYTES` if your groups are large: a truncated or refused notification can leave firing instances unknown.
+
+#### Alert investigations
+
+Name the affected service in the alert's `service` label (or `job`) exactly as the catalog does; that is what connects an alert to your telemetry. For such an incident Aegis, without an LLM even when one is configured:
+
+- reads that service's own catalog signals (at most 12, and none started after 20 seconds) and reports which breach their threshold;
+- reads that service's recent logs and keeps the newest 5 errors or warnings, else the newest 5 lines;
+- attaches a runbook named `<service>-<alert-name>.md` or `<alert-name>.md` (the alert name in kebab case), else one the catalog lists for the service;
+- cites up to 3 resolved incidents of the same alert, then of other alerts on the same service;
+- lists what it could not collect in `unknowns`, and suggests `next_checks`.
+
+Labels and annotations select configured things only: none is put into a query, and no URL in an alert is fetched. Evidence text is redacted for credentials, emails and IP addresses and cut to 500 characters. Confidence is `medium` when Aegis's own signals breach and `low` otherwise, never `high`: a root cause is not claimed. An alert that names no catalog service still gets its annotations, labels, any matching runbook and history. `data.investigation` gains `service` and `unknowns`, and evidence items may carry `at`, the time they were observed. Use **Re-investigate** to collect the evidence again.
 
 ### Demo services (Checkout & Inventory)
 

@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Alertmanager incidents are investigated: the named catalog service's signals and logs, a
+  matching runbook, earlier incidents, what stays unknown and what to check next. No LLM is used
+  and no fix is proposed. The incident page lists the alert instances still firing and the
+  affected service. See `docs/api.md#alert-investigations`.
 - Default Kubernetes installs pass the "restricted" Pod Security Standard, and the first Helm
   install needs one Secret. With your own catalog, set `catalog.hasAdminUrl`. Read
   `docs/kubernetes.md` before upgrading.

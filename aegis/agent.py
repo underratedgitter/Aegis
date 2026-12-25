@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aegis.ai_providers import ToolCall, build_provider, provider_name
+from aegis.alert_investigation import AlertInvestigation
 from aegis.breaker import CircuitBreaker
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
 from aegis.logging_utils import log_safe
 from aegis.models import (
+    ALERTMANAGER_ROOT_PREFIX,
     KUBERNETES_ACTIONS,
     Evidence,
     Investigation,
@@ -112,7 +114,13 @@ class AgentInvestigator:
         advisory = no_remediation_reason(incident, self.catalog)
         if advisory:
             # Nothing the model could propose is safe, so it is not asked.
-            result = self._advisory_investigation(incident, advisory)
+            if incident["root_cause_key"].startswith(ALERTMANAGER_ROOT_PREFIX):
+                result = AlertInvestigation(
+                    self.catalog, self.telemetry, self.store,
+                    self._logs_tool, self._read_runbook, self._runbook_slugs(),
+                ).run(incident, advisory)
+            else:
+                result = self._advisory_investigation(incident, advisory)
             result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
         elif provider_name(self.settings):
             try:

@@ -7,6 +7,9 @@ const POLL_MS = 5000;
 const READ_TIMEOUT_MS = 15000;
 const TIMELINE_LIMIT = 20;
 const EVIDENCE_LIMIT = 10;
+// An alert investigation gathers more kinds of evidence, every one of them bounded on the server.
+const ALERT_EVIDENCE_LIMIT = 20;
+const INSTANCE_LIMIT = 10;
 const INCIDENT_LIMIT = 200;
 const SPARK_POINTS = 48;
 const TOAST_LIMIT = 4;
@@ -788,14 +791,53 @@ function signalHtml(evidence) {
     <div><dt>Z-score</dt><dd>${esc(evidence.z_score == null ? "—" : evidence.z_score.toFixed(1))}</dd></div></dl>`;
 }
 
-function evidenceHtml(items) {
+// Filed from Alertmanager: advisory, with alert instances instead of a measured signal.
+const isExternalAlert = (incident) => String(incident.root_cause_key).startsWith("alertmanager:");
+
+function affectedService(incident) {
+  const matched = incident.data?.investigation?.service;
+  if (matched) return matched;
+  const labels = incident.data?.latest_evidence?.labels ?? {};
+  const named = labels.service || labels.job;
+  return named ? `${named} (not in catalog)` : "Unknown";
+}
+
+// The earliest start Alertmanager gave for an instance that is still firing, else for any of them.
+function alertStarted(incident) {
+  const instances = Object.values(incident.data?.alert_instances ?? {});
+  const firing = instances.filter((i) => i.status === "firing");
+  const starts = (firing.length ? firing : instances).map((i) => i.starts_at).filter(Boolean).sort();
+  return starts[0] || incident.data?.latest_evidence?.starts_at || incident.first_seen;
+}
+
+function instancesHtml(incident) {
+  const all = Object.values(incident.data?.alert_instances ?? {});
+  if (!all.length) return "";
+  const firing = all.filter((i) => i.status === "firing");
+  const resolved = all.filter((i) => i.status !== "firing");
+  const rows = [...firing, ...resolved].slice(0, INSTANCE_LIMIT).map((instance) => {
+    const labels = Object.entries(instance.labels ?? {}).map(([key, value]) => `<span class="chip">${esc(key)}=${esc(value)}</span>`).join("");
+    const when = instance.starts_at ? `since ${fmtStamp(instance.starts_at)}` : "start time not given";
+    return `<li class="${instance.status === "firing" ? "is-firing" : ""}"><strong>${esc(pretty(instance.status))}</strong> <small>${esc(when)}</small><div class="instance-labels">${labels || "<span class=\"muted\">no distinguishing labels</span>"}</div></li>`;
+  }).join("");
+  const more = all.length - INSTANCE_LIMIT;
+  return `<section aria-label="Alert instances">
+    <h3 class="section-title">Alert instances · ${firing.length} firing, ${resolved.length} resolved</h3>
+    ${incident.data?.alert_tracking_incomplete ? `<p class="muted">Not every instance of this alert is tracked, so resolve this incident by hand once the problem is gone.</p>` : ""}
+    <ul class="similar-list instance-list">${rows}</ul>
+    ${more > 0 ? `<p class="timeline-more">${more} more instance${more === 1 ? "" : "s"} not shown</p>` : ""}
+  </section>`;
+}
+
+function evidenceHtml(items, limit = EVIDENCE_LIMIT) {
   if (!items.length) return emptyHtml("No agent evidence yet", "Evidence appears once the investigation has run.", "search").replace("class=\"state\"", "class=\"state state-compact\"");
-  const shown = items.slice(0, EVIDENCE_LIMIT).map((item) => {
+  const shown = items.slice(0, limit).map((item) => {
+    const at = item.at ? ` · ${fmtStamp(item.at)}` : "";
     const detail = String(item.detail ?? "");
     const summary = detail.split("\n").find((line) => line.trim()) ?? "";
-    return `<details><summary><span class="ev-src">${esc(item.source)} · ${esc(item.label || "observation")}</span><span class="ev-sum">${esc(summary)}</span></summary><pre>${esc(detail)}</pre></details>`;
+    return `<details><summary><span class="ev-src">${esc(item.source)} · ${esc(item.label || "observation")}${esc(at)}</span><span class="ev-sum">${esc(summary)}</span></summary><pre>${esc(detail)}</pre></details>`;
   });
-  const more = items.length - EVIDENCE_LIMIT;
+  const more = items.length - limit;
   return `<div class="evidence">${shown.join("")}</div>${more > 0 ? `<p class="timeline-more">${more} more evidence item${more === 1 ? "" : "s"} not shown</p>` : ""}`;
 }
 
@@ -804,11 +846,14 @@ function investigationHtml(incident) {
   const checks = (investigation?.next_checks ?? []).map((c) => `<li>${esc(c)}</li>`).join("");
   const tools = (investigation?.tools_used ?? []).map((t) => `<span class="chip">${esc(t)}</span>`).join("");
   const pendingText = FINAL_STATUSES.has(incident.status) ? "No investigation was recorded for this incident." : "The agent is still collecting evidence…";
+  const external = isExternalAlert(incident);
+  const unknowns = (investigation?.unknowns ?? []).map((u) => `<li>${esc(u)}</li>`).join("");
   return `<h3 class="section-title">Agent investigation</h3>
     <p class="hypothesis">${esc(investigation?.hypothesis || pendingText)}</p>
     ${investigation ? `<p class="badges"><span class="badge conf-${esc(investigation.confidence)}">${esc(investigation.confidence)} confidence</span><span class="badge">${esc(pretty(investigation.mode))}</span></p>` : ""}
-    ${signalHtml(incident.data?.latest_evidence)}
-    ${evidenceHtml(investigation?.evidence ?? [])}
+    ${external ? "" : signalHtml(incident.data?.latest_evidence)}
+    ${evidenceHtml(investigation?.evidence ?? [], external ? ALERT_EVIDENCE_LIMIT : EVIDENCE_LIMIT)}
+    ${unknowns ? `<h3 class="section-title chips">What remains unknown</h3><ul class="checks">${unknowns}</ul>` : ""}
     ${checks ? `<h3 class="section-title chips">Next checks</h3><ul class="checks">${checks}</ul>` : ""}
     ${tools ? `<div class="chips" aria-label="Tools used">${tools}</div>` : ""}
     ${investigation?.fallback_reason ? `<p class="muted chips">Local fallback: ${esc(investigation.fallback_reason)}</p>` : ""}`;
@@ -858,6 +903,8 @@ function detailHtml(incident) {
       <h2>${esc(incident.title)}</h2>
       <dl class="facts">
         <div><dt>Incident</dt><dd>${esc(incident.id)}</dd></div>
+        ${isExternalAlert(incident) ? `<div><dt>Affected service</dt><dd>${esc(affectedService(incident))}</dd></div>
+        <div><dt>Alert started</dt><dd>${esc(fmtStamp(alertStarted(incident)))}</dd></div>` : ""}
         <div><dt>Detected</dt><dd>${esc(fmtStamp(incident.first_seen))}</dd></div>
         <div><dt>Last signal</dt><dd>${esc(fmtStamp(incident.last_seen))}</dd></div>
         <div><dt>${incident.resolved_at ? "Time to resolve" : "Open for"}</dt><dd>${esc(fmtDuration(incidentDuration(incident)))}</dd></div>
@@ -866,6 +913,7 @@ function detailHtml(incident) {
     ${buttons ? `<div class="actions">${buttons}</div>` : ""}
     ${blockedNote(pending, approved)}
     ${recommendationHtml(incident)}
+    ${isExternalAlert(incident) ? instancesHtml(incident) : ""}
     <div class="columns"><section aria-label="Investigation">${investigationHtml(incident)}</section><section aria-label="Timeline">${timelineHtml(incident.events ?? [], incident.events_total)}</section></div>
     ${similarIncidentsHtml(incident.similar_incidents, incident.root_cause_key)}
   </div>`;
