@@ -14,6 +14,7 @@ import re
 import ssl
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +41,11 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DEADLINE_SECONDS = 15.0
 CONNECT_TIMEOUT_SECONDS = 2.0
 TEXT_CHARS = 300
+# Non-zero exits that make a container worth reporting, and how long its last one stays current.
+REPEATED_EXITS = 3
+RECENT_SECONDS = 900.0
+# A pod is not reported as Pending while it is only starting.
+PENDING_SECONDS = 120.0
 
 IMAGE_PULL_REASONS = ("ImagePullBackOff", "ErrImagePull")
 # What may be put into a selector: Kubernetes label keys and values, and object names.
@@ -85,8 +91,12 @@ class KubernetesDiagnostics:
     def close(self) -> None:
         self._client.close()
 
-    def diagnose(self, service: str) -> KubernetesReport | None:
-        """What the service's pods show, or None when the service is outside the scope."""
+    def diagnose(self, service: str, deadline: float | None = None) -> KubernetesReport | None:
+        """What the service's pods show, or None when the service is outside the scope.
+
+        Args:
+            deadline: `time.monotonic()` to stop reading at, for several diagnoses together.
+        """
         spec = self.scope.targets.get(service)
         if spec is None:
             return None
@@ -94,7 +104,7 @@ class KubernetesDiagnostics:
             service=service, namespace=spec.namespace, workload=spec.deployment, checked_at=utc_now()
         )
         try:
-            self._inspect(spec, report, time.monotonic() + DEADLINE_SECONDS)
+            self._inspect(spec, report, deadline or time.monotonic() + DEADLINE_SECONDS)
         except _UnreadableError as exc:
             report.notes.append(f"Pod state is unknown: {exc}.")
         except Exception as exc:  # cluster data of an unexpected shape must not fail the investigation
@@ -123,8 +133,11 @@ class KubernetesDiagnostics:
         }
         listing = self._get(f"{core}/pods", deadline, query)
         pods = [pod for pod in listing.get("items", [])[:MAX_ITEMS] if _owned_by(pod, owned)]
-        if any((answer.get("metadata") or {}).get("continue") for answer in (replica_sets, listing)):
+        truncated = any((answer.get("metadata") or {}).get("continue") for answer in (replica_sets, listing))
+        if truncated:
             report.notes.append(f"Only the first {MAX_ITEMS} objects of a list were read; some pods may be missing.")
+
+        report.findings.extend(_deployment_findings(spec, deployment))
 
         troubled = 0
         for pod in pods:
@@ -139,11 +152,10 @@ class KubernetesDiagnostics:
             report.notes.append(f"{len(report.findings) - MAX_FINDINGS} more findings are not listed.")
             del report.findings[MAX_FINDINGS:]
         if not pods:
-            report.notes.append("The Deployment has no pods.")
+            if not truncated:
+                report.notes.append("The Deployment has no pods.")
         elif not report.findings:
-            report.notes.append(
-                f"No CrashLoopBackOff, OOMKilled, image pull or scheduling problem was seen in {len(pods)} pods."
-            )
+            report.notes.append(f"No pod failure or scheduling problem was seen in {len(pods)} pods.")
 
     def _add_events(
         self, core: str, pod: str, found: list[KubernetesFinding], report: KubernetesReport, deadline: float
@@ -200,8 +212,33 @@ class KubernetesDiagnostics:
         return data
 
 
+def _age(timestamp: object) -> float:
+    """Seconds since a Kubernetes timestamp; infinite when there is none or it cannot be read."""
+    try:
+        return (datetime.now(UTC) - datetime.fromisoformat(str(timestamp))).total_seconds()
+    except (ValueError, TypeError):
+        return float("inf")
+
+
 def _owned_by(item: dict[str, Any], owners: set[str]) -> bool:
     return any(owner.get("uid") in owners for owner in item["metadata"].get("ownerReferences") or [])
+
+
+def _deployment_findings(spec: KubernetesSpec, deployment: dict[str, Any]) -> list[KubernetesFinding]:
+    """Pods that could not be created at all, such as over a quota or refused at admission."""
+    return [
+        KubernetesFinding(
+            workload=f"deployment/{spec.deployment}",
+            namespace=spec.namespace,
+            resource=f"deployment/{spec.deployment}",
+            condition="ReplicaFailure",
+            evidence=[f"{_text(c.get('reason', 'unknown'))}: {_text(c.get('message', ''))}"],
+            observed_at=_text(c["lastTransitionTime"]) if c.get("lastTransitionTime") else None,
+            next_steps=[f"Read why pods are not created: kubectl describe deployment -n {spec.namespace} {spec.deployment}"],
+        )
+        for c in (deployment.get("status") or {}).get("conditions") or []
+        if c.get("type") == "ReplicaFailure" and c.get("status") == "True"
+    ]
 
 
 def _pod_findings(spec: KubernetesSpec, pod: dict[str, Any]) -> list[KubernetesFinding]:
@@ -266,6 +303,16 @@ def _pod_findings(spec: KubernetesSpec, pod: dict[str, Any]) -> list[KubernetesF
                     ],
                 )
             )
+        restarting = waiting.get("reason") == "CrashLoopBackOff" or ended.get("reason") == "OOMKilled"
+        failed = ended.get("exitCode") not in (None, 0) and int(container.get("restartCount") or 0) >= REPEATED_EXITS
+        # A running container counts only while its last failure is recent.
+        if not restarting and failed and (not state.get("running") or _age(ended.get("finishedAt")) < RECENT_SECONDS):
+            found.append(
+                finding(
+                    resource, "RepeatedExits", [restarts, *last], ended.get("finishedAt"),
+                    [f"Read the previous run's log: kubectl logs {where} -c {cname} --previous"],
+                )
+            )
         if waiting.get("reason") in IMAGE_PULL_REASONS:
             found.append(
                 finding(
@@ -277,6 +324,15 @@ def _pod_findings(spec: KubernetesSpec, pod: dict[str, Any]) -> list[KubernetesF
                     ],
                 )
             )
+
+    if status.get("phase") == "Failed" and status.get("reason") == "Evicted":
+        found.append(
+            finding(
+                f"pod/{name}", "Evicted", [f"message: {_text(status.get('message', 'none'))}"],
+                pod["metadata"].get("creationTimestamp"),
+                [f"Check the node's memory and disk pressure: {describe}"],
+            )
+        )
 
     if status.get("phase") == "Pending" and not any(f.condition in IMAGE_PULL_REASONS for f in found):
         scheduled: dict[str, Any] = next(
@@ -295,7 +351,7 @@ def _pod_findings(spec: KubernetesSpec, pod: dict[str, Any]) -> list[KubernetesF
                     ],
                 )
             )
-        else:
+        elif _age(pod["metadata"].get("creationTimestamp")) >= PENDING_SECONDS:
             reasons = [
                 f"container {_text(c.get('name', ''))} is waiting: {_text(c['state']['waiting'].get('reason', 'unknown'))}"
                 for c in statuses

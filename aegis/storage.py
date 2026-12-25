@@ -723,7 +723,7 @@ class Store:
         with self.lock:
             with self._exclusive("incidents"):
                 latest = self._latest_by_root(root_cause_key)
-                tracking = Tracking.load(latest["data"], self.max_evidence) if latest else Tracking({})
+                tracking = self._tracking(latest) if latest else Tracking({})
                 known = tracking.instances.get(instance.key)
                 if latest and instance.is_older_than(known):
                     return latest, "stale"
@@ -764,7 +764,7 @@ class Store:
                 current = self._latest_by_root(root_cause_key)
                 if current is None:
                     return None, "ignored"
-                tracking = Tracking.load(current["data"], self.max_evidence)
+                tracking = self._tracking(current)
                 known = tracking.instances.get(instance.key)
                 if known is None or known["status"] == "resolved" or instance.is_older_than(known):
                     return current, "ignored"
@@ -843,6 +843,13 @@ class Store:
                     )
                 rewritten += 1
         return rewritten
+
+    def _tracking(self, incident: dict[str, Any]) -> Tracking:
+        """Inside `_exclusive`: the incident's alert instances."""
+        reopened = self.db.execute(
+            "SELECT 1 FROM events WHERE incident_id = ? AND kind = 'reopened' LIMIT 1", (incident["id"],)
+        ).fetchone()
+        return Tracking.load(incident["data"], self.max_evidence, reopened=reopened is not None)
 
     def _latest_by_root(self, root_cause_key: str) -> dict[str, Any] | None:
         """Inside `_exclusive`: the root cause's active incident, else its most recent one."""

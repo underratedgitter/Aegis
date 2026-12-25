@@ -249,6 +249,7 @@ class AlertmanagerAlert(BaseModel):
     labels: dict[str, str] = Field(default_factory=dict)
     annotations: dict[str, str] = Field(default_factory=dict)
     startsAt: str | None = None  # noqa: N815  (Alertmanager's field name)
+    endsAt: str | None = None  # noqa: N815
     fingerprint: str | None = None
 
 

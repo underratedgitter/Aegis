@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,8 @@ from aegis.models import (
     Evidence,
     Investigation,
     InvestigationMode,
+    KubernetesFinding,
+    KubernetesReport,
     Recommendation,
     RemediationAction,
 )
@@ -66,6 +69,16 @@ LOG_FIELDS = ("ts", "level", "service", "message", "status", "duration_ms", "fau
 # Past incidents are cited as context, never as proof.
 INCIDENT_MEMORY_LIMIT = 3
 DIAGNOSED_SERVICES = 2
+# For all the Kubernetes reads of one investigation together.
+DIAGNOSIS_SECONDS = 20.0
+# Conditions Kubernetes keeps reporting long after they happened.
+PAST_CONDITIONS = ("OOMKilled", "Evicted", "RepeatedExits")
+# How long before the incident such an event still says something about it.
+RECENT_BEFORE_INCIDENT = timedelta(hours=1)
+# What a model's answer may set; the rest of an investigation is Aegis's to report.
+MODEL_ANSWER_KEYS = (
+    "hypothesis", "confidence", "evidence", "recommendation", "next_checks", "tools_used", "generated_at"
+)
 # Log lines a local investigation reads from the incident's services.
 INCIDENT_LOG_LINES = 12
 
@@ -75,6 +88,22 @@ def _clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return f"{text[:limit]}...[truncated {len(text) - limit} chars]"
+
+
+def _timestamp(text: object) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _is_current(finding: KubernetesFinding, since: datetime | None) -> bool:
+    """Whether a finding describes the pods around the time of the incident."""
+    if finding.condition not in PAST_CONDITIONS:
+        return True
+    seen = _timestamp(finding.observed_at)
+    return bool(seen and since and seen >= since - RECENT_BEFORE_INCIDENT)
 
 
 class AgentInvestigator:
@@ -392,9 +421,11 @@ class AgentInvestigator:
                     )
                 if not isinstance(parsed, dict):
                     raise ValueError("Agent answer must be a JSON object")
-                parsed.setdefault("tools_used", [])
-                parsed.setdefault("generated_at", utc_now())
-                return parsed
+                # The rest of an investigation is Aegis's own to report, never the model's.
+                answer = {key: value for key, value in parsed.items() if key in MODEL_ANSWER_KEYS}
+                answer.setdefault("tools_used", [])
+                answer.setdefault("generated_at", utc_now())
+                return answer
 
             messages.append(
                 {
@@ -524,9 +555,15 @@ class AgentInvestigator:
             named = {signal.service for signal in self.catalog.signals if signal.cause == root}
             if cause and cause.target:
                 named.add(cause.target)
-            services = sorted(named)
-        reports = [report for name in services if (report := diagnostics.diagnose(name))]
-        reports = reports[:DIAGNOSED_SERVICES]
+            # The service a fix would act on comes first: only the first ones are read.
+            services = sorted(named, key=lambda name: (not cause or name != cause.target, name))
+        deadline = time.monotonic() + DIAGNOSIS_SECONDS
+        reports: list[KubernetesReport] = []
+        for name in services:
+            if len(reports) == DIAGNOSED_SERVICES:
+                break
+            if report := diagnostics.diagnose(name, deadline):
+                reports.append(report)
         result["kubernetes"] = [report.model_dump() for report in reports]
         if reports:
             result["tools_used"] = [*result.get("tools_used", []), "get_kubernetes_state"]
@@ -536,11 +573,21 @@ class AgentInvestigator:
             result["unknowns"].append(
                 f"Kubernetes was not checked: {services[0]} has no Deployment in an allowed namespace."
             )
+        latest = incident["data"].get("latest_evidence") or {}
+        since = _timestamp(latest.get("starts_at") or incident.get("first_seen"))
+        # Kept out of the hypothesis: past hypotheses reach the model through incident memory.
         for report in reports:
-            if not report.findings:
+            current = [finding for finding in report.findings if _is_current(finding, since)]
+            if not current:
                 continue
-            conditions = ", ".join(sorted({finding.condition for finding in report.findings}))
-            result["hypothesis"] += f" Kubernetes shows {conditions} in deployment {report.namespace}/{report.workload}."
+            conditions = ", ".join(sorted({finding.condition for finding in current}))
+            seen = Evidence(
+                source="kubernetes",
+                label=f"deployment {report.namespace}/{report.workload}",
+                detail=f"Kubernetes shows {conditions}.",
+                at=max((finding.observed_at for finding in current if finding.observed_at), default=None),
+            )
+            result["evidence"] = [seen.model_dump(), *result.get("evidence", [])]
             result["confidence"] = "medium"
             result["next_checks"].insert(0, "Work through the Kubernetes findings listed with this investigation.")
 

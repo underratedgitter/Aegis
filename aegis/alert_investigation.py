@@ -44,6 +44,10 @@ def _detail(text: str) -> str:
     return text if len(text) <= DETAIL_CHARS else text[: DETAIL_CHARS - 1] + "\u2026"
 
 
+def _service_label(labels: dict[str, str]) -> str:
+    return next((labels[k].strip() for k in SERVICE_LABELS if labels.get(k, "").strip()), "")
+
+
 class AlertInvestigation:
     """Collects the evidence for one incident and says what it does and does not show."""
 
@@ -72,7 +76,7 @@ class AlertInvestigation:
         steps: list[str] = ["Inspect the instances that are still firing, listed with this incident."]
         tools = ["get_alert"]
 
-        label = next((labels[k].strip() for k in SERVICE_LABELS if labels.get(k, "").strip()), "")
+        label = _service_label(labels)
         service = next((s for s in self.catalog.services if s.name == label), None)
         breaching: list[tuple[SignalSpec, float]] = []
         readable = 0
@@ -244,12 +248,7 @@ class AlertInvestigation:
         kept = [
             item
             for item in found
-            if item["root_cause_key"] == root
-            or (
-                service
-                and item["root_cause_key"].startswith(ALERTMANAGER_ROOT_PREFIX)
-                and item["root_cause_key"].endswith(f":{service.name}")
-            )
+            if item["root_cause_key"] == root or (service and self._service_of(item) == service.name)
         ]
         evidence = []
         for item in kept[:PAST_INCIDENTS]:
@@ -265,6 +264,14 @@ class AlertInvestigation:
                 )
             )
         return evidence
+
+    def _service_of(self, memory: dict[str, Any]) -> str:
+        """The service a past alert incident named, or "" for any other incident."""
+        if not memory["root_cause_key"].startswith(ALERTMANAGER_ROOT_PREFIX):
+            return ""
+        stored = self.store.get_incident(memory["id"]) or {}
+        labels = ((stored.get("data") or {}).get("latest_evidence") or {}).get("labels") or {}
+        return _service_label(labels)
 
     @staticmethod
     def _conclude(

@@ -4,7 +4,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from aegis import alert_instances, control_plane
+from aegis.alertmanager import map_alert
 from aegis.control_plane import app, store
+from aegis.models import AlertmanagerAlert
 from aegis.rbac import ROLE_PERMISSIONS, Permission, Role
 
 URL = "/api/v1/alertmanager"
@@ -169,6 +171,42 @@ def test_a_stale_resolution_does_not_close_a_newer_firing(client):
     counts = send(client, pod("a", "resolved", startsAt="2026-01-01T01:00:00.5Z"))
 
     assert counts["ignored"] == 1 and statuses() != ["resolved"]
+
+
+@pytest.mark.parametrize("resolved_first", [True, False])
+def test_one_notification_that_replaces_an_instance_keeps_the_incident_open(client, monkeypatch, resolved_first):
+    send(client, pod("a"))
+    sent = []
+    monkeypatch.setattr(control_plane.engine, "_notify", lambda event, incident, **extra: sent.append(event))
+    batch = [pod("a", "resolved"), pod("b")]
+
+    send(client, *(batch if resolved_first else reversed(batch)))
+
+    assert len(alertmanager_incidents()) == 1 and statuses() != ["resolved"]
+    assert sent == []
+
+
+def test_a_resolution_with_an_earlier_start_closes_the_episode_it_ended_after(client):
+    send(client, pod("a", startsAt="2026-01-01T10:00:15Z"))
+
+    send(client, pod("a", "resolved", startsAt="2026-01-01T10:00:05Z", endsAt="2026-01-01T10:30:00Z"))
+
+    assert statuses() == ["resolved"]
+
+
+def test_a_resolution_that_ended_before_the_recorded_episode_is_ignored(client):
+    send(client, pod("a", startsAt="2026-01-01T10:00:00Z"))
+
+    counts = send(client, pod("a", "resolved", startsAt="2026-01-01T08:00:00Z", endsAt="2026-01-01T09:00:00Z"))
+
+    assert counts["ignored"] == 1 and statuses() != ["resolved"]
+
+
+def test_the_job_label_survives_a_crowded_alert():
+    crowded = {f"a{n:02}": "x" for n in range(30)}
+    mapped = map_alert(AlertmanagerAlert(labels={"alertname": "Down", "job": "payments", **crowded}))
+
+    assert mapped.evidence["labels"]["job"] == "payments"
 
 
 def test_a_stale_firing_does_not_reopen_a_resolved_incident(client):

@@ -466,7 +466,8 @@ class IncidentEngine:
         every instance that fired has resolved.
         """
         counts = {"received": len(alerts), "opened": 0, "updated": 0, "resolved": 0, "ignored": 0}
-        for alert in alerts:
+        # Firing first: a notification that replaces an instance must not resolve in between.
+        for alert in sorted(alerts, key=lambda item: item.status == "resolved"):
             mapped = map_alert(alert)
             if mapped is None:
                 counts["ignored"] += 1

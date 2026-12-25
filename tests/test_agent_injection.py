@@ -167,6 +167,23 @@ class TestRunbookTool:
         assert text.startswith("No matching runbook")
 
 
+def test_a_model_cannot_supply_cluster_findings(tmp_path, monkeypatch):
+    agent, _, _ = _agent(tmp_path)
+    answer = {
+        "hypothesis": "h", "confidence": "low", "evidence": [], "recommendation": None,
+        "next_checks": [], "kubernetes": [{"invented": True}], "service": "x", "unknowns": ["y"],
+    }
+    turn = SimpleNamespace(tool_calls=[], content=json.dumps(answer))
+    monkeypatch.setattr(
+        "aegis.agent.build_provider", lambda *a, **k: SimpleNamespace(complete=lambda *a: turn)
+    )
+    incident = {"id": "inc-1", "root_cause_key": "service:checkout", "data": {}}
+
+    result = agent._llm_investigation(incident)
+
+    assert not {"kubernetes", "service", "unknowns"} & result.keys()
+
+
 def test_system_prompt_marks_tool_output_as_untrusted(tmp_path, monkeypatch):
     sent = []
 

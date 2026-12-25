@@ -51,25 +51,28 @@ class AlertInstance:
     key: str
     starts_at: str
     labels: dict[str, str]
+    ends_at: str = ""
 
     def is_older_than(self, known: InstanceRecord | None) -> bool:
         """Whether this notification is about an earlier episode than the one recorded.
 
         An equal start is not older: the latest delivery wins, so a firing alert is never
-        discarded on a tie.
+        discarded on a tie. Alertmanager keeps the earliest start when it merges alerts, so a
+        resolution that says when it ended is older only if it ended before the recorded start.
         """
-        return bool(known and self.starts_at and self.starts_at < known["starts_at"])
+        when = self.ends_at or self.starts_at
+        return bool(known and when and when < known["starts_at"])
 
     def record(self, status: Literal["firing", "resolved"], known: InstanceRecord | None) -> InstanceRecord:
         return {
             "status": status,
-            "starts_at": self.starts_at or (known["starts_at"] if known else ""),
+            "starts_at": max(self.starts_at, known["starts_at"] if known else ""),
             "updated_at": datetime.now(UTC).isoformat(),
             "labels": self.labels,
         }
 
 
-def identify(fingerprint: str, labels: dict[str, str], starts_at: str) -> AlertInstance:
+def identify(fingerprint: str, labels: dict[str, str], starts_at: str, ends_at: str = "") -> AlertInstance:
     """The instance an alert is about: its fingerprint, else a digest of all its labels."""
     if fingerprint:
         key = "fp:" + fingerprint[:FINGERPRINT_CHARS]
@@ -83,6 +86,7 @@ def identify(fingerprint: str, labels: dict[str, str], starts_at: str) -> AlertI
         key,
         _utc(starts_at),
         {k[:LABEL_CHARS]: redact_label(k, labels[k][: LABEL_CHARS * 6])[:LABEL_CHARS] for k in shown[:MAX_LABELS]},
+        _utc(ends_at),
     )
 
 
@@ -94,17 +98,18 @@ class Tracking:
     complete: bool = True
 
     @classmethod
-    def load(cls, data: dict[str, Any], history_limit: int) -> Tracking:
+    def load(cls, data: dict[str, Any], history_limit: int, *, reopened: bool = False) -> Tracking:
         """Read an incident's instances.
 
         An incident from before they were tracked is rebuilt from its evidence history. It was
-        closed by any resolution then, so every alert in that history counts as firing; a full
-        history may have dropped some, which makes the result incomplete.
+        closed by any resolution then, so every alert in that history counts as firing. A full
+        history may have dropped some, and a reopened one holds alerts whose resolution was
+        already delivered; either makes the result incomplete.
         """
         if "alert_instances" in data:
             return cls(dict(data["alert_instances"]), not data.get("alert_tracking_incomplete"))
         history = data.get("evidence", [])
-        tracking = cls({}, len(history) < history_limit)
+        tracking = cls({}, len(history) < history_limit and not reopened)
         for item in history:
             if item.get("source") == "alertmanager":
                 seen = identify(item.get("fingerprint", ""), item.get("labels", {}), item.get("starts_at", ""))

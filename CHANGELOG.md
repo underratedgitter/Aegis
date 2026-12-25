@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Optional read-only Kubernetes diagnostics: investigations show CrashLoopBackOff, OOMKilled,
-  image pull and Pending or unschedulable pods of the catalog service's Deployment. Off by
+  image pull, Evicted, repeatedly exiting and Pending or unschedulable pods of the catalog service's Deployment, and pods it cannot create. Off by
   default, with its own namespaces and Role, separate from remediation. See
   `docs/kubernetes-diagnostics.md`.
 - Alertmanager incidents are investigated: the named catalog service's signals and logs, a

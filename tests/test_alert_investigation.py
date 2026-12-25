@@ -261,6 +261,7 @@ def test_earlier_incidents_of_this_alert_and_service_are_cited_and_others_are_no
         ("inc-same", "ErrorBudgetBurn", "payments"),
         ("inc-sibling", "LatencyHigh", "payments"),
         ("inc-ledger", "ErrorBudgetBurn", "ledger"),
+        ("inc-suffix", "Other", "eu:payments"),
     ]:
         send(store, incident_id, name=name, service=service)
         send(store, incident_id, name=name, service=service, status="resolved")

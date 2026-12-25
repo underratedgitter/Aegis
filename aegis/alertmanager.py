@@ -34,7 +34,7 @@ REDACTION_MARGIN = 500
 ALERT_DATA_KEYS = ("latest_evidence", "evidence", "alert_instances", "investigation")
 ALERT_EVENT_KINDS = frozenset({"detected", "signal", "severity_raised"})
 # The labels kept first when there are more than MAX_LABELS.
-LEADING_LABELS = ("alertname", "service", "severity")
+LEADING_LABELS = ("alertname", "service", "job", "severity")
 # Labels that say which service an alert is about, tried in order; the first becomes part of
 # the incident's identity so the same alert on two services is two incidents.
 SERVICE_LABELS = ("service", "job")
@@ -120,7 +120,13 @@ def map_alert(alert: AlertmanagerAlert) -> MappedAlert | None:
         title=_text(summary or name, TITLE_MAX_CHARS, known),
         severity=SEVERITIES.get(alert.labels.get("severity", "").strip().lower(), Severity.MEDIUM),
         evidence=evidence,
-        instance=identify(alert.fingerprint or "", alert.labels, alert.startsAt or ""),
+        instance=identify(
+            alert.fingerprint or "",
+            alert.labels,
+            alert.startsAt or "",
+            # A firing alert's endsAt is when it expires, not when it ended.
+            (alert.endsAt or "") if alert.status == "resolved" else "",
+        ),
     )
 
 
@@ -176,5 +182,6 @@ def scrub_incident(
         return None
     if "alert_instances" not in data:
         # Identities come from the labels as stored; rebuild them before those are redacted.
-        cleaned.update(Tracking.load(data, history_limit).data())
+        reopened = any(event["kind"] == "reopened" for event in events)
+        cleaned.update(Tracking.load(data, history_limit, reopened=reopened).data())
     return {**incident, "title": title, "root_cause_key": root, "data": cleaned}, changed_events

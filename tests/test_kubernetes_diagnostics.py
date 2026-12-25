@@ -1,6 +1,7 @@
 """Read-only pod diagnostics against a fake Kubernetes API. Nothing here reaches a cluster."""
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -11,7 +12,7 @@ from aegis.agent import AgentInvestigator
 from aegis.alertmanager import map_alert
 from aegis.catalog import KubernetesSpec
 from aegis.kube_diagnostics import DiagnosticsScope, KubernetesDiagnostics
-from aegis.models import AlertmanagerAlert, Investigation
+from aegis.models import AlertmanagerAlert, Investigation, KubernetesReport
 from aegis.settings import Settings
 from aegis.storage import Store
 
@@ -230,6 +231,105 @@ def test_findings_and_event_reads_are_bounded(diagnose):
     assert any("some pods may be missing" in note for note in report.notes)
 
 
+def altered(name, **status):
+    pod = json.loads(json.dumps(FIXTURES["pods"][name]))
+    pod["status"].update(status)
+    return pod
+
+
+def listing(*pods, **metadata):
+    return {f"{CORE}/pods": {"items": list(pods), "metadata": metadata}}
+
+
+def test_an_evicted_pod_is_reported(diagnose):
+    pod = altered("healthy", phase="Failed", reason="Evicted", message="low on memory", containerStatuses=[])
+
+    (finding,) = diagnose(FakeAPI(answers=listing(pod))).findings
+
+    assert finding.condition == "Evicted" and any("low on memory" in line for line in finding.evidence)
+
+
+def test_a_container_that_keeps_exiting_is_reported_between_restarts(diagnose):
+    ended = {"exitCode": 2, "reason": "Error", "finishedAt": "2026-01-01T00:00:00Z"}
+    container = {"name": "api", "restartCount": 7, "state": {"terminated": ended}}
+
+    (finding,) = diagnose(FakeAPI(answers=listing(altered("healthy", containerStatuses=[container])))).findings
+
+    assert finding.condition == "RepeatedExits" and "restarts: 7" in finding.evidence
+
+
+def test_pods_the_deployment_cannot_create_are_reported(diagnose):
+    deployment = json.loads(json.dumps(FIXTURES["deployment"]))
+    deployment["status"] = {
+        "conditions": [
+            {"type": "ReplicaFailure", "status": "True", "reason": "FailedCreate", "message": "exceeded quota"}
+        ]
+    }
+
+    report = diagnose(FakeAPI(answers={f"{APPS}/deployments/checkout": deployment, **listing()}))
+
+    (finding,) = report.findings
+    assert finding.condition == "ReplicaFailure" and "exceeded quota" in finding.evidence[0]
+
+
+def test_a_truncated_list_does_not_claim_there_are_no_pods(diagnose):
+    report = diagnose(FakeAPI(answers=listing(**{"continue": "more"})))
+
+    assert not any("has no pods" in note for note in report.notes)
+
+
+def test_a_pod_that_was_just_created_is_not_reported_as_pending(diagnose):
+    pod = json.loads(json.dumps(FIXTURES["pods"]["pending"]))
+    pod["metadata"]["creationTimestamp"] = datetime.now(UTC).isoformat()
+
+    assert diagnose(FakeAPI(answers=listing(pod))).findings == []
+
+
+def test_an_old_kill_does_not_raise_confidence(investigate):
+    pod = altered("oom_killed")
+    ended = pod["status"]["containerStatuses"][0]["lastState"]["terminated"]
+    ended["finishedAt"] = "2025-12-01T00:00:00Z"
+
+    result = investigate(FakeAPI(answers=listing(pod)))
+
+    assert result["kubernetes"][0]["findings"] and result["confidence"] == "low"
+
+
+def test_no_more_than_two_services_are_read_the_fix_target_first(tmp_path):
+    names = ["alpha", "beta", "gamma"]
+    catalog = "".join(
+        f'[[services]]\nname = "{name}"\nliveness = "{name}_down"\n'
+        f'kubernetes = {{ namespace = "shop", deployment = "{name}" }}\n'
+        f'[[signals]]\nname = "{name}_down"\ntitle = "{name} is down"\nseverity = "high"\n'
+        f'service = "{name}"\ncause = "service:gamma"\nquery = "{name}_absent"\nthreshold = 0.5\n'
+        for name in names
+    )
+    catalog += '[[causes]]\nkey = "service:gamma"\nhypothesis = "Gamma is failing."\n'
+    catalog += 'target = "gamma"\naction = "restart_deployment"\n'
+    (tmp_path / "catalog.toml").write_text(catalog)
+    (tmp_path / "runbooks").mkdir()
+    settings = Settings(
+        db_path=str(tmp_path / "aegis.db"),
+        catalog_path=str(tmp_path / "catalog.toml"),
+        runbook_dir=str(tmp_path / "runbooks"),
+        ai_provider="none",
+    )
+    read = []
+
+    class Diagnostics:
+        def diagnose(self, service, deadline=None):
+            read.append(service)
+            return KubernetesReport(service=service, namespace="shop", workload=service, checked_at="now")
+
+    store = Store(settings.db_path)
+    store.upsert_incident("inc-1", "Gamma is down", "high", "service:gamma", {})
+
+    AgentInvestigator(settings, store, Telemetry(), diagnostics=Diagnostics()).investigate("inc-1")
+
+    store.close()
+    assert read == ["gamma", "alpha"]
+
+
 def test_a_service_outside_the_scope_reads_nothing(diagnose):
     api = FakeAPI()
 
@@ -293,7 +393,10 @@ def test_an_alert_investigation_carries_the_findings_and_stays_advisory(investig
 
     (report,) = result["kubernetes"]
     assert report["findings"][0]["condition"] == "CrashLoopBackOff"
-    assert "Kubernetes shows CrashLoopBackOff in deployment shop/checkout" in result["hypothesis"]
+    (seen,) = [item for item in result["evidence"] if item["source"] == "kubernetes"]
+    assert (seen["label"], seen["detail"]) == ("deployment shop/checkout", "Kubernetes shows CrashLoopBackOff.")
+    # Past hypotheses reach the AI provider through incident memory; cluster data must not.
+    assert "Kubernetes" not in result["hypothesis"] and "shop" not in result["hypothesis"]
     assert result["confidence"] == "medium" and result["recommendation"] is None
     assert "get_kubernetes_state" in result["tools_used"]
 

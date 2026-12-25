@@ -88,6 +88,19 @@ def test_after_the_cooldown_a_new_incident_starts_with_only_its_own_instances(ma
     assert list(incident["data"]["alert_instances"]) == ["fp:fp-b"]
 
 
+def test_a_reopened_incident_from_an_earlier_release_is_left_to_a_person(make_store):
+    """Its history holds the earlier episode, whose resolutions were already delivered."""
+    store = make_store()
+    for name in ("a", "b"):
+        evidence = {"source": "alertmanager", "fingerprint": f"fp-{name}", "labels": {"pod": name}}
+        store.upsert_incident("inc-old", "Crash loop", "high", ROOT, evidence)
+    store.add_event("inc-old", "reopened", "Signal returned")
+
+    incident, outcome = resolve(store, "b")
+
+    assert outcome == "updated" and incident["data"]["alert_tracking_incomplete"]
+
+
 def test_identity_uses_all_labels_without_a_fingerprint():
     many = {f"k{n:02}": "v" * 300 for n in range(30)}
     changed = {**many, "k29": "other"}

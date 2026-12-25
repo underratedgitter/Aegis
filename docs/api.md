@@ -140,9 +140,10 @@ Each distinct `alertname` plus `service` label (or `job` when there is no `servi
 One incident covers every instance of an alert on a service, such as several pods. Each is tracked by its `fingerprint`, or by a digest of all its labels when there is none, and the incident resolves only when every tracked instance has resolved. The state is stored with the incident, so it survives restarts and is shared by replicas.
 
 - Redelivered notifications change nothing and notify nobody.
-- A notification whose `startsAt` is earlier than the one recorded for that instance is ignored. With equal or missing times the last delivery wins, so a firing alert is never dropped on a tie.
+- A notification whose `startsAt` is earlier than the one recorded for that instance is ignored, except a resolution whose `endsAt` is not: Alertmanager keeps the earliest start when it merges alerts. With equal or missing times the last delivery wins, so a firing alert is never dropped on a tie.
+- Firing alerts in one notification are applied before resolved ones, so replacing an instance does not resolve the incident in between.
 - A resolution for an instance Aegis never saw firing closes nothing.
-- An incident tracks at most 100 instances. Beyond that, or for an incident opened by an earlier release whose evidence history had already filled, Aegis cannot tell whether everything resolved: it leaves the incident for someone to resolve by hand and says so in the timeline.
+- An incident tracks at most 100 instances. Beyond that, or for an incident opened by an earlier release whose evidence history had already filled or that had already reopened, Aegis cannot tell whether everything resolved: it leaves the incident for someone to resolve by hand and says so in the timeline.
 - Aegis knows only the alerts it receives. Leave the receiver's `max_alerts` unset, and raise `AEGIS_MAX_BODY_BYTES` if your groups are large: a truncated or refused notification can leave firing instances unknown.
 
 #### Sensitive labels and annotations
