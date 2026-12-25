@@ -2,39 +2,6 @@
 
 What Aegis needs from a cluster that enforces the "restricted" Pod Security Standard, what a first install needs, and what to check before an upgrade. The rest of the Kubernetes guide is in [Operations and deployment](operations.md#kubernetes-deployment).
 
-## Build the image
-
-**Do not use the published 2.3.0 image with these manifests.** It is what the Helm chart and `deploy/k8s/base` select until the next release, and it:
-
-- sends `AEGIS_API_KEY`, your admin key, to the services Aegis fixes, instead of `AEGIS_SERVICE_KEY`
-- does not explain storage it cannot use, as described under [Volume ownership](#volume-ownership)
-
-Until the next release, build the image from a checkout that contains this page, and push it to a registry your cluster can read. Use the platform of your nodes:
-
-```bash
-image=registry.example.com/aegis
-tag="$(git rev-parse --short HEAD)"
-docker build --platform linux/amd64 -t "$image:$tag" .
-docker push "$image:$tag"
-```
-
-With Helm, add this to every command below that installs or upgrades. For a private registry, set `imagePullSecrets` too:
-
-```bash
---set image.repository="$image" --set image.tag="$tag"
-```
-
-With Kustomize, add the image to the overlay you apply. It then also covers the backup job and the demo services:
-
-```yaml
-images:
-  - name: ghcr.io/underratedgitter/aegis
-    newName: registry.example.com/aegis
-    newTag: 1a2b3c4   # the tag you built
-```
-
-Remove these settings when you move to the next release.
-
 ## Pod security
 
 With default settings, every pod of the Helm chart and of `deploy/k8s/base` passes the "restricted" standard, so you can enforce it on the namespace:
@@ -49,14 +16,13 @@ OpenShift has its own rules on top. Its default `restricted-v2` constraint refus
 
 ## First install with Helm
 
-One Secret is enough with the bundled catalog. `$image` and `$tag` are the ones you [built](#build-the-image):
+One Secret is enough with the bundled catalog. To run your own image, set `image.repository` and `image.tag`, and `imagePullSecrets` for a private registry.
 
 ```bash
 kubectl create namespace aegis
 kubectl -n aegis create secret generic aegis-secrets \
   --from-literal=AEGIS_API_KEY="$(openssl rand -hex 32)"
-helm install aegis deploy/helm/aegis --namespace aegis \
-  --set image.repository="$image" --set image.tag="$tag"
+helm install aegis deploy/helm/aegis --namespace aegis
 kubectl -n aegis rollout status deployment/aegis
 ```
 
@@ -148,7 +114,7 @@ Take a backup first, then check three things while the old version still runs. T
 
 ### Image
 
-Set the image you [built](#build-the-image). `--reuse-values` keeps an older `image.tag` if you had set one.
+The chart selects the image of its `appVersion`. `--reuse-values` keeps an older `image.tag` if you had set one.
 
 ### Helm values
 

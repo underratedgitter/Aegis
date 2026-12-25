@@ -102,7 +102,7 @@ Use this when you already run Prometheus (and optionally Loki) and want Aegis to
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install ./aegis-2.3.0-py3-none-any.whl
+pip install ./aegis-2.4.0-py3-none-any.whl
 export AEGIS_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 export PROMETHEUS_URL=http://localhost:9090      # where Aegis reads metrics
 export AEGIS_CATALOG_PATH=./catalog.toml         # your services; see examples/payments-catalog.toml
