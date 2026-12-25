@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from aegis.alert_instances import AlertInstance, Tracking, identify
 from aegis.models import ALERTMANAGER_ROOT_PREFIX, Severity
 from aegis.redact import redact_label, redact_secrets, secret_values
-from aegis.storage import utc_now
+from aegis.storage import CLOSED_STATUSES, utc_now
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -146,6 +146,15 @@ def _scrub(value: Any, known: Collection[str]) -> Any:
     return scrubbed
 
 
+def _cited_labels(citations: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """The labels an investigation quoted, as "key=value, ..." text."""
+    return [
+        dict(part.split("=", 1) for part in str(item.get("detail", "")).split(", ") if "=" in part)
+        for item in citations
+        if item.get("source") == "alert" and item.get("label") == "labels"
+    ]
+
+
 def scrub_incident(
     incident: dict[str, Any], events: list[dict[str, Any]], history_limit: int
 ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
@@ -157,7 +166,14 @@ def scrub_incident(
     data = incident["data"]
     records = [data.get("latest_evidence") or {}, *data.get("evidence", [])]
     records += (data.get("alert_instances") or {}).values()
-    known = {value for record in records for value in secret_values(record.get("labels") or {})}
+    records += [event["data"] for event in events if event["kind"] in ALERT_EVENT_KINDS]
+    cited = list((data.get("investigation") or {}).get("evidence") or [])
+    for event in events:
+        if event["kind"] == "agent_completed":
+            cited += event["data"].get("citations") or []
+    # Citations and timeline events can outlive the evidence, which is trimmed.
+    label_sets = [record.get("labels") or {} for record in records] + _cited_labels(cited)
+    known = {value for labels in label_sets for value in secret_values(labels)}
 
     cleaned = {**data, **{key: _scrub(data[key], known) for key in ALERT_DATA_KEYS if key in data}}
     latest = data.get("latest_evidence") or {}
@@ -169,11 +185,11 @@ def scrub_incident(
     title = redact_secrets(incident["title"], known)
     changed_events = []
     for event in events:
-        if event["kind"] in ALERT_EVENT_KINDS:
+        if event["kind"] in ALERT_EVENT_KINDS or event["kind"] == "agent_completed":
             new = {**event, "message": redact_secrets(event["message"], known), "data": _scrub(event["data"], known)}
         else:
             new = {**event, "message": event["message"]}
-            for value in known:
+            for value in sorted(known, key=len, reverse=True):
                 new["message"] = new["message"].replace(value, "[redacted:secret]")
         if new != event:
             changed_events.append(new)
@@ -182,6 +198,6 @@ def scrub_incident(
         return None
     if "alert_instances" not in data:
         # Identities come from the labels as stored; rebuild them before those are redacted.
-        reopened = any(event["kind"] == "reopened" for event in events)
+        reopened = incident["status"] in CLOSED_STATUSES or any(event["kind"] == "reopened" for event in events)
         cleaned.update(Tracking.load(data, history_limit, reopened=reopened).data())
     return {**incident, "title": title, "root_cause_key": root, "data": cleaned}, changed_events

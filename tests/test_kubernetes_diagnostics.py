@@ -249,6 +249,31 @@ def test_an_evicted_pod_is_reported(diagnose):
     assert finding.condition == "Evicted" and any("low on memory" in line for line in finding.evidence)
 
 
+def test_an_eviction_is_dated_when_it_happened_not_when_the_pod_was_created(diagnose):
+    disrupted = {"type": "DisruptionTarget", "status": "True", "lastTransitionTime": "2026-01-01T00:06:00Z"}
+    pod = altered(
+        "healthy", phase="Failed", reason="Evicted", containerStatuses=[], conditions=[disrupted]
+    )
+
+    (finding,) = diagnose(FakeAPI(answers=listing(pod))).findings
+
+    assert finding.observed_at == "2026-01-01T00:06:00Z"
+
+
+def test_an_eviction_with_no_known_time_is_not_taken_for_an_old_one(investigate):
+    pod = altered("healthy", phase="Failed", reason="Evicted", containerStatuses=[], conditions=[])
+
+    result = investigate(FakeAPI(answers=listing(pod)))
+
+    assert result["confidence"] == "medium"
+
+
+def test_a_zero_alert_start_time_does_not_lose_the_investigation(investigate):
+    result = investigate(FakeAPI(answers=listing(altered("oom_killed"))), starts_at="0001-01-01T00:00:00Z")
+
+    assert result["kubernetes"][0]["findings"]
+
+
 def test_evicted_remnants_do_not_hide_a_pod_that_is_failing_now(diagnose):
     evicted = [altered("healthy", phase="Failed", reason="Evicted", containerStatuses=[]) for _ in range(12)]
     waiting = {"reason": "CrashLoopBackOff"}
@@ -361,7 +386,7 @@ def investigate(tmp_path, token):
     (tmp_path / "runbooks").mkdir()
     store = Store(str(tmp_path / "aegis.db"))
 
-    def run(api, service="checkout", enabled=True):
+    def run(api, service="checkout", enabled=True, starts_at="2026-01-01T00:00:00Z"):
         settings = Settings(
             db_path=str(tmp_path / "aegis.db"),
             catalog_path=str(tmp_path / "catalog.toml"),
@@ -382,7 +407,7 @@ def investigate(tmp_path, token):
                 status="firing",
                 labels={"alertname": "PodCrashLooping", "service": service, "namespace": "kube-system"},
                 annotations={},
-                startsAt="2026-01-01T00:00:00Z",
+                startsAt=starts_at,
             )
         )
         assert mapped is not None

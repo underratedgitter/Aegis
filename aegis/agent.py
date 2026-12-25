@@ -95,6 +95,8 @@ def _timestamp(text: object) -> datetime | None:
         moment = datetime.fromisoformat(str(text))
     except ValueError:
         return None
+    if moment.year <= 1:  # Go's zero time
+        return None
     return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
@@ -103,7 +105,8 @@ def _is_current(finding: KubernetesFinding, since: datetime | None) -> bool:
     if finding.condition not in PAST_CONDITIONS:
         return True
     seen = _timestamp(finding.observed_at)
-    return bool(seen and since and seen >= since - RECENT_BEFORE_INCIDENT)
+    # Without both times nothing shows that it is old, and Kubernetes is reporting it now.
+    return not (seen and since) or seen >= since - RECENT_BEFORE_INCIDENT
 
 
 class AgentInvestigator:
@@ -574,7 +577,7 @@ class AgentInvestigator:
                 f"Kubernetes was not checked: {services[0]} has no Deployment in an allowed namespace."
             )
         latest = incident["data"].get("latest_evidence") or {}
-        since = _timestamp(latest.get("starts_at") or incident.get("first_seen"))
+        since = _timestamp(latest.get("starts_at")) or _timestamp(incident.get("first_seen"))
         # Kept out of the hypothesis: past hypotheses reach the model through incident memory.
         for report in reports:
             current = [finding for finding in report.findings if _is_current(finding, since)]

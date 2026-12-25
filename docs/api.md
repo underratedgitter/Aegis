@@ -153,7 +153,7 @@ Alerts are redacted before anything is stored, so the API, control room, notific
 - A label is replaced by `[redacted:secret]` when its name ends in `password`, `passwd`, `passphrase`, `pwd`, `token`, `api_key`, `access_key`, `secret_key`, `private_key`, `credential(s)`, `authorization`, `cookie`, `session_id`, `connection_string`, `dsn`, `email` or `<something>_secret`, and by `[redacted:ip]` when it names a client's address (`client_ip`, `remote_addr`, `source_ip`, ...). The same values are removed from the alert's annotations.
 - In any label or annotation, recognisable tokens, emails, URL credentials and `password=...` pairs are replaced. Other IP addresses are kept, since they tell targets apart.
 - Instances are still told apart by the fingerprint, or a digest of the original labels. An alert name or service that needs redacting carries a short digest of the original in `root_cause_key`.
-- At startup, incidents stored by an earlier release are redacted the same way. Backups taken before the upgrade, and free space in the database file, may still hold the originals.
+- At startup, incidents stored by an earlier release are redacted the same way. With several replicas on one database, stop the old ones before upgrading: the cleanup runs when a replica takes the lead, so an alert an old replica stores after that stays as received until the next change of leader. Backups taken before the upgrade, and free space in the database file, may still hold the originals.
 
 This is pattern matching: a secret with no recognisable shape under an ordinary label name is stored as sent. Do not put secrets in alert labels.
 

@@ -194,5 +194,47 @@ def test_a_startup_scrubs_what_an_earlier_release_stored(monkeypatch):
         assert_clean(client.get(f"/api/incidents/inc-{name}").text)
 
 
+def investigated_by_an_earlier_release(store, labels, incident_id="inc-old"):
+    text = ", ".join(f"{key}={value}" for key, value in labels.items())
+    citations = [{"source": "alert", "label": "labels", "detail": text, "at": None}]
+    store.add_event(incident_id, "agent_completed", "Investigation complete", {"citations": citations})
+
+
+def test_an_upgrade_scrubs_earlier_investigation_citations(make_store):
+    store = make_store()
+    labels = {"alertname": "PodCrashLooping", "service": "payments", "db_password": PASSWORD}
+    save_as_an_earlier_release_did(store, labels)
+    investigated_by_an_earlier_release(store, labels)
+
+    store.rewrite_alert_incidents(scrub_incident)
+
+    assert_clean(stored(store))
+
+
+def test_an_upgrade_finds_secrets_in_citations_that_outlived_their_evidence(make_store):
+    store = make_store()
+    labels = {"alertname": "PodCrashLooping", "service": "payments"}
+    save_as_an_earlier_release_did(store, labels)
+    investigated_by_an_earlier_release(store, {**labels, "session_id": "s3cr3tpw"})
+    store.add_event("inc-old", "resolved", "Resolved manually: rotated s3cr3tpw")
+
+    store.rewrite_alert_incidents(scrub_incident)
+
+    assert "s3cr3tpw" not in json.dumps(store.events("inc-old")[0]["data"])
+    assert "rotated [redacted:secret]" in stored(store)
+
+
+@pytest.mark.parametrize("label", ["client_ip", "remote_ip_address"])
+def test_a_client_address_repeated_in_an_annotation_is_removed(label):
+    one = AlertmanagerAlert(
+        labels={"alertname": "LoginFlood", label: "203.0.113.7"},
+        annotations={"summary": "Login flood from 203.0.113.7"},
+    )
+
+    mapped = map_alert(one)
+
+    assert "203.0.113.7" not in json.dumps([mapped.title, mapped.evidence])
+
+
 def test_identity_labels_are_redacted():
     assert identify("f", {"password": PASSWORD, "pod": "p"}, "").labels["password"] == "[redacted:secret]"

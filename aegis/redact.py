@@ -81,7 +81,7 @@ _SECRET_LABEL = re.compile(
     r"(?:password|passwd|passphrase|pwd|token|apikey|accesskey|secretkey|privatekey|credentials?"
     r"|authorization|cookie|sessionid|connectionstring|dsn|email|.secret)$"
 )
-_CLIENT_ADDRESS_LABEL = re.compile(r"(?:(?:client|remote|user|peer|source|src)(?:ip|addr|address)|forwardedfor)$")
+_CLIENT_ADDRESS_LABEL = re.compile(r"(?:(?:client|remote|user|peer|source|src)(?:ip|addr|address|ipaddr|ipaddress)|forwardedfor)$")
 # Labels whose long hex values identify a container, image or commit.
 _IDENTIFIER_LABEL = re.compile(r"(?:id|uid|sha|digest|revision|commit|image|hash)$")
 
@@ -119,9 +119,11 @@ def redact_label(key: str, value: str) -> str:
 
 
 def secret_values(labels: Mapping[str, str]) -> set[str]:
-    """The values of secret labels that are long enough to look for in free text."""
-    return {
-        value
-        for key, value in labels.items()
-        if len(value) >= 4 and not value.startswith("[redacted:") and _SECRET_LABEL.search(_normalised(key))
-    }
+    """The values of secret and client address labels that are long enough to find in free text."""
+    found = set()
+    for key, value in labels.items():
+        name = _normalised(key)
+        sensitive = _SECRET_LABEL.search(name) or _CLIENT_ADDRESS_LABEL.search(name)
+        if sensitive and len(value) >= 4 and not value.startswith("[redacted:"):
+            found.add(value)
+    return found

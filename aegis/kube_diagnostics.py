@@ -327,10 +327,12 @@ def _pod_findings(spec: KubernetesSpec, pod: dict[str, Any]) -> list[KubernetesF
             )
 
     if status.get("phase") == "Failed" and status.get("reason") == "Evicted":
+        changed = {c.get("type"): c.get("lastTransitionTime") for c in status.get("conditions") or []}
         found.append(
             finding(
                 f"pod/{name}", "Evicted", [f"message: {_text(status.get('message', 'none'))}"],
-                pod["metadata"].get("creationTimestamp"),
+                # When it was evicted, not when the pod was created, which can be long before.
+                changed.get("DisruptionTarget") or changed.get("Ready"),
                 [f"Check the node's memory and disk pressure: {describe}"],
             )
         )

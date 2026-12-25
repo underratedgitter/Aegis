@@ -7,6 +7,7 @@ import threading
 from functools import partial
 
 from aegis.alert_instances import identify
+from aegis.storage import utc_now
 
 ROOT = "alertmanager:PodCrashLooping:payments"
 RESOLVABLE = {"open", "investigating"}
@@ -97,6 +98,18 @@ def test_a_reopened_incident_from_an_earlier_release_is_left_to_a_person(make_st
     store.add_event("inc-old", "reopened", "Signal returned")
 
     incident, outcome = resolve(store, "b")
+
+    assert outcome == "updated" and incident["data"]["alert_tracking_incomplete"]
+
+
+def test_a_closed_incident_from_an_earlier_release_that_refires_is_left_to_a_person(make_store):
+    store = make_store()
+    evidence = {"source": "alertmanager", "fingerprint": "fp-b", "labels": {"pod": "b"}}
+    store.upsert_incident("inc-old", "Crash loop", "high", ROOT, evidence)
+    store.update_incident("inc-old", status="resolved", resolved_at=utc_now())
+
+    fire(store, "a")
+    incident, outcome = resolve(store, "a")
 
     assert outcome == "updated" and incident["data"]["alert_tracking_incomplete"]
 

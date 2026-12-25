@@ -849,7 +849,9 @@ class Store:
         reopened = self.db.execute(
             "SELECT 1 FROM events WHERE incident_id = ? AND kind = 'reopened' LIMIT 1", (incident["id"],)
         ).fetchone()
-        return Tracking.load(incident["data"], self.max_evidence, reopened=reopened is not None)
+        # A closed incident is about to be reopened: its history holds the earlier episode too.
+        closed = incident["status"] in CLOSED_STATUSES
+        return Tracking.load(incident["data"], self.max_evidence, reopened=closed or reopened is not None)
 
     def _latest_by_root(self, root_cause_key: str) -> dict[str, Any] | None:
         """Inside `_exclusive`: the root cause's active incident, else its most recent one."""
