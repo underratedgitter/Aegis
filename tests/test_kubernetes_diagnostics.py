@@ -249,6 +249,16 @@ def test_an_evicted_pod_is_reported(diagnose):
     assert finding.condition == "Evicted" and any("low on memory" in line for line in finding.evidence)
 
 
+def test_evicted_remnants_do_not_hide_a_pod_that_is_failing_now(diagnose):
+    evicted = [altered("healthy", phase="Failed", reason="Evicted", containerStatuses=[]) for _ in range(12)]
+    waiting = {"reason": "CrashLoopBackOff"}
+    failing = altered("healthy", containerStatuses=[{"name": "api", "state": {"waiting": waiting}}])
+
+    report = diagnose(FakeAPI(answers=listing(*evicted, failing)))
+
+    assert report.findings[0].condition == "CrashLoopBackOff"
+
+
 def test_a_container_that_keeps_exiting_is_reported_between_restarts(diagnose):
     ended = {"exitCode": 2, "reason": "Error", "finishedAt": "2026-01-01T00:00:00Z"}
     container = {"name": "api", "restartCount": 7, "state": {"terminated": ended}}

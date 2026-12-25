@@ -140,7 +140,8 @@ class KubernetesDiagnostics:
         report.findings.extend(_deployment_findings(spec, deployment))
 
         troubled = 0
-        for pod in pods:
+        # Failed pods are leftovers that pile up: live ones come first, within both limits below.
+        for pod in sorted(pods, key=lambda item: (item.get("status") or {}).get("phase") == "Failed"):
             found = _pod_findings(spec, pod)
             if not found:
                 continue
