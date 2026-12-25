@@ -80,6 +80,7 @@ class TestChartFiles:
             "configmap.yaml",
             "deployment.yaml",
             "ingress.yaml",
+            "kubernetes-diagnostics.yaml",
             "kubernetes-remediation.yaml",
             "networkpolicy.yaml",
             "prometheusrule.yaml",
@@ -127,12 +128,12 @@ class TestChartFiles:
         assert ".Values.secrets.existingServiceSecret" in deployment
         assert "AEGIS_SERVICE_KEY" in deployment
 
-    def test_the_pod_gets_a_token_only_through_the_remediation_switch(self):
+    def test_the_pod_gets_a_token_only_through_a_kubernetes_switch(self):
         deployment = (TEMPLATES / "deployment.yaml").read_text()
         remediation = (TEMPLATES / "kubernetes-remediation.yaml").read_text()
 
         assert re.search(
-            r"\{\{- if \.Values\.kubernetesRemediation\.enabled \}\}\n[^{]*serviceAccountName[^\n]*\n\s+automountServiceAccountToken: true\n"
+            r"\{\{- if or \.Values\.kubernetesRemediation\.enabled \.Values\.kubernetesDiagnostics\.enabled \}\}\n[^{]*serviceAccountName[^\n]*\n\s+automountServiceAccountToken: true\n"
             r"\s+\{\{- else \}\}\n[^\n]*\n\s+automountServiceAccountToken: false",
             deployment,
         )
@@ -147,6 +148,25 @@ class TestChartFiles:
             for resources, verbs in re.findall(r"resources: \[([^\]]+)\]\n\s+verbs: \[([^\]]+)\]", chart)
         ]
 
+        assert rules == role["rules"]
+
+    def test_the_diagnostics_role_only_reads_and_matches_the_kustomize_overlay(self):
+        chart = (TEMPLATES / "kubernetes-diagnostics.yaml").read_text()
+        overlay = yaml.safe_load_all((K8S / "diagnostics/target-namespace/role.yaml").read_text())
+        [role] = [d for d in overlay if d["kind"] == "Role"]
+        rules = [
+            {
+                "apiGroups": yaml.safe_load(f"[{group}]"),
+                "resources": re.findall(r"[\w/]+", resources),
+                "verbs": re.findall(r"\w+", verbs),
+            }
+            for group, resources, verbs in re.findall(
+                r"apiGroups: \[([^\]]+)\]\n\s+resources: \[([^\]]+)\]\n\s+verbs: \[([^\]]+)\]", chart
+            )
+        ]
+
+        assert chart.startswith("{{- if .Values.kubernetesDiagnostics.enabled }}")
+        assert VALUES["kubernetesDiagnostics"] == {"enabled": False, "namespaces": []}
         assert rules == role["rules"]
 
     def test_the_image_defaults_to_the_app_version(self):
@@ -469,6 +489,27 @@ class TestRendering:
         assert result.returncode != 0
         assert "kubernetesRemediation.namespaces must list" in result.stderr
 
+    @pytest.mark.parametrize("remediation", ["false", "true"])
+    def test_diagnostics_add_read_only_roles_and_one_service_account(self, remediation):
+        documents = _template(
+            "--set", "kubernetesDiagnostics.enabled=true", "--set", "kubernetesDiagnostics.namespaces={shop}",
+            "--set", f"kubernetesRemediation.enabled={remediation}", "--set", "kubernetesRemediation.namespaces={ops}",
+        )  # fmt: skip
+        data = _one(documents, "ConfigMap")["data"]
+        account = _one(documents, "ServiceAccount")
+        [role] = [d for d in documents if d["kind"] == "Role" and d["metadata"]["name"].endswith("-diagnostics")]
+
+        assert _pod(_one(documents, "Deployment"))["serviceAccountName"] == account["metadata"]["name"]
+        assert role["metadata"]["namespace"] == "shop"
+        assert {verb for rule in role["rules"] for verb in rule["verbs"]} == {"get", "list"}
+        assert data["AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES"] == "shop"
+        assert ("AEGIS_KUBERNETES_ENABLED" in data) is (remediation == "true")
+
+    def test_enabling_diagnostics_without_namespaces_is_refused(self):
+        error = _refused("--set", "kubernetesDiagnostics.enabled=true")
+
+        assert "kubernetesDiagnostics.namespaces must list" in error
+
     def test_the_service_monitor_is_off_by_default_and_selects_the_control_service(self):
         assert "ServiceMonitor" not in {d["kind"] for d in _template()}
 
@@ -571,6 +612,7 @@ class TestWrongTypes:
             "networkPolicy.enabled",
             "networkPolicy.egress.enabled",
             "kubernetesRemediation.enabled",
+            "kubernetesDiagnostics.enabled",
             "catalog.hasAdminUrl",
         ],
     )

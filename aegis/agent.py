@@ -13,6 +13,7 @@ from aegis.alert_investigation import AlertInvestigation
 from aegis.breaker import CircuitBreaker
 from aegis.catalog import DEFAULT_CATALOG
 from aegis.errors import error_summary
+from aegis.kube_diagnostics import KubernetesDiagnostics
 from aegis.logging_utils import log_safe
 from aegis.models import (
     ALERTMANAGER_ROOT_PREFIX,
@@ -64,6 +65,7 @@ LOG_FIELD_MAX_CHARS = 200
 LOG_FIELDS = ("ts", "level", "service", "message", "status", "duration_ms", "fault", "dependency")
 # Past incidents are cited as context, never as proof.
 INCIDENT_MEMORY_LIMIT = 3
+DIAGNOSED_SERVICES = 2
 # Log lines a local investigation reads from the incident's services.
 INCIDENT_LOG_LINES = 12
 
@@ -84,11 +86,14 @@ class AgentInvestigator:
         store: Store,
         telemetry: Telemetry,
         llm_breaker: CircuitBreaker | None = None,
+        diagnostics: KubernetesDiagnostics | None = None,
     ):
         self.settings = settings
         self.catalog = settings.catalog
         self.store = store
         self.telemetry = telemetry
+        scope = settings.kubernetes_diagnostics_scope
+        self.diagnostics = diagnostics or (KubernetesDiagnostics(scope) if scope else None)
         self.llm_breaker = llm_breaker or CircuitBreaker(
             "llm", LLM_BREAKER_FAILURES, LLM_BREAKER_COOLDOWN_SECONDS
         )
@@ -141,6 +146,9 @@ class AgentInvestigator:
             result = self._local_investigation(incident)
             result["mode"] = InvestigationMode.LOCAL_FALLBACK.value
 
+        # After the investigation, so no model sees cluster data or can change what is read.
+        if self.diagnostics:
+            self._add_kubernetes(self.diagnostics, incident, result)
         # Reviewed as it would run: defaults filled in, and the real destination.
         result["recommendation"] = reviewable_recommendation(result["recommendation"], self.settings)
         # The snapshot read above is stale by now: evidence may have been appended, or the
@@ -498,6 +506,43 @@ class AgentInvestigator:
             f"{occurrence} ({item.get('resolved_at') or 'closed'}) used {fix}; "
             f"verification={verification}. Then: {hypothesis}{resolution}"
         )
+
+    def close(self) -> None:
+        if self.diagnostics:
+            self.diagnostics.close()
+
+    def _add_kubernetes(
+        self, diagnostics: KubernetesDiagnostics, incident: dict[str, Any], result: dict[str, Any]
+    ) -> None:
+        """Attach what the pods of the incident's services show. Services come from the catalog only."""
+        root = incident["root_cause_key"]
+        external = root.startswith(ALERTMANAGER_ROOT_PREFIX)
+        if external:
+            services = [result["service"]] if result.get("service") else []
+        else:
+            cause = self.catalog.cause(root)
+            named = {signal.service for signal in self.catalog.signals if signal.cause == root}
+            if cause and cause.target:
+                named.add(cause.target)
+            services = sorted(named)
+        reports = [report for name in services if (report := diagnostics.diagnose(name))]
+        reports = reports[:DIAGNOSED_SERVICES]
+        result["kubernetes"] = [report.model_dump() for report in reports]
+        if reports:
+            result["tools_used"] = [*result.get("tools_used", []), "get_kubernetes_state"]
+        if not external:
+            return
+        if services and not reports:
+            result["unknowns"].append(
+                f"Kubernetes was not checked: {services[0]} has no Deployment in an allowed namespace."
+            )
+        for report in reports:
+            if not report.findings:
+                continue
+            conditions = ", ".join(sorted({finding.condition for finding in report.findings}))
+            result["hypothesis"] += f" Kubernetes shows {conditions} in deployment {report.namespace}/{report.workload}."
+            result["confidence"] = "medium"
+            result["next_checks"].insert(0, "Work through the Kubernetes findings listed with this investigation.")
 
     def _logs_tool(self, service: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         """Recent logs reduced to LOG_FIELDS, with long values truncated."""

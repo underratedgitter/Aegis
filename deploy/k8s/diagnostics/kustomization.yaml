@@ -1,0 +1,16 @@
+# Opt-in: read-only pod diagnostics (docs/kubernetes-diagnostics.md). The base stays without a
+# ServiceAccount token. Apply deploy/k8s/diagnostics/target-namespace for each namespace to read.
+# With remediation too, do not use this file: add the component to an overlay on ../remediation.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Create the namespace first: kubectl create namespace aegis
+namespace: aegis
+
+resources:
+  - ../base
+  - serviceaccount.yaml
+
+patches:
+  - path: component/control-plane-patch.yaml
+  - path: component/configmap-patch.yaml

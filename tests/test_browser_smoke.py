@@ -801,3 +801,97 @@ def test_an_alertmanager_incident_in_a_browser(tmp_path):
         _stop(process)
         prometheus.shutdown()
         prometheus.server_close()
+
+
+class _FakeKubernetes(BaseHTTPRequestHandler):
+    """The four reads diagnostics make, answered from the fixtures."""
+
+    def do_GET(self):
+        fixtures = json.loads((ROOT / "tests/fixtures/kubernetes/diagnostics.json").read_text())
+        pods = [fixtures["pods"][name] for name in ("crash_loop", "oom_killed", "unschedulable")]
+        resource = urlsplit(self.path).path.rsplit("/", 1)[-1]
+        answers = {"checkout": fixtures["deployment"], "replicasets": fixtures["replicasets"],
+                   "pods": {"items": pods}, "events": fixtures["events"]}
+        body = json.dumps(answers[resource]).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - signature fixed by the base class
+        pass
+
+
+def test_kubernetes_findings_in_a_browser(tmp_path):
+    chrome = chrome_or_skip()
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "token").write_text("test-token")
+    (tmp_path / "catalog.toml").write_text(
+        '[[services]]\nname = "checkout"\nliveness = "checkout_down"\n'
+        'kubernetes = { namespace = "shop", deployment = "checkout" }\n'
+        '[[signals]]\nname = "checkout_down"\ntitle = "Checkout is down"\nseverity = "high"\n'
+        'service = "checkout"\ncause = "service:checkout"\nquery = "up{job=\'checkout\'}"\nthreshold = 0.5\n'
+        '[[causes]]\nkey = "service:checkout"\nhypothesis = "Checkout is failing."\n'
+    )
+    prometheus = ThreadingHTTPServer(("127.0.0.1", 0), _FiringPrometheus)
+    cluster = ThreadingHTTPServer(("127.0.0.1", 0), _FakeKubernetes)
+    for server in (prometheus, cluster):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    process, base_url = _start_control_plane(
+        tmp_path,
+        "",
+        {
+            "PROMETHEUS_URL": f"http://127.0.0.1:{prometheus.server_address[1]}",
+            "AEGIS_CATALOG_PATH": str(tmp_path / "catalog.toml"),
+            "AEGIS_KUBERNETES_DIAGNOSTICS_ENABLED": "true",
+            "AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES": "shop",
+            "AEGIS_KUBERNETES_API_URL": f"http://127.0.0.1:{cluster.server_address[1]}",
+            "AEGIS_KUBERNETES_TOKEN_FILE": str(tmp_path / "token"),
+        },
+    )
+    try:
+        wait_for_health(base_url, process)
+        alert = {
+            "status": "firing",
+            "labels": {"alertname": "PodCrashLooping", "service": "checkout", "severity": "critical"},
+            "annotations": {"summary": "Checkout pods are restarting"},
+            "startsAt": "2026-01-01T10:00:00Z",
+        }
+        httpx.post(f"{base_url}/api/v1/alertmanager", json={"version": "4", "alerts": [alert]}).raise_for_status()
+        (incident,) = [
+            item
+            for item in httpx.get(f"{base_url}/api/incidents").json()["incidents"]
+            if item["root_cause_key"].startswith("alertmanager:")
+        ]
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=chrome, headless=True, args=["--no-sandbox"])
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 900})
+                page.goto(f"{base_url}/#/incidents/{incident['id']}", wait_until="domcontentloaded")
+                detail = page.locator("#detail")
+                for text in (
+                    "Kubernetes · shop/checkout",
+                    "CrashLoopBackOff",
+                    "OOMKilled",
+                    "Unschedulable",
+                    "pod/checkout-crash container api",
+                    "Check by hand",
+                ):
+                    expect(detail).to_contain_text(text, ignore_case=True, timeout=10_000)
+                expect(detail).not_to_contain_text("Approve remediation")
+                page.screenshot(path=str(tmp_path / "kubernetes-desktop.png"), full_page=True)
+                mobile = browser.new_page(viewport={"width": 390, "height": 844})
+                mobile.goto(f"{base_url}/#/incidents/{incident['id']}", wait_until="domcontentloaded")
+                findings = mobile.get_by_role("region", name="Kubernetes findings")
+                expect(findings).to_contain_text("Unschedulable", timeout=10_000)
+                findings.scroll_into_view_if_needed()
+                mobile.screenshot(path=str(tmp_path / "kubernetes-mobile.png"))
+                assert mobile.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            finally:
+                browser.close()
+    finally:
+        _stop(process)
+        for server in (prometheus, cluster):
+            server.shutdown()
+            server.server_close()

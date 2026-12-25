@@ -153,7 +153,8 @@ Name the affected service in the alert's `service` label (or `job`) exactly as t
 - reads that service's recent logs and keeps the newest 5 errors or warnings, else the newest 5 lines;
 - attaches a runbook named `<service>-<alert-name>.md` or `<alert-name>.md` (the alert name in kebab case), else one the catalog lists for the service;
 - cites up to 3 resolved incidents of the same alert, then of other alerts on the same service;
-- lists what it could not collect in `unknowns`, and suggests `next_checks`.
+- lists what it could not collect in `unknowns`, and suggests `next_checks`;
+- with [Kubernetes diagnostics](kubernetes-diagnostics.md) on, adds the service's pod findings in `kubernetes` (detected incidents get them too).
 
 Labels and annotations select configured things only: none is put into a query, and no URL in an alert is fetched. Evidence text is redacted for credentials, emails and IP addresses and cut to 500 characters. Confidence is `medium` when Aegis's own signals breach and `low` otherwise, never `high`: a root cause is not claimed. An alert that names no catalog service still gets its annotations, labels, any matching runbook and history. `data.investigation` gains `service` and `unknowns`, and evidence items may carry `at`, the time they were observed. Use **Re-investigate** to collect the evidence again.
 

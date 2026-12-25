@@ -1,0 +1,454 @@
+{
+  "deployment": {
+    "metadata": {
+      "name": "checkout",
+      "uid": "dep-1"
+    },
+    "spec": {
+      "selector": {
+        "matchLabels": {
+          "app": "checkout"
+        }
+      }
+    }
+  },
+  "replicasets": {
+    "items": [
+      {
+        "metadata": {
+          "name": "checkout-7c9",
+          "uid": "rs-1",
+          "namespace": "shop",
+          "ownerReferences": [
+            {
+              "uid": "dep-1",
+              "controller": true
+            }
+          ]
+        }
+      },
+      {
+        "metadata": {
+          "name": "other-55",
+          "uid": "rs-other",
+          "namespace": "shop",
+          "ownerReferences": [
+            {
+              "uid": "dep-other",
+              "controller": true
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "pods": {
+    "crash_loop": {
+      "metadata": {
+        "name": "checkout-crash",
+        "uid": "uid-checkout-crash",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-1",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "image": "registry.example.com/shop/checkout:1.4",
+            "restartCount": 7,
+            "state": {
+              "waiting": {
+                "reason": "CrashLoopBackOff",
+                "message": "back-off 5m0s restarting failed container"
+              }
+            },
+            "lastState": {
+              "terminated": {
+                "exitCode": 1,
+                "reason": "Error",
+                "finishedAt": "2026-01-01T00:05:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "oom_killed": {
+      "metadata": {
+        "name": "checkout-oom",
+        "uid": "uid-checkout-oom",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-1",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "image": "registry.example.com/shop/checkout:1.4",
+            "restartCount": 2,
+            "state": {
+              "running": {
+                "startedAt": "2026-01-01T00:07:00Z"
+              }
+            },
+            "lastState": {
+              "terminated": {
+                "exitCode": 137,
+                "reason": "OOMKilled",
+                "finishedAt": "2026-01-01T00:06:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "image_pull_backoff": {
+      "metadata": {
+        "name": "checkout-pull",
+        "uid": "uid-checkout-pull",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-1",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Pending",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "image": "registry.example.com/shop/checkout:9.9",
+            "restartCount": 0,
+            "state": {
+              "waiting": {
+                "reason": "ImagePullBackOff",
+                "message": "Back-off pulling image \"registry.example.com/shop/checkout:9.9\""
+              }
+            }
+          }
+        ]
+      }
+    },
+    "err_image_pull": {
+      "metadata": {
+        "name": "checkout-errpull",
+        "uid": "uid-checkout-errpull",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-1",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Pending",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "image": "registry.example.com/shop/checkout:9.9",
+            "state": {
+              "waiting": {
+                "reason": "ErrImagePull",
+                "message": "pull failed, password=swordfish"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "unschedulable": {
+      "metadata": {
+        "name": "checkout-unsched",
+        "uid": "uid-checkout-unsched",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-1",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Pending",
+        "conditions": [
+          {
+            "type": "PodScheduled",
+            "status": "False",
+            "reason": "Unschedulable",
+            "message": "0/3 nodes are available: 3 Insufficient memory.",
+            "lastTransitionTime": "2026-01-01T00:02:00Z"
+          }
+        ]
+      }
+    },
+    "pending": {
+      "metadata": {
+        "name": "checkout-pending",
+        "uid": "uid-checkout-pending",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-1",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Pending",
+        "conditions": [
+          {
+            "type": "PodScheduled",
+            "status": "True"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "api",
+            "state": {
+              "waiting": {
+                "reason": "ContainerCreating"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "healthy": {
+      "metadata": {
+        "name": "checkout-ok",
+        "uid": "uid-checkout-ok",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-1",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "restartCount": 0,
+            "state": {
+              "running": {
+                "startedAt": "2026-01-01T00:00:00Z"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "another_workload": {
+      "metadata": {
+        "name": "other-crash",
+        "uid": "uid-other-crash",
+        "namespace": "shop",
+        "ownerReferences": [
+          {
+            "uid": "rs-other",
+            "controller": true
+          }
+        ],
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "api",
+            "resources": {
+              "limits": {
+                "memory": "256Mi"
+              }
+            },
+            "env": [
+              {
+                "name": "DB_PASSWORD",
+                "value": "hunter2-from-pod-spec"
+              }
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {
+            "name": "api",
+            "restartCount": 50,
+            "state": {
+              "waiting": {
+                "reason": "CrashLoopBackOff"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "events": {
+    "items": [
+      {
+        "type": "Normal",
+        "reason": "Scheduled",
+        "message": "assigned",
+        "lastTimestamp": "2026-01-01T00:00:01Z"
+      },
+      {
+        "type": "Warning",
+        "reason": "BackOff",
+        "message": "Back-off restarting failed container; token=abc123secretvalue",
+        "lastTimestamp": "2026-01-01T00:05:30Z"
+      }
+    ]
+  }
+}

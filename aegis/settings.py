@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aegis.catalog import KUBERNETES_NAME, Catalog, CatalogError, demo_catalog, load_catalog
+from aegis.kube_diagnostics import DiagnosticsScope
 from aegis.kubernetes import KubernetesScope
 from aegis.models import KUBERNETES_ACTIONS, RemediationAction
 from aegis.rbac import Role
@@ -386,6 +387,10 @@ class Settings:
     kubernetes_namespaces_raw: str = _env("AEGIS_KUBERNETES_NAMESPACES", "")
     kubernetes_min_replicas: int = _env_int("AEGIS_KUBERNETES_MIN_REPLICAS", 1)
     kubernetes_max_replicas: int = _env_int("AEGIS_KUBERNETES_MAX_REPLICAS", 3)
+    # Read-only pod diagnostics in investigations, switched and scoped apart from remediation;
+    # see docs/kubernetes-diagnostics.md. Uses the API URL, token and CA above.
+    kubernetes_diagnostics_enabled: bool = _env_bool("AEGIS_KUBERNETES_DIAGNOSTICS_ENABLED", False)
+    kubernetes_diagnostics_namespaces_raw: str = _env("AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES", "")
 
     # Optional telemetry sources for catalog signals with source = "datadog" or "cloudwatch".
     datadog_api_key: str = _secret_env("AEGIS_DATADOG_API_KEY")
@@ -577,6 +582,7 @@ class Settings:
                 f"AEGIS_REMEDIATION_DRY_RUN must be true or false, got {self.remediation_dry_run!r}"
             )
         problems.extend(self._kubernetes_problems())
+        problems.extend(self._kubernetes_diagnostics_problems())
         if not isinstance(self.allow_unauthenticated, bool):
             problems.append(
                 "AEGIS_ALLOW_UNAUTHENTICATED must be true or false, "
@@ -905,16 +911,41 @@ class Settings:
             return [f"{prefix}: namespace {spec.namespace!r} is not in AEGIS_KUBERNETES_NAMESPACES"]
         return []
 
-    def _kubernetes_problems(self) -> list[str]:
-        if not isinstance(self.kubernetes_enabled, bool):
-            return [f"AEGIS_KUBERNETES_ENABLED must be true or false, got {self.kubernetes_enabled!r}"]
-        if not self.kubernetes_enabled:
-            return []
+    def _kubernetes_api_problems(self) -> list[str]:
+        """Why the API server cannot be called, for remediation and diagnostics alike."""
         problems = []
         if problem := oidc_url_problem(self.kubernetes_api_url):
             problems.append(f"AEGIS_KUBERNETES_API_URL {problem}")
         if not self.kubernetes_token_file.strip():
             problems.append("AEGIS_KUBERNETES_TOKEN_FILE must name the ServiceAccount token file")
+        return problems
+
+    def _kubernetes_diagnostics_problems(self) -> list[str]:
+        enabled = self.kubernetes_diagnostics_enabled
+        if not isinstance(enabled, bool):
+            return [f"AEGIS_KUBERNETES_DIAGNOSTICS_ENABLED must be true or false, got {enabled!r}"]
+        if not enabled:
+            return []
+        # Remediation reports the API settings itself when it is on too.
+        problems = [] if self.kubernetes_enabled is True else self._kubernetes_api_problems()
+        if not self.kubernetes_diagnostics_namespaces:
+            problems.append(
+                "AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES must list at least one namespace "
+                "when Kubernetes diagnostics are enabled"
+            )
+        problems.extend(
+            f"AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES entry {name!r} must be a Kubernetes namespace name"
+            for name in self.kubernetes_diagnostics_namespaces
+            if not _KUBERNETES_NAME_PATTERN.fullmatch(name)
+        )
+        return problems
+
+    def _kubernetes_problems(self) -> list[str]:
+        if not isinstance(self.kubernetes_enabled, bool):
+            return [f"AEGIS_KUBERNETES_ENABLED must be true or false, got {self.kubernetes_enabled!r}"]
+        if not self.kubernetes_enabled:
+            return []
+        problems = self._kubernetes_api_problems()
         if not self.kubernetes_namespaces:
             problems.append("AEGIS_KUBERNETES_NAMESPACES must list at least one namespace when Kubernetes is enabled")
         problems.extend(
@@ -1007,6 +1038,30 @@ class Settings:
             namespaces=frozenset(self.kubernetes_namespaces),
             min_replicas=self.kubernetes_min_replicas,
             max_replicas=self.kubernetes_max_replicas,
+            api_url=self.kubernetes_api_url,
+            token_file=self.kubernetes_token_file,
+            ca_file=self.kubernetes_ca_file,
+            timeout_seconds=self.remediation_timeout_seconds,
+        )
+
+    @property
+    def kubernetes_diagnostics_namespaces(self) -> tuple[str, ...]:
+        """The namespaces diagnostics may read."""
+        raw = self.kubernetes_diagnostics_namespaces_raw
+        return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+    @property
+    def kubernetes_diagnostics_scope(self) -> DiagnosticsScope | None:
+        """What diagnostics may read, or None while they are off."""
+        if not self.kubernetes_diagnostics_enabled:
+            return None
+        namespaces = self.kubernetes_diagnostics_namespaces
+        return DiagnosticsScope(
+            targets={
+                service: spec
+                for service, spec in self.catalog.kubernetes_targets.items()
+                if spec.namespace in namespaces
+            },
             api_url=self.kubernetes_api_url,
             token_file=self.kubernetes_token_file,
             ca_file=self.kubernetes_ca_file,

@@ -590,6 +590,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             remediation.close()
             # Flush queued notifications before the process exits; never let them block shutdown.
             notifier.stop()
+            agent.close()
+            engine.agent.close()
             telemetry.close()
             store.close()
 

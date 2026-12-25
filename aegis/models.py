@@ -147,6 +147,28 @@ def approved_revision(approval: dict[str, Any] | None) -> str | None:
     return reviewed
 
 
+class KubernetesFinding(BaseModel):
+    workload: str
+    namespace: str
+    resource: str
+    condition: str
+    evidence: list[str]
+    observed_at: str | None = None
+    next_steps: list[str]
+
+
+class KubernetesReport(BaseModel):
+    """What the pods of one catalog service's Deployment showed when they were read."""
+
+    service: str
+    namespace: str
+    workload: str
+    checked_at: str
+    findings: list[KubernetesFinding] = Field(default_factory=list)
+    # What was checked and found quiet, or could not be read.
+    notes: list[str] = Field(default_factory=list)
+
+
 class Investigation(BaseModel):
     mode: InvestigationMode
     hypothesis: str
@@ -159,6 +181,7 @@ class Investigation(BaseModel):
     unknowns: list[str] = Field(default_factory=list)
     # The catalog service an Alertmanager incident was matched to.
     service: str | None = None
+    kubernetes: list[KubernetesReport] = Field(default_factory=list)
     tools_used: list[str] = Field(default_factory=list)
     generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     fallback_reason: str | None = None

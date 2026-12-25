@@ -81,6 +81,17 @@ kubernetesRemediation:
   minReplicas: 1
   maxReplicas: 3
 
+# Read-only pod diagnostics in investigations (CrashLoopBackOff, OOMKilled, image pulls, Pending),
+# for catalog services with a [services.kubernetes] entry. Off by default. Turning it on mounts the
+# pod's ServiceAccount token and creates a read-only Role and RoleBinding in each namespace below:
+# get deployments; list replicasets, pods and events. Listing pods also shows their environment
+# variables to whoever holds the token. It allows no change and is independent of
+# kubernetesRemediation. docs/kubernetes-diagnostics.md.
+kubernetesDiagnostics:
+  enabled: false
+  # Required when enabled. Aegis reads only in these namespaces.
+  namespaces: []
+
 # The services Aegis watches, as TOML (docs/catalog.md). Empty keeps the bundled demo catalog,
 # which expects the demo services this chart does not deploy.
 catalog:
@@ -165,7 +176,7 @@ networkPolicy:
   # Outgoing connections stay open until this is enabled; then only DNS (port 53, added for you) and
   # the rules, NetworkPolicy egress rules, are allowed. Name everything Aegis calls: Prometheus,
   # Loki, services' admin_url, notification receivers, the AI provider, the single sign-on issuer,
-  # PostgreSQL and, with kubernetesRemediation, the API server. Ports are the pods' ports, not the
+  # PostgreSQL and, with kubernetesRemediation or kubernetesDiagnostics, the API server. Ports are the pods' ports, not the
   # Services'.
   egress:
     enabled: false

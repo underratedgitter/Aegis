@@ -1,0 +1,7 @@
+# The settings and the token mount. The ServiceAccount aegis-control comes from the overlay using it.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - path: control-plane-patch.yaml
+  - path: configmap-patch.yaml

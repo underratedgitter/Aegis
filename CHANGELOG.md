@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Optional read-only Kubernetes diagnostics: investigations show CrashLoopBackOff, OOMKilled,
+  image pull and Pending or unschedulable pods of the catalog service's Deployment. Off by
+  default, with its own namespaces and Role, separate from remediation. See
+  `docs/kubernetes-diagnostics.md`.
 - Alertmanager incidents are investigated: the named catalog service's signals and logs, a
   matching runbook, earlier incidents, what stays unknown and what to check next. No LLM is used
   and no fix is proposed. The incident page lists the alert instances still firing and the

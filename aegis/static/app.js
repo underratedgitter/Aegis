@@ -841,6 +841,22 @@ function evidenceHtml(items, limit = EVIDENCE_LIMIT) {
   return `<div class="evidence">${shown.join("")}</div>${more > 0 ? `<p class="timeline-more">${more} more evidence item${more === 1 ? "" : "s"} not shown</p>` : ""}`;
 }
 
+function kubernetesHtml(reports) {
+  return reports.map((report) => {
+    const findings = report.findings.map((finding) => `<li class="is-firing">
+      <strong>${esc(finding.condition)}</strong><small>${esc(finding.observed_at ? fmtStamp(finding.observed_at) : "time not given")}</small>
+      <dl class="k8s-where"><dt>Workload</dt><dd>${esc(finding.workload)}</dd><dt>Namespace</dt><dd>${esc(finding.namespace)}</dd><dt>Resource</dt><dd>${esc(finding.resource)}</dd></dl>
+      <ul class="k8s-evidence">${finding.evidence.map((line) => `<li>${esc(line)}</li>`).join("")}</ul>
+      <p>Check by hand:</p><ol class="k8s-steps">${finding.next_steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol>
+    </li>`).join("");
+    return `<section aria-label="Kubernetes findings">
+      <h3 class="section-title chips">Kubernetes · ${esc(report.namespace)}/${esc(report.workload)}</h3>
+      <p class="muted">Read ${esc(fmtStamp(report.checked_at))}. ${report.notes.map(esc).join(" ")}</p>
+      ${findings ? `<ul class="similar-list k8s-list">${findings}</ul>` : ""}
+    </section>`;
+  }).join("");
+}
+
 function investigationHtml(incident) {
   const investigation = incident.data?.investigation;
   const checks = (investigation?.next_checks ?? []).map((c) => `<li>${esc(c)}</li>`).join("");
@@ -852,6 +868,7 @@ function investigationHtml(incident) {
     <p class="hypothesis">${esc(investigation?.hypothesis || pendingText)}</p>
     ${investigation ? `<p class="badges"><span class="badge conf-${esc(investigation.confidence)}">${esc(investigation.confidence)} confidence</span><span class="badge">${esc(pretty(investigation.mode))}</span></p>` : ""}
     ${external ? "" : signalHtml(incident.data?.latest_evidence)}
+    ${kubernetesHtml(investigation?.kubernetes ?? [])}
     ${evidenceHtml(investigation?.evidence ?? [], external ? ALERT_EVIDENCE_LIMIT : EVIDENCE_LIMIT)}
     ${unknowns ? `<h3 class="section-title chips">What remains unknown</h3><ul class="checks">${unknowns}</ul>` : ""}
     ${checks ? `<h3 class="section-title chips">Next checks</h3><ul class="checks">${checks}</ul>` : ""}

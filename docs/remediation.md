@@ -39,6 +39,8 @@ Everything below must be true before a call is made; each is enforced when a rec
 
 A catalog cause can propose the fix: `action = "restart_deployment"`, `"scale_deployment"` (with `replicas`) or `"rollback_deployment"`, plus `target`. The tool-calling investigator may propose one only for the allowlisted pairs, and its output is validated like any other. A proposal is still only a proposal: while Kubernetes is off or the pair is not allowed, approving it is refused with the reason.
 
+Read-only [pod diagnostics](kubernetes-diagnostics.md) are a separate switch with their own Role.
+
 The pod's access is namespaced RBAC and nothing wider. [`deploy/k8s/remediation`](../deploy/k8s/remediation/kustomization.yaml) is an opt-in overlay on the base that adds the ServiceAccount, mounts its token (the base still mounts none) and sets the environment; apply [`deploy/k8s/remediation/target-namespace/role.yaml`](../deploy/k8s/remediation/target-namespace/role.yaml) once per namespace Aegis may act in (edit the namespace first). The Role grants `get` and `patch` on `deployments`, `patch` on `deployments/scale` and `list` on `replicasets`: no Secrets, no Pods, no `delete`, no cluster-wide rights. With Helm set `kubernetesRemediation.enabled=true` and `kubernetesRemediation.namespaces`; the chart creates the same Roles. Review these before enabling: a compromised control plane could restart, scale or roll back any Deployment in those namespaces, even though Aegis itself will not.
 
 ## Safety model and design decisions

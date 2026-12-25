@@ -23,6 +23,10 @@
 {{- $_ := set $fixed "AEGIS_KUBERNETES_MIN_REPLICAS" (.Values.kubernetesRemediation.minReplicas | toString) -}}
 {{- $_ := set $fixed "AEGIS_KUBERNETES_MAX_REPLICAS" (.Values.kubernetesRemediation.maxReplicas | toString) -}}
 {{- end -}}
+{{- if .Values.kubernetesDiagnostics.enabled -}}
+{{- $_ := set $fixed "AEGIS_KUBERNETES_DIAGNOSTICS_ENABLED" "true" -}}
+{{- $_ := set $fixed "AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES" (join "," .Values.kubernetesDiagnostics.namespaces) -}}
+{{- end -}}
 {{- $data := merge $fixed .Values.config -}}
 apiVersion: v1
 kind: ConfigMap

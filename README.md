@@ -142,7 +142,7 @@ flowchart LR
     E -.-> N[Webhook, Slack, PagerDuty, Opsgenie, Teams, Email]
 ```
 
-The executor only calls the service admin endpoints and Kubernetes Deployments named in the catalog. [Kubernetes remediation](docs/remediation.md#kubernetes-remediation) is off by default; until you enable it, Aegis holds no cluster credentials. Module-level detail and the full API table are in [ARCHITECTURE.md](ARCHITECTURE.md).
+The executor only calls the service admin endpoints and Kubernetes Deployments named in the catalog. [Kubernetes remediation](docs/remediation.md#kubernetes-remediation) is off by default; until you enable it or the read-only [Kubernetes diagnostics](docs/kubernetes-diagnostics.md), Aegis holds no cluster credentials. Module-level detail and the full API table are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Documentation
 
@@ -156,6 +156,7 @@ The executor only calls the service admin endpoints and Kubernetes Deployments n
 | [Operations](docs/operations.md) | Containers, backups, reliability, releases, Kubernetes, Helm chart |
 | [Strict Kubernetes clusters](docs/kubernetes.md) | "Restricted" pod security, first Helm install, volume ownership, upgrades, outgoing network rules |
 | [Single sign-on](docs/sso.md) | OIDC sign-in with Okta, Entra ID or Keycloak, group-to-role mapping |
+| [Kubernetes diagnostics](docs/kubernetes-diagnostics.md) | Optional read-only pod findings in investigations, and the permissions they need |
 | [Remediation](docs/remediation.md) | How a fix is approved, run, verified and audited |
 | [Notifications](docs/notifications.md) | Signed webhooks, Slack, PagerDuty, Opsgenie, Teams, email, quiet hours |
 | [Licensing](docs/licensing.md) | The trial, installing a license key, renewal |

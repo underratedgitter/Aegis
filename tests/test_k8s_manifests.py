@@ -433,7 +433,9 @@ def _build(directory: Path) -> list[dict]:
 
 
 @needs_kubectl
-@pytest.mark.parametrize("directory", ["base", "overlays/staging", "overlays/production", "remediation"])
+@pytest.mark.parametrize(
+    "directory", ["base", "overlays/staging", "overlays/production", "remediation", "diagnostics"]
+)
 def test_every_pod_a_kustomization_builds_is_restricted(directory):
     documents = _build(K8S_DIR / directory)
 
@@ -545,3 +547,48 @@ def test_the_remediation_role_is_namespaced_and_grants_only_what_the_three_actio
         "name": _remediation("serviceaccount.yaml")[0]["metadata"]["name"],
         "namespace": KUSTOMIZATION["namespace"],
     }
+
+
+DIAGNOSTICS_DIR = K8S_DIR / "diagnostics"
+
+
+def test_the_diagnostics_role_is_namespaced_and_only_reads():
+    documents = yaml.safe_load_all((DIAGNOSTICS_DIR / "target-namespace/role.yaml").read_text())
+    role, binding = [document for document in documents if document]
+
+    assert (role["kind"], binding["kind"]) == ("Role", "RoleBinding")
+    assert role["metadata"]["namespace"] == binding["metadata"]["namespace"]
+    assert {(resource, tuple(rule["verbs"])) for rule in role["rules"] for resource in rule["resources"]} == {
+        ("deployments", ("get",)),
+        ("replicasets", ("list",)),
+        ("pods", ("list",)),
+        ("events", ("list",)),
+    }
+
+
+def test_the_diagnostics_settings_are_valid_and_turn_no_remediation_on():
+    data = yaml.safe_load((DIAGNOSTICS_DIR / "component/configmap-patch.yaml").read_text())["data"]
+
+    assert set(data) == {"AEGIS_KUBERNETES_DIAGNOSTICS_ENABLED", "AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES"}
+    settings = Settings(
+        kubernetes_diagnostics_enabled=data["AEGIS_KUBERNETES_DIAGNOSTICS_ENABLED"] == "true",
+        kubernetes_diagnostics_namespaces_raw=data["AEGIS_KUBERNETES_DIAGNOSTICS_NAMESPACES"],
+    )
+    assert settings.kubernetes_diagnostics_scope is not None
+
+
+@needs_kubectl
+def test_diagnostics_and_remediation_can_be_used_together(tmp_path):
+    shutil.copytree(K8S_DIR, tmp_path / "k8s")
+    own = tmp_path / "k8s/own"
+    own.mkdir()
+    (own / "kustomization.yaml").write_text(
+        yaml.safe_dump({"resources": ["../remediation"], "components": ["../diagnostics/component"]})
+    )
+
+    documents = _build(own)
+    [config] = [d for d in documents if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "aegis-config"]
+
+    assert config["data"]["AEGIS_KUBERNETES_ENABLED"] == "true"
+    assert config["data"]["AEGIS_KUBERNETES_DIAGNOSTICS_ENABLED"] == "true"
+    assert [d["metadata"]["name"] for d in documents if d["kind"] == "ServiceAccount"] == ["aegis-control"]
