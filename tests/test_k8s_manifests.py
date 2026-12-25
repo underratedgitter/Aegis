@@ -509,7 +509,9 @@ def test_the_remediation_overlay_is_the_only_thing_that_adds_a_service_account_t
     assert pod == {"serviceAccountName": account["metadata"]["name"], "automountServiceAccountToken": True}
     # The base itself, and every pod in it, stays without a token.
     assert not _documents("ServiceAccount")
-    assert not any("serviceAccountName" in d["spec"]["template"]["spec"] for d in _documents("Deployment"))
+    # The control plane names the default account, so that leaving an overlay really leaves its own.
+    names = [d["spec"]["template"]["spec"].get("serviceAccountName") for d in _documents("Deployment")]
+    assert sorted(names, key=str) == [None, None, "default"]
 
 
 def test_the_remediation_settings_in_the_overlay_are_valid_and_start_with_no_allowed_action():

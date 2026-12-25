@@ -44,6 +44,8 @@ spec:
       # Aegis does not call the Kubernetes API here, so the pod gets no ServiceAccount token.
       # Only deploy/k8s/remediation, an opt-in overlay, adds one.
       automountServiceAccountToken: false
+      # Named, not omitted: an omitted name keeps the account an overlay set earlier.
+      serviceAccountName: default
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true

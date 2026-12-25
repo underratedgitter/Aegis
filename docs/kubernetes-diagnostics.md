@@ -55,6 +55,8 @@ Apply [`deploy/k8s/diagnostics`](../deploy/k8s/diagnostics/kustomization.yaml) a
 
 With outgoing network rules enabled, allow the API server.
 
+To turn it off with Helm, set `kubernetesDiagnostics.enabled` to `false`. With Kustomize, apply your overlay without the component, then delete the `aegis-diagnostics` Role and RoleBinding in each namespace: `kubectl apply` leaves them behind.
+
 ## Limits and failures
 
 One diagnosis reads at most 100 objects per list, 2 MiB per answer and events for 5 pods, lists at most 10 findings, and stops starting requests after 15 seconds (20 for all the diagnoses of one investigation). A read that fails (no permission, timeout, too large, unexpected data) is reported as unknown, never as healthy. Messages from the cluster are clipped and passed through the same credential redaction as logs. They are not sent to an AI provider.

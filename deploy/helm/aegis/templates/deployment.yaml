@@ -42,6 +42,8 @@ spec:
       {{- else }}
       # Aegis does not call the Kubernetes API, so the pod gets no ServiceAccount token.
       automountServiceAccountToken: false
+      # Named, not omitted: an omitted name keeps the previous account, which Helm has deleted.
+      serviceAccountName: default
       {{- end }}
       terminationGracePeriodSeconds: 30
       securityContext:

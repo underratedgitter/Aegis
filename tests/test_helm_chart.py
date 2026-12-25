@@ -451,7 +451,9 @@ class TestRendering:
         data = _one(documents, "ConfigMap")["data"]
 
         assert not {"ServiceAccount", "Role", "RoleBinding"} & {d["kind"] for d in documents}
-        assert "serviceAccountName" not in _pod(_one(documents, "Deployment"))
+        # Named even when off: Kubernetes keeps the previous account on a Deployment whose manifest
+        # merely stops naming one, and Helm deletes it, so the next pod could not be created.
+        assert _pod(_one(documents, "Deployment"))["serviceAccountName"] == "default"
         assert not [name for name in data if name.startswith("AEGIS_KUBERNETES")]
 
     def test_enabling_remediation_scopes_rbac_to_each_namespace(self):
